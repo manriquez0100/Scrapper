@@ -67,10 +67,10 @@ test('payment imports reject unpaid/test purchases and use one deterministic rec
   const digest=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(orderId+':'+itemId)))].map(n=>n.toString(16).padStart(2,'0')).join('');
   const saleId=`${digest.slice(0,8)}-${digest.slice(8,12)}-${digest.slice(12,16)}-${digest.slice(16,20)}-${digest.slice(20,32)}`;
   const body={...form,paymentOrderId:orderId,paymentItemId:itemId,salePrice:'1'};
-  db.rows.set('mp_orders/'+orderId,{mode:'live',paymentStatus:'pending',customer:{name:'Cliente del pago'},items:[{id:itemId,title:'Libro pagado',unitCents:114900}]});
+  db.rows.set('mp_orders/'+orderId,{mode:'live',paymentStatus:'pending',customer:{name:'Cliente del pago'},items:[{id:itemId,title:'Libro pagado',unitCents:114900,imageUrl:'https://images.example.test/paid.jpg'}]});
   await assert.rejects(sales.save(saleId,body),e=>e.status===409);
   db.rows.get('mp_orders/'+orderId).paymentStatus='approved';
-  await sales.save(saleId,body);const stored=await db.get('sales_ledger/'+saleId);assert.equal(stored.saleCents,114900);assert.equal(stored.bookTitle,'Libro pagado');
+  await sales.save(saleId,body);const stored=await db.get('sales_ledger/'+saleId);assert.equal(stored.saleCents,114900);assert.equal(stored.bookTitle,'Libro pagado');assert.equal(stored.imageUrl,'https://images.example.test/paid.jpg');
   await assert.rejects(sales.save(saleId,body),e=>e.status===409);assert.equal((await db.get('sales_ledger_stats/all')).count,1);
 });
 test('HTTP sales administration requires its private secret; public search discloses only tracking',async()=>{
@@ -81,4 +81,26 @@ test('HTTP sales administration requires its private secret; public search discl
   const admin=await worker.fetch(new Request('https://worker.test/admin/sales',{headers:{Authorization:'Bearer '+env.ADMIN_TOKEN}}),env);assert.equal(admin.status,200);assert.equal((await admin.json()).summary.count,1);
   const publicResponse=await worker.fetch(new Request('https://worker.test/tracking/search',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://shop.test'},body:JSON.stringify({query:'heroe'})}),env);
   assert.equal(publicResponse.status,200);assert.equal(publicResponse.headers.get('Access-Control-Allow-Origin'),'https://shop.test');assert.equal((await publicResponse.json()).orders[0].status,'preparando');
+});
+
+test('tracking carries manual covers, preserves them when editing and rejects unsafe URLs',async()=>{
+  const db=new Memory(),sales=new Sales(db);const imageUrl='https://images.example.test/manual.jpg';
+  await sales.save(id,{...form,imageUrl});
+  assert.equal((await sales.search(form.bookTitle)).orders[0].imageUrl,imageUrl);
+  const old=await db.get('sales_ledger/'+id);
+  await sales.save(id,{...form,version:old._updateTime,status:'en_envio'});
+  assert.equal((await db.get('sales_ledger/'+id)).imageUrl,imageUrl);
+  for(const unsafe of ['javascript:alert(1)','data:image/png;base64,abc','https://user:secret@example.test/a.jpg'])assert.throws(()=>validateSale({...form,imageUrl:unsafe}));
+});
+test('catalog covers work for new and legacy tracking entries without catalog scans or public writes',async()=>{
+  const db=new Memory(),sales=new Sales(db),title='Libro portada catálogo QA';
+  const digest=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(title)))].map(n=>n.toString(16).padStart(2,'0')).join('');
+  db.rows.set('books/'+digest.slice(0,24),{title,imageUrl:'https://images.example.test/catalog.jpg'});
+  await sales.save(id,{...form,bookTitle:title});
+  assert.equal((await db.get('sales_ledger/'+id)).imageUrl,'https://images.example.test/catalog.jpg');
+  delete db.rows.get('sales_public/'+id).imageUrl;
+  const revision=db.revision;
+  assert.equal((await sales.search(title)).orders[0].imageUrl,'https://images.example.test/catalog.jpg');
+  assert.equal(db.revision,revision,'public cover lookup must not write or change ledger totals');
+  const missing=await sales.search('no existe');assert.equal(missing.orders.length,0);
 });

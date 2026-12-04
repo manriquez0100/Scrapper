@@ -4,6 +4,16 @@ export const SALE_STATES = ['preparando', 'en_envio', 'entregado'];
 const encoder = new TextEncoder();
 const normalize = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const hash = async value => [...new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)))].map(n => n.toString(16).padStart(2, '0')).join('');
+const coverCache = new Map();
+function coverUrl(value, strict = false) {
+  if (!value) return '';
+  try {
+    if (typeof value !== 'string' || value.length > 2048) throw new Error();
+    const url = new URL(value.trim());
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error();
+    return url.href;
+  } catch { if (strict) throw new PublicError('La portada debe ser una URL de imagen http o https válida.'); return ''; }
+}
 function text(value, label, max = 200) {
   if (typeof value !== 'string' || !value.trim() || value.trim().length > max) throw new PublicError(`Revisa ${label}.`);
   return value.trim();
@@ -22,7 +32,7 @@ function date(value, required = false) {
 export function validateSale(body) {
   if (!body || !SALE_STATES.includes(body.status)) throw new PublicError('Selecciona preparando, en envío o entregado.');
   const costCents = money(body.cost), saleCents = money(body.salePrice, true), expensesCents = money(body.expenses ?? 0);
-  return { customerName: text(body.customerName, 'el nombre del cliente'), bookTitle: text(body.bookTitle, 'el título', 300),
+  return { customerName: text(body.customerName, 'el nombre del cliente'), bookTitle: text(body.bookTitle, 'el título', 300), imageUrl: coverUrl(body.imageUrl, true),
     costCents, saleCents, expensesCents, profitCents: saleCents - costCents - expensesCents,
     soldOn: date(body.soldOn, true), estimatedArrival: date(body.estimatedArrival, body.status === 'en_envio'), status: body.status };
 }
@@ -36,7 +46,7 @@ async function keysFor(sale) {
 export function publicSale(sale) {
   const parts = sale.customerName.trim().split(/\s+/);
   const customerLabel = parts.map(p => p[0].toLocaleUpperCase('es-MX') + '.').join(' ');
-  return { folio: sale.folio, bookTitle: sale.bookTitle, customerLabel, status: sale.status,
+  return { folio: sale.folio, bookTitle: sale.bookTitle, imageUrl: coverUrl(sale.imageUrl), customerLabel, status: sale.status,
     estimatedArrival: sale.estimatedArrival, soldOn: sale.soldOn, deliveredAt: sale.deliveredAt || null, updatedAt: sale.updatedAt };
 }
 function summaryDelta(stats, old, sale) {
@@ -46,6 +56,22 @@ function summaryDelta(stats, old, sale) {
 }
 export class Sales {
   constructor(db, mode = 'live') { this.db = db; this.privateCollection = mode === 'test' ? 'test_sales_ledger' : 'sales_ledger'; this.publicCollection = mode === 'test' ? 'test_sales_public' : 'sales_public'; this.statsPath = this.privateCollection + '_stats/all'; }
+  async catalogCover(title, bookId) {
+    const key = (this.db.env?.FIREBASE_PROJECT_ID || '') + ':' + (bookId || title);
+    const cached = coverCache.get(key);
+    if (cached && cached.until > Date.now()) return cached.url;
+    try {
+      // Catalog IDs are SHA-256(title)[:24]. Read one book, never scan the catalog.
+      const id = bookId && /^[A-Za-z0-9_-]{1,100}$/.test(bookId) ? bookId : (await hash(title.trim().replace(/\s+/g, ' '))).slice(0, 24);
+      const book = await this.db.get('books/' + id);
+      const url = coverUrl(book?.imageUrl || book?.image_url || book?.portada || book?.imageUrls?.[0]);
+      if (url) {
+        if (coverCache.size >= 200) coverCache.clear();
+        coverCache.set(key, { url, until: Date.now() + 300000 });
+      }
+      return url;
+    } catch { return ''; } // Missing cover must not prevent recording or tracking a sale.
+  }
   async save(id, body) {
     if (!uuid(id)) throw new PublicError('Registro de venta inválido.');
     const input = validateSale(body), path = this.privateCollection + '/' + id;
@@ -60,6 +86,7 @@ export class Sales {
       const expected = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-${digest.slice(12, 16)}-${digest.slice(16, 20)}-${digest.slice(20, 32)}`;
       if (expected !== id) throw new PublicError('La referencia del registro no coincide.', 409);
       input.saleCents = item.unitCents; input.bookTitle = item.title; input.customerName = order.customer.name;
+      input.imageUrl = input.imageUrl || coverUrl(item.imageUrl) || await this.catalogCover(item.title, item.id);
       input.profitCents = input.saleCents - input.costCents - input.expensesCents;
       paymentOrderId = body.paymentOrderId; paymentItemId = body.paymentItemId;
     }
@@ -68,8 +95,9 @@ export class Sales {
       if (old && body.version !== old._updateTime) throw new PublicError('Esta venta ya está registrada o cambió. Actualiza la lista antes de editarla.', 409);
       if (!old && body.version) throw new PublicError('La venta ya no existe. Actualiza la lista.', 409);
       if (old?.paymentOrderId && (old.paymentOrderId !== paymentOrderId || old.paymentItemId !== paymentItemId)) throw new PublicError('Conserva la referencia de la compra original.', 409);
+      const imageUrl = input.imageUrl || (old?.bookTitle === input.bookTitle ? coverUrl(old.imageUrl) : '') || await this.catalogCover(input.bookTitle);
       const timestamp = new Date();
-      const sale = { id, folio: old?.folio || 'LBM-' + id.replaceAll('-', '').slice(0, 10).toUpperCase(), ...input,
+      const sale = { id, folio: old?.folio || 'LBM-' + id.replaceAll('-', '').slice(0, 10).toUpperCase(), ...input, imageUrl,
         paymentOrderId, paymentItemId, createdAt: old?.createdAt || timestamp, updatedAt: timestamp,
         deliveredAt: input.status === 'entregado' ? old?.deliveredAt || timestamp : null };
       const projection = { ...publicSale(sale), searchKeys: await keysFor(sale) };
@@ -102,7 +130,8 @@ export class Sales {
     if (normalized.length < 3) throw new PublicError('Escribe al menos 3 caracteres.');
     const rows = await this.db.query(this.publicCollection, { fieldFilter: { field: { fieldPath: 'searchKeys' }, op: 'ARRAY_CONTAINS', value: { stringValue: await hash(normalized) } } }, null, 11);
     // Build the response explicitly: no costs, profits, full names or index keys.
-    return { orders: rows.slice(0, 10).map(row => ({ folio: row.folio, bookTitle: row.bookTitle, customerLabel: row.customerLabel,
-      status: row.status, estimatedArrival: row.estimatedArrival, soldOn: row.soldOn, deliveredAt: row.deliveredAt || null, updatedAt: row.updatedAt })), more: rows.length > 10 };
+    return { orders: await Promise.all(rows.slice(0, 10).map(async row => ({ folio: row.folio, bookTitle: row.bookTitle,
+      imageUrl: coverUrl(row.imageUrl) || await this.catalogCover(row.bookTitle), customerLabel: row.customerLabel,
+      status: row.status, estimatedArrival: row.estimatedArrival, soldOn: row.soldOn, deliveredAt: row.deliveredAt || null, updatedAt: row.updatedAt }))), more: rows.length > 10 };
   }
 }

@@ -14,13 +14,16 @@ class SalesBridgeTests(unittest.TestCase):
             calls.append(request)
             self.assertEqual(request.headers['authorization'], 'Bearer private-fixture')
             self.assertEqual(request.url.host, 'fixture.workers.dev')
+            if request.method == 'PUT':
+                import json
+                self.assertEqual(json.loads(request.content)['imageUrl'], 'https://images.example.test/catalog.jpg')
             return httpx.Response(200, json={'ok': True, 'sales': [], 'summary': {'profitCents': 0}})
         original = httpx.AsyncClient
         def client(**kwargs):
             return original(**kwargs, transport=httpx.MockTransport(handler))
         app = FastAPI()
         app.include_router(sales_router(SimpleNamespace(cloud_url='https://fixture.workers.dev', cloud_token='private-fixture')))
-        with patch('sales_ledger.httpx.AsyncClient', client), TestClient(app) as browser:
+        with patch('sales_ledger.httpx.AsyncClient', client), patch('sales_ledger.catalog_cover', return_value='https://images.example.test/catalog.jpg'), TestClient(app) as browser:
             self.assertEqual(browser.get('/sales').status_code, 200)
             self.assertEqual(browser.put('/sales/11111111-1111-4111-8111-111111111111', json={'status': 'preparando'}).status_code, 200)
             self.assertEqual(browser.put('/sales/invalid', json={}).status_code, 400)

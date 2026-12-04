@@ -1,6 +1,23 @@
 """Private local bridge to the cloud sales ledger. No payment is created here."""
+import asyncio
+import json
 import httpx
 from fastapi import APIRouter, HTTPException, Request
+
+
+def catalog_cover(title):
+    """Resolve spelling/case/accents from the existing local mirror, with no cloud scan."""
+    try:
+        from catalog_cache import get_catalog_cache, normalize
+        cache = get_catalog_cache()
+        with cache.connect() as db:
+            rows = db.execute('SELECT document FROM books WHERE title = ? LIMIT 2', (normalize(title),)).fetchall()
+        if len(rows) != 1:
+            return ''
+        book = json.loads(rows[0][0])
+        return book.get('imageUrl') or book.get('image_url') or book.get('portada') or ''
+    except Exception:
+        return ''
 
 
 def sales_router(payments):
@@ -33,6 +50,10 @@ def sales_router(payments):
             data = await request.json()
         except ValueError:
             raise HTTPException(400, 'Datos de venta inválidos.')
+        if isinstance(data, dict) and not data.get('imageUrl') and not data.get('paymentOrderId'):
+            cover = await asyncio.to_thread(catalog_cover, data.get('bookTitle', ''))
+            if cover:
+                data['imageUrl'] = cover
         return await call('PUT', '/admin/sales/' + identifier, data)
 
     return router
