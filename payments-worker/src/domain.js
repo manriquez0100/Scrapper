@@ -22,7 +22,7 @@ export function quote(ids, documents, expected) {
   if (!Array.isArray(ids) || !ids.length || ids.length > 20 || new Set(ids).size !== ids.length || ids.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(id))) throw new PublicError('Selecciona entre 1 y 20 libros distintos.');
   const items = ids.map(id => {
     const b = documents.get(id);
-    if (!b || b.availability === false || Number(b.stock ?? 1) <= 0 || b.priceIncludesShipping !== true) throw new PublicError('Un libro requiere confirmar disponibilidad o envío. Escríbenos antes de pagar.');
+    if (!b || b.availability === false || Number(b.stock ?? 1) <= 0) throw new PublicError('Un libro ya no está disponible. Actualiza tu selección para continuar.');
     return { id, title: String(b.title || b.titulo || 'Libro').slice(0, 200), unitCents: cents(b.price ?? b.precio), quantity: 1, imageUrl: String(b.imageUrl || ''), delivery: String(b.delivery || b.tiempo_entrega || 'Por confirmar') };
   });
   const totalCents = items.reduce((n, i) => n + i.unitCents, 0);

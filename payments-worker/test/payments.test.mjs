@@ -28,14 +28,16 @@ function fixture() {
   });
   return { db, service, requests, get remote() { return remote; }, set remote(value) { remote = value; } };
 }
-test('exact cents, shipping, stock, duplicate IDs and price changes', () => {
+test('exact cents, published prices, stock, duplicate IDs and price changes', () => {
   assert.equal(cents('479.005'), 47901); assert.equal(cents('10'), 1000);
   for (const value of ['NaN', '-1', Infinity, 0, true]) assert.throws(() => cents(value));
   const books = new Map([['a', { price: 100, priceIncludesShipping: true, stock: 1 }]]);
   assert.equal(quote(['a'], books, 10000).totalCents, 10000);
   assert.throws(() => quote(['a', 'a'], books, 20000));
   assert.throws(() => quote(['a'], books, 9999));
-  books.get('a').priceIncludesShipping = false; assert.throws(() => quote(['a'], books, 10000));
+  for (const shipping of [false, null, undefined]) { books.get('a').priceIncludesShipping = shipping; assert.equal(quote(['a'], books, 10000).totalCents, 10000); }
+  books.get('a').stock = 0; assert.throws(() => quote(['a'], books, 10000));
+  books.get('a').stock = 1; books.get('a').availability = false; assert.throws(() => quote(['a'], books, 10000));
 });
 test('prepare uses durable UUID idempotency and a single persisted order', async () => {
   const { service, db, requests } = fixture();

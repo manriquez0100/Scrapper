@@ -76,8 +76,8 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         await self.service.reconcile(order)
         self.assertEqual(order['paidAt'],paid_at);self.assertFalse(order['notificationPending'])
 
-    async def test_price_change_stock_and_shipping_block_checkout(self):
-        for change in ({'price':150},{'stock':0},{'priceIncludesShipping':False},{'priceIncludesShipping':None}):
+    async def test_price_change_and_stock_block_checkout(self):
+        for change in ({'price':150},{'stock':0},{'availability':False}):
             original=dict(self.db.data['books/book1']);self.db.data['books/book1'].update(change)
             await self.service.prepare(self.row)
             self.assertEqual(self.db.data['mp_checkout_requests/owner']['status'],'error');self.assertNotIn('mp_orders/'+ID,self.db.data)

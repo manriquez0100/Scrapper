@@ -64,8 +64,8 @@ def quote_books(ids, documents, expected):
     items = []
     for identifier in ids:
         b = documents.get(identifier)
-        if not b or b.get('availability') is False or int(b.get('stock',1)) <= 0 or b.get('priceIncludesShipping') is not True:
-            raise ValueError('Un libro ya no está disponible o requiere confirmar su envío. Escríbenos antes de pagar.')
+        if not b or b.get('availability') is False or int(b.get('stock',1)) <= 0:
+            raise ValueError('Un libro ya no está disponible. Actualiza tu selección para continuar.')
         price = cents(b.get('price'))
         items.append({'id':identifier,'title':str(b.get('title','Libro'))[:200],'unitCents':price,'quantity':1,'imageUrl':b.get('imageUrl',''),'delivery':b.get('delivery','Por confirmar')})
     total = sum(i['unitCents'] for i in items)

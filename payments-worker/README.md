@@ -37,9 +37,13 @@ El despliegue sin `--env` usa producción. `MP_ENABLED=false` en `[vars]` permit
 
 El cron revisa hasta 20 trabajos vencidos cada 15 minutos; los webhooks actualizan inmediatamente. Los trabajos pendientes se conservan en `mp_cloud_jobs_live` y `mp_cloud_jobs_test`. Los aprobados se revisan cada seis horas durante 90 días y siempre antes de registrar una transición de envío. Los pedidos no dependen de la RAM ni del disco de la PC. La nueva cola `mp_cloud_checkout_requests` evita que el proceso local antiguo cree otro checkout para la misma petición.
 
+## Precio publicado
+
+Por decisión de la librería, Mercado Pago toma el precio publicado en Firebase como total de venta. La ausencia del campo antiguo `priceIncludesShipping`, o su valor `false`, ya no exige una consulta previa para pagar. El servidor sigue comprobando existencia del documento, disponibilidad, stock e importe exacto contra Firebase. No se cambian costos ni campos históricos del catálogo para habilitar el checkout.
+
 ## Validación realizada
 
-- Nueve pruebas del Worker: importes, disponibilidad/envío, idempotencia, acreditación, reembolso y eventos repetidos, aislamiento de propietario/entorno, HMAC, CORS, acceso administrativo y transiciones de envío.
+- Nueve pruebas del Worker: importes, disponibilidad, precio publicado, idempotencia, acreditación, reembolso y eventos repetidos, aislamiento de propietario/entorno, HMAC, CORS, acceso administrativo y transiciones de envío.
 - Compra Sandbox `fb6af41d-affb-493b-a898-98bcfafb03d8` preparada desde el frontend a través del Worker: cotización de 479 MXN y enlace auténtico de Checkout Pro. No se pagó esa orden.
 - Webhook firmado simulado contra el pago Sandbox genuino ya acreditado `b2437a39-c20d-4744-b4db-8ed840e2b4b7`: dos entregas HTTP 200, firma inválida HTTP 401, importe 479 MXN, estado aprobado y `paidAt` original conservado. Se trasladó ese pedido de prueba al procesador Cloudflare; no se creó una nueva transacción de tarjeta.
 - No se ha realizado ni acreditado un pago real como parte de QA.
