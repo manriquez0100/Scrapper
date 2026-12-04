@@ -384,6 +384,8 @@ def safe_checkout_url(value):
 def install_payments(app, db):
     service=PaymentsService(db)
     app.include_router(service.router())
+    from sales_ledger import sales_router
+    app.include_router(sales_router(service))
     previous=app.router.lifespan_context
     @asynccontextmanager
     async def lifespan(application):

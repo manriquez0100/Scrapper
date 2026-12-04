@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Sales, validateSale } from '../src/sales.js';
+import { makeWorker } from '../src/index.js';
+
+const id='11111111-1111-4111-8111-111111111111';
+const form={customerName:'María del Carmen Pérez',bookTitle:'El héroe de las mil caras',cost:'700.25',salePrice:'1149.00',expenses:'50.15',soldOn:'2026-12-04',estimatedArrival:'2026-12-20',status:'preparando'};
+class Memory {
+  constructor(){this.rows=new Map();this.revision=0;this.conflict=false;}
+  async get(path){return this.rows.get(path)||null;}
+  write(path,body,condition){return {path,body,condition};}
+  async call(path,{writes}){
+    assert.equal(path,':commit');
+    if(this.conflict){this.conflict=false;throw Object.assign(new Error('retry'),{status:409});}
+    for(const w of writes){const current=this.rows.get(w.path);if(w.condition?.exists===false&&current||w.condition?.updateTime&&w.condition.updateTime!==current?._updateTime)throw Object.assign(new Error('conflict'),{status:409});}
+    for(const w of writes)this.rows.set(w.path,{...w.body,_name:'projects/fixture/databases/(default)/documents/'+w.path,_updateTime:String(++this.revision)});
+  }
+  async query(collection,filter,orderBy,limit,cursor){
+    let rows=[...this.rows].filter(([path])=>path.startsWith(collection+'/')).map(([path,row])=>({...row,id:path.split('/').at(-1)}));
+    if(filter)rows=rows.filter(row=>row.searchKeys.includes(filter.fieldFilter.value.stringValue));
+    if(orderBy)rows.sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt)||b.id.localeCompare(a.id));
+    if(cursor){const index=rows.findIndex(row=>row._name===cursor.values[1].referenceValue);rows=rows.slice(index+1);}
+    return rows.slice(0,limit);
+  }
+}
+test('sales validate cent amounts, exact dates and the three delivery states',()=>{
+  assert.equal(validateSale(form).profitCents,39860);
+  assert.equal(validateSale({...form,cost:'0',expenses:'0'}).profitCents,114900);
+  for(const value of ['NaN','-1','1.234',true])assert.throws(()=>validateSale({...form,cost:value}));
+  assert.throws(()=>validateSale({...form,status:'en_envio',estimatedArrival:''}));
+  assert.throws(()=>validateSale({...form,estimatedArrival:'2026-02-30'}));
+  assert.throws(()=>validateSale({...form,status:'cancelado'}));
+});
+test('atomic sale edits keep profit totals accurate and reject stale updates',async()=>{
+  const db=new Memory(),sales=new Sales(db);db.conflict=true;
+  await sales.save(id,form);
+  let stats=await db.get('sales_ledger_stats/all');assert.equal(stats.count,1);assert.equal(stats.profitCents,39860);
+  const old=await db.get('sales_ledger/'+id);
+  await sales.save(id,{...form,cost:'800.25',status:'en_envio',version:old._updateTime});
+  stats=await db.get('sales_ledger_stats/all');assert.equal(stats.count,1);assert.equal(stats.profitCents,29860);
+  await assert.rejects(sales.save(id,{...form,version:old._updateTime}),e=>e.status===409);
+  const current=await db.get('sales_ledger/'+id);
+  await sales.save(id,{...form,status:'entregado',version:current._updateTime});
+  assert.ok((await db.get('sales_ledger/'+id)).deliveredAt);
+});
+test('public tracking searches accents, names, book phrases and folios without financial or personal fields',async()=>{
+  const db=new Memory(),sales=new Sales(db);await sales.save(id,form);
+  const response=await sales.search('Maria del Carmen Perez');assert.equal(response.orders.length,1);
+  assert.equal(response.orders[0].customerLabel,'M. D. C. P.');assert.equal(response.orders[0].status,'preparando');
+  assert.equal((await sales.search('heroe de las')).orders.length,1);
+  assert.equal((await sales.search(response.orders[0].folio)).orders.length,1);
+  assert.equal((await sales.search('no existe')).orders.length,0);
+  await assert.rejects(sales.search('ab'));
+  const raw=JSON.stringify(response);
+  for(const value of ['María del Carmen Pérez','costCents','saleCents','expensesCents','profitCents','searchKeys','customerName','700.25'])assert.ok(!raw.includes(value));
+});
+test('sandbox sales stay separate; list pagination is bounded and the summary spans all pages',async()=>{
+  const db=new Memory(),sales=new Sales(db,'test');
+  for(let n=0;n<52;n++)await sales.save(n.toString(16).padStart(8,'0')+'-1111-4111-8111-111111111111',form);
+  const first=await sales.list();assert.equal(first.sales.length,50);assert.equal(first.summary.count,52);assert.ok(first.nextCursor);
+  const next=await sales.list(first.nextCursor);assert.equal(next.sales.length,2);assert.equal(next.nextCursor,'');
+  assert.equal(new Set([...first.sales,...next.sales].map(s=>s.id)).size,52);
+  assert.equal(await db.get('sales_ledger_stats/all'),null);
+});
+test('payment imports reject unpaid/test purchases and use one deterministic record per paid item',async()=>{
+  const db=new Memory(),sales=new Sales(db),orderId='22222222-2222-4222-8222-222222222222',itemId='book';
+  const digest=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(orderId+':'+itemId)))].map(n=>n.toString(16).padStart(2,'0')).join('');
+  const saleId=`${digest.slice(0,8)}-${digest.slice(8,12)}-${digest.slice(12,16)}-${digest.slice(16,20)}-${digest.slice(20,32)}`;
+  const body={...form,paymentOrderId:orderId,paymentItemId:itemId,salePrice:'1'};
+  db.rows.set('mp_orders/'+orderId,{mode:'live',paymentStatus:'pending',customer:{name:'Cliente del pago'},items:[{id:itemId,title:'Libro pagado',unitCents:114900}]});
+  await assert.rejects(sales.save(saleId,body),e=>e.status===409);
+  db.rows.get('mp_orders/'+orderId).paymentStatus='approved';
+  await sales.save(saleId,body);const stored=await db.get('sales_ledger/'+saleId);assert.equal(stored.saleCents,114900);assert.equal(stored.bookTitle,'Libro pagado');
+  await assert.rejects(sales.save(saleId,body),e=>e.status===409);assert.equal((await db.get('sales_ledger_stats/all')).count,1);
+});
+test('HTTP sales administration requires its private secret; public search discloses only tracking',async()=>{
+  const db=new Memory();await new Sales(db).save(id,form);
+  const env={MP_MODE:'live',ADMIN_TOKEN:'a'.repeat(64),ALLOWED_ORIGINS:'https://shop.test'};
+  const worker=makeWorker({serviceFactory:()=>({db})});
+  assert.equal((await worker.fetch(new Request('https://worker.test/admin/sales'),env)).status,401);
+  const admin=await worker.fetch(new Request('https://worker.test/admin/sales',{headers:{Authorization:'Bearer '+env.ADMIN_TOKEN}}),env);assert.equal(admin.status,200);assert.equal((await admin.json()).summary.count,1);
+  const publicResponse=await worker.fetch(new Request('https://worker.test/tracking/search',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://shop.test'},body:JSON.stringify({query:'heroe'})}),env);
+  assert.equal(publicResponse.status,200);assert.equal(publicResponse.headers.get('Access-Control-Allow-Origin'),'https://shop.test');assert.equal((await publicResponse.json()).orders[0].status,'preparando');
+});

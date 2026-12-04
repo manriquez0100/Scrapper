@@ -1,5 +1,6 @@
 import { PublicError, uuid, verifySignature } from './domain.js';
 import { Payments } from './service.js';
+import { Sales } from './sales.js';
 const identities = new Map();
 const json = (value, status = 200, headers = {}) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers } });
 async function body(request) {
@@ -43,6 +44,10 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
         const url = new URL(request.url), path = url.pathname;
         if (request.method === 'GET' && path === '/health') return json({ ok: true, service: 'buena-memoria-pagos', mode: env.MP_MODE, enabled: env.MP_ENABLED === 'true' }, 200, cors);
         const service = serviceFactory(env);
+        if (request.method === 'POST' && path === '/tracking/search') {
+          const data = await body(request);
+          return json(await new Sales(service.db, env.MP_MODE).search(data.query), 200, cors);
+        }
         if (request.method === 'POST' && path === '/payments/webhook') {
           const id = url.searchParams.get('data.id');
           if (!await verifySignature(env.MP_WEBHOOK_SECRET, request.headers.get('x-signature'), request.headers.get('x-request-id'), id)) throw new PublicError('Firma inválida.', 401);
@@ -51,6 +56,9 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
         }
         if (path.startsWith('/admin/')) {
           await admin(request, env);
+          if (path === '/admin/sales' && request.method === 'GET') return json(await new Sales(service.db, env.MP_MODE).list(url.searchParams.get('after')), 200, cors);
+          const saleMatch = path.match(/^\/admin\/sales\/([a-f0-9-]{36})$/);
+          if (saleMatch && request.method === 'PUT') return json(await new Sales(service.db, env.MP_MODE).save(saleMatch[1], await body(request)), 200, cors);
           if (path === '/admin/ready' && request.method === 'GET') {
             await service.merchant(); await service.db.get('mp_service_state/health');
             return json({ ok: true, mode: env.MP_MODE, configured: true, webhookConfigured: Boolean(env.MP_WEBHOOK_SECRET) }, 200, cors);

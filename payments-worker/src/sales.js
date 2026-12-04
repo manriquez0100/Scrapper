@@ -1,0 +1,108 @@
+import { PublicError, uuid } from './domain.js';
+
+export const SALE_STATES = ['preparando', 'en_envio', 'entregado'];
+const encoder = new TextEncoder();
+const normalize = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const hash = async value => [...new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)))].map(n => n.toString(16).padStart(2, '0')).join('');
+function text(value, label, max = 200) {
+  if (typeof value !== 'string' || !value.trim() || value.trim().length > max) throw new PublicError(`Revisa ${label}.`);
+  return value.trim();
+}
+function money(value, positive = false) {
+  if (!['number', 'string'].includes(typeof value) || !/^\d+(?:\.\d{1,2})?$/.test(String(value))) throw new PublicError('Los importes deben tener hasta dos decimales.');
+  const cents = Math.round(Number(value) * 100);
+  if (!Number.isSafeInteger(cents) || cents < (positive ? 1 : 0) || cents > 100000000) throw new PublicError('Importe fuera de rango.');
+  return cents;
+}
+function date(value, required = false) {
+  if (!value && !required) return '';
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value) throw new PublicError('Indica una fecha válida.');
+  return value;
+}
+export function validateSale(body) {
+  if (!body || !SALE_STATES.includes(body.status)) throw new PublicError('Selecciona preparando, en envío o entregado.');
+  const costCents = money(body.cost), saleCents = money(body.salePrice, true), expensesCents = money(body.expenses ?? 0);
+  return { customerName: text(body.customerName, 'el nombre del cliente'), bookTitle: text(body.bookTitle, 'el título', 300),
+    costCents, saleCents, expensesCents, profitCents: saleCents - costCents - expensesCents,
+    soldOn: date(body.soldOn, true), estimatedArrival: date(body.estimatedArrival, body.status === 'en_envio'), status: body.status };
+}
+async function keysFor(sale) {
+  const title = normalize(sale.bookTitle), words = title.split(' '), values = new Set([normalize(sale.customerName), title, normalize(sale.folio)]);
+  for (let i = 0; i < words.length && values.size < 40; i++) for (let n = 1; n <= 4 && i + n <= words.length && values.size < 40; n++) {
+    const phrase = words.slice(i, i + n).join(' '); if (phrase.length >= 3) values.add(phrase);
+  }
+  return Promise.all([...values].filter(v => v.length >= 3).map(hash));
+}
+export function publicSale(sale) {
+  const parts = sale.customerName.trim().split(/\s+/);
+  const customerLabel = parts.map(p => p[0].toLocaleUpperCase('es-MX') + '.').join(' ');
+  return { folio: sale.folio, bookTitle: sale.bookTitle, customerLabel, status: sale.status,
+    estimatedArrival: sale.estimatedArrival, soldOn: sale.soldOn, deliveredAt: sale.deliveredAt || null, updatedAt: sale.updatedAt };
+}
+function summaryDelta(stats, old, sale) {
+  const result = { count: Number(stats?.count || 0) + (old ? 0 : 1) };
+  for (const field of ['costCents', 'saleCents', 'expensesCents', 'profitCents']) result[field] = Number(stats?.[field] || 0) - Number(old?.[field] || 0) + sale[field];
+  return { ...result, updatedAt: sale.updatedAt };
+}
+export class Sales {
+  constructor(db, mode = 'live') { this.db = db; this.privateCollection = mode === 'test' ? 'test_sales_ledger' : 'sales_ledger'; this.publicCollection = mode === 'test' ? 'test_sales_public' : 'sales_public'; this.statsPath = this.privateCollection + '_stats/all'; }
+  async save(id, body) {
+    if (!uuid(id)) throw new PublicError('Registro de venta inválido.');
+    const input = validateSale(body), path = this.privateCollection + '/' + id;
+    // A payment import uses a deterministic item ID, avoiding duplicate income.
+    let paymentOrderId = '', paymentItemId = '';
+    if (body.paymentOrderId) {
+      if (!uuid(body.paymentOrderId) || typeof body.paymentItemId !== 'string') throw new PublicError('Referencia de compra inválida.');
+      const order = await this.db.get('mp_orders/' + body.paymentOrderId);
+      const item = order?.items?.find(i => i.id === body.paymentItemId);
+      if (!order || order.mode !== 'live' || order.paymentStatus !== 'approved' || order.paymentReview || !item) throw new PublicError('La compra debe tener un pago real aprobado.', 409);
+      const digest = await hash(body.paymentOrderId + ':' + body.paymentItemId);
+      const expected = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-${digest.slice(12, 16)}-${digest.slice(16, 20)}-${digest.slice(20, 32)}`;
+      if (expected !== id) throw new PublicError('La referencia del registro no coincide.', 409);
+      input.saleCents = item.unitCents; input.bookTitle = item.title; input.customerName = order.customer.name;
+      input.profitCents = input.saleCents - input.costCents - input.expensesCents;
+      paymentOrderId = body.paymentOrderId; paymentItemId = body.paymentItemId;
+    }
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const [old, stats] = await Promise.all([this.db.get(path), this.db.get(this.statsPath)]);
+      if (old && body.version !== old._updateTime) throw new PublicError('Esta venta ya está registrada o cambió. Actualiza la lista antes de editarla.', 409);
+      if (!old && body.version) throw new PublicError('La venta ya no existe. Actualiza la lista.', 409);
+      if (old?.paymentOrderId && (old.paymentOrderId !== paymentOrderId || old.paymentItemId !== paymentItemId)) throw new PublicError('Conserva la referencia de la compra original.', 409);
+      const timestamp = new Date();
+      const sale = { id, folio: old?.folio || 'LBM-' + id.replaceAll('-', '').slice(0, 10).toUpperCase(), ...input,
+        paymentOrderId, paymentItemId, createdAt: old?.createdAt || timestamp, updatedAt: timestamp,
+        deliveredAt: input.status === 'entregado' ? old?.deliveredAt || timestamp : null };
+      const projection = { ...publicSale(sale), searchKeys: await keysFor(sale) };
+      const summary = summaryDelta(stats, old, sale);
+      try {
+        await this.db.call(':commit', { writes: [
+          this.db.write(path, sale, old ? { updateTime: old._updateTime } : { exists: false }),
+          this.db.write(this.statsPath, summary, stats ? { updateTime: stats._updateTime } : { exists: false }),
+          this.db.write(this.publicCollection + '/' + id, projection),
+        ] });
+        return { ok: true, id, folio: sale.folio };
+      } catch (e) { if (e.status !== 409 || attempt === 3) throw e; }
+    }
+  }
+  async list(after) {
+    const orderBy = [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }, { field: { fieldPath: '__name__' }, direction: 'DESCENDING' }];
+    let cursor;
+    if (after) {
+      if (!uuid(after)) throw new PublicError('Página inválida.');
+      const previous = await this.db.get(this.privateCollection + '/' + after);
+      if (!previous) throw new PublicError('Página no encontrada.', 404);
+      cursor = { values: [{ timestampValue: new Date(previous.createdAt).toISOString() }, { referenceValue: previous._name }], before: false };
+    }
+    const [rows, summary] = await Promise.all([this.db.query(this.privateCollection, null, orderBy, 51, cursor), this.db.get(this.statsPath)]);
+    return { sales: rows.slice(0, 50).map(({ _name, _updateTime, ...row }) => ({ ...row, version: _updateTime })),
+      nextCursor: rows.length > 50 ? rows[49].id : '', summary: summary ? (({ _name, _updateTime, ...s }) => s)(summary) : { count: 0, costCents: 0, saleCents: 0, expensesCents: 0, profitCents: 0 } };
+  }
+  async search(query) {
+    const normalized = normalize(text(query, 'el nombre, título o folio', 300));
+    if (normalized.length < 3) throw new PublicError('Escribe al menos 3 caracteres.');
+    const rows = await this.db.query(this.publicCollection, { fieldFilter: { field: { fieldPath: 'searchKeys' }, op: 'ARRAY_CONTAINS', value: { stringValue: await hash(normalized) } } }, null, 11);
+    // Build the response explicitly: no costs, profits, full names or index keys.
+    return { orders: rows.slice(0, 10).map(row => ({ folio: row.folio, bookTitle: row.bookTitle, customerLabel: row.customerLabel,
+      status: row.status, estimatedArrival: row.estimatedArrival, soldOn: row.soldOn, deliveredAt: row.deliveredAt || null, updatedAt: row.updatedAt })), more: rows.length > 10 };
+  }
+}

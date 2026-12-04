@@ -68,8 +68,8 @@ export class Firestore {
     const data = await this.call(':batchGet', { documents: ids.map(id => this.root + '/books/' + id) });
     return new Map((data || []).filter(v => v.found).map(v => [v.found.name.split('/').at(-1), document(v.found)]));
   }
-  async query(collection, filter, orderBy, limit = 20) {
-    const data = await this.call(':runQuery', { structuredQuery: { from: [{ collectionId: collection }], ...(filter ? { where: filter } : {}), ...(orderBy ? { orderBy } : {}), limit } });
+  async query(collection, filter, orderBy, limit = 20, startAt) {
+    const data = await this.call(':runQuery', { structuredQuery: { from: [{ collectionId: collection }], ...(filter ? { where: filter } : {}), ...(orderBy ? { orderBy } : {}), ...(startAt ? { startAt } : {}), limit } });
     return (data || []).filter(v => v.document).map(v => ({ ...document(v.document), id: v.document.name.split('/').at(-1) }));
   }
 }
