@@ -104,3 +104,20 @@ test('catalog covers work for new and legacy tracking entries without catalog sc
   assert.equal(db.revision,revision,'public cover lookup must not write or change ledger totals');
   const missing=await sales.search('no existe');assert.equal(missing.orders.length,0);
 });
+
+test('purchase stores are validated, editable and private; legacy edits retain the selected store',async()=>{
+  const db=new Memory(),sales=new Sales(db);
+  for(const store of ['buscalibre','amazon','mercadolibre','abebooks','gandhi','tobeiradeoza','libreroenandanzas'])assert.equal(validateSale({...form,store}).store,store);
+  for(const store of ['','unknown',null,123])assert.throws(()=>validateSale({...form,store}));
+  assert.equal(validateSale(form).store,'','legacy records have no fabricated purchase store');
+  await sales.save(id,{...form,store:'buscalibre'});
+  let old=await db.get('sales_ledger/'+id);assert.equal(old.store,'buscalibre');
+  await sales.save(id,{...form,store:'gandhi',version:old._updateTime});
+  old=await db.get('sales_ledger/'+id);assert.equal(old.store,'gandhi');
+  await sales.save(id,{...form,version:old._updateTime});
+  assert.equal((await db.get('sales_ledger/'+id)).store,'gandhi');
+  assert.equal((await sales.list()).sales[0].store,'gandhi');
+  assert.ok(!('store' in (await sales.search(form.bookTitle)).orders[0]));
+  assert.ok(!('store' in await db.get('sales_public/'+id)));
+  assert.equal((await db.get('sales_ledger_stats/all')).profitCents,39860);
+});

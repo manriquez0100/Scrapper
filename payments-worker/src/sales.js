@@ -1,6 +1,7 @@
 import { PublicError, uuid } from './domain.js';
 
 export const SALE_STATES = ['preparando', 'en_envio', 'entregado'];
+export const SALE_STORES = ['buscalibre', 'amazon', 'mercadolibre', 'abebooks', 'gandhi', 'tobeiradeoza', 'libreroenandanzas'];
 const encoder = new TextEncoder();
 const normalize = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const hash = async value => [...new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)))].map(n => n.toString(16).padStart(2, '0')).join('');
@@ -31,8 +32,9 @@ function date(value, required = false) {
 }
 export function validateSale(body) {
   if (!body || !SALE_STATES.includes(body.status)) throw new PublicError('Selecciona preparando, en envío o entregado.');
+  if (body.store !== undefined && !SALE_STORES.includes(body.store)) throw new PublicError('Selecciona una tienda de compra válida.');
   const costCents = money(body.cost), saleCents = money(body.salePrice, true), expensesCents = money(body.expenses ?? 0);
-  return { customerName: text(body.customerName, 'el nombre del cliente'), bookTitle: text(body.bookTitle, 'el título', 300), imageUrl: coverUrl(body.imageUrl, true),
+  return { customerName: text(body.customerName, 'el nombre del cliente'), bookTitle: text(body.bookTitle, 'el título', 300), imageUrl: coverUrl(body.imageUrl, true), store: body.store || '',
     costCents, saleCents, expensesCents, profitCents: saleCents - costCents - expensesCents,
     soldOn: date(body.soldOn, true), estimatedArrival: date(body.estimatedArrival, body.status === 'en_envio'), status: body.status };
 }
@@ -98,6 +100,7 @@ export class Sales {
       const imageUrl = input.imageUrl || (old?.bookTitle === input.bookTitle ? coverUrl(old.imageUrl) : '') || await this.catalogCover(input.bookTitle);
       const timestamp = new Date();
       const sale = { id, folio: old?.folio || 'LBM-' + id.replaceAll('-', '').slice(0, 10).toUpperCase(), ...input, imageUrl,
+        store: body.store === undefined ? old?.store || '' : input.store,
         paymentOrderId, paymentItemId, createdAt: old?.createdAt || timestamp, updatedAt: timestamp,
         deliveredAt: input.status === 'entregado' ? old?.deliveredAt || timestamp : null };
       const projection = { ...publicSale(sale), searchKeys: await keysFor(sale) };
