@@ -4,9 +4,9 @@ Las tres carpetas (`store`, `Scrapper`, `frontend-agenteVendedor`) tienen una ra
 
 ## Configuración mínima
 
-1. En Mercado Pago Developers → Tus integraciones crea una aplicación para **pagos online / Checkout Pro**, sitio México.
+1. En Mercado Pago Developers → Tus integraciones crea una aplicación para **pagos online / Checkout Pro / API de Orders**, sitio México.
 2. Copia `mercadopago.env.example` a `mercadopago.env` (ya se preparó localmente vacío).
-3. Para pruebas usa una cuenta de vendedor de prueba y su Access Token. Completa `MP_ACCESS_TOKEN`, `MP_MODE=test`, `MP_ENABLED=true` y `MP_STORE_URL` con la URL HTTPS de la tienda de pruebas. No mezcles un vendedor de producción con compradores de prueba. No se usa Public Key porque el checkout redirige al sitio oficial.
+3. Para pruebas usa una cuenta de vendedor de prueba y su Access Token. Completa `MP_ACCESS_TOKEN`, `MP_MODE=test`, `MP_API=orders`, `MP_ENABLED=true` y `MP_STORE_URL` con la URL HTTPS de la tienda de pruebas. No mezcles un vendedor de producción con compradores de prueba. No se usa Public Key porque el checkout redirige al sitio oficial.
 4. Ejecuta `python configure_mercadopago.py --apply` en el backend. Publica las reglas privadas de `store/firestore.rules`; requiere la cuenta de servicio existente y permiso de despliegue.
 5. Inicia el backend y el panel vendedor con los `.bat` existentes. Compila/publica la rama de la tienda en un despliegue de pruebas; no se ha fusionado Mercado Pago a `main`.
 6. Tras probar con vendedor/comprador de prueba, cambia explícitamente a credenciales productivas y `MP_MODE=live`. No compartas tokens en el chat, Git, variables `VITE_` ni archivos públicos.
@@ -15,7 +15,7 @@ Las tres carpetas (`store`, `Scrapper`, `frontend-agenteVendedor`) tienen una ra
 
 El comprador crea `mp_checkout_requests/{uid}` mediante su sesión anónima de Firebase. Solo adjunta IDs de libros, el importe que aceptó y datos de entrega; nunca puede marcar un pago como aprobado. El backend lee hasta 20 fichas actuales, exige stock y `priceIncludesShipping=true`, verifica el importe con centavos y crea `mp_orders/{uuid}`. Si cambió el precio o falta cotizar envío, bloquea el pago para que el comprador actualice su selección o consulte a la librería.
 
-Python crea una preferencia Checkout Pro con caducidad de 30 minutos y guarda la URL oficial. El comprador revisa el total y hace clic en «Continuar en Mercado Pago». No hay cobros automáticos desde la tienda. Un reinicio recupera la preferencia por su referencia externa; un nuevo intento rechazado no oculta un pago previamente aprobado.
+Python crea una orden Checkout Pro en `/v1/orders`, con caducidad de 30 minutos, y guarda `checkout_url`. La creación usa una clave de idempotencia durable. Se mantiene compatibilidad con integraciones existentes mediante `MP_API=preferences`, aunque el panel de Mercado Pago advierte que esa API será descontinuada. El comprador revisa el total y hace clic en «Continuar en Mercado Pago». No hay cobros automáticos desde la tienda. Un reinicio recupera la orden repitiendo la misma solicitud idempotente; un nuevo intento rechazado no oculta un pago previamente aprobado.
 
 La reserva de proveedores no está controlada por esta tienda: revisa existencia/edición con el proveedor antes de preparar el envío. Agregar al carrito no reserva el libro y la compra no dispara pedidos automáticos a proveedores. Las comisiones de Mercado Pago afectan la utilidad; no se añade un recargo oculto al comprador.
 
@@ -29,7 +29,7 @@ Por defecto se concilia cada 30 segundos aproximadamente mientras Python está e
 
 El panel muestra un contador de pagos sin atender y permite activar notificaciones del navegador (requiere panel abierto). Para avisos adicionales completa `MP_SMTP_*` y `MP_NOTIFY_EMAIL`; usa contraseña de aplicación y SMTP con STARTTLS. Los correos se reintentan y podrían duplicarse si el proceso cae después de enviar y antes de registrar la entrega: el identificador del pedido permite reconocerlos. No se envía ningún correo mientras falte configuración.
 
-Opcionalmente configura un receptor público HTTPS **solo para** `/payments/webhook` y su secreto `MP_WEBHOOK_SECRET`; no publiques los endpoints administrativos ni todo el puerto 8000 mediante un túnel. El receptor comprueba firma HMAC y vuelve a consultar el pago. El modo local no depende del Webhook; para avisos continuos incluso con la PC apagada hace falta infraestructura siempre disponible o los avisos nativos de Mercado Pago.
+Opcionalmente configura un receptor público HTTPS **solo para** `/payments/webhook` y su secreto `MP_WEBHOOK_SECRET` (tópico `orders_v2` en el panel de Mercado Pago para API de Orders); no publiques los endpoints administrativos ni todo el puerto 8000 mediante un túnel. El receptor comprueba firma HMAC y vuelve a consultar el pago. El modo local no depende del Webhook; para avisos continuos incluso con la PC apagada hace falta infraestructura siempre disponible o los avisos nativos de Mercado Pago.
 
 ## Dirección aproximada
 
@@ -37,8 +37,12 @@ El botón usa la geolocalización del navegador solo tras una acción del client
 
 ## Pruebas
 
-`python -m unittest test_mercado_pago`: integración FastAPI + repositorio simulado + transporte HTTP de Mercado Pago simulado: precios, stock, envío, firma, rechazo, aprobación repetida, importe/cuenta/moneda/entorno y entrega manual.
+`python -m unittest test_mercado_pago test_mercado_pago_orders`: integración FastAPI + repositorio simulado + transporte HTTP de Mercado Pago simulado: precios, stock, envío, firma, rechazo, aprobación repetida, importe/cuenta/moneda/entorno y entrega manual.
 
 `node test_mercado_pago.mjs` y `npm run build` en la tienda; `npm run build` en el panel vendedor. Las pruebas con transporte simulado no sustituyen una compra Sandbox completa: requiere credenciales reales de pruebas, comprador de prueba y la confirmación de la cuenta. No realizar cargos reales durante QA.
 
 Fuentes oficiales: https://www.mercadopago.com.mx/developers/es/docs/checkout-pro-preferences/overview y https://www.mercadopago.com.mx/developers/es/docs/checkout-pro-preferences/payment-notifications
+
+## Configuración verificada el 3 de diciembre de 2026
+
+Se creó la aplicación `Los libros de la buena memoria` (Checkout Pro / Orders) y se guardó su token de prueba solo en `mercadopago.env`, excluido de Git. `/users/me` confirmó una cuenta `test_user`. La API real creó y consultó una orden `ORDTST` de $10.00 MXN en estado `created`, sin presentar pago. La orden de diagnóstico caduca automáticamente. Esto valida autenticación y creación/consulta de órdenes, pero todavía no una transacción acreditada con tarjeta de prueba. Para probar el regreso completo desde localhost hay que configurar `MP_STORE_URL` con una URL HTTPS de este frontend (túnel o despliegue de la rama); la URL productiva actual todavía no sirve la rama Mercado Pago.

@@ -35,11 +35,12 @@ class Config:
     store_url: str = ''
     webhook_url: str = ''
     webhook_secret: str = ''
+    api: str = 'preferences'  # Compatibility for existing integrations/tests.
 
     @classmethod
     def load(cls):
         load_dotenv(Path(__file__).with_name('mercadopago.env'), override=False)
-        return cls(os.getenv('MP_ACCESS_TOKEN', ''), os.getenv('MP_ENABLED','false').lower() == 'true', os.getenv('MP_MODE','test'), os.getenv('MP_STORE_URL','https://los-libros-de-la-buena-memoria-edks.onrender.com').rstrip('/'), os.getenv('MP_WEBHOOK_URL',''), os.getenv('MP_WEBHOOK_SECRET',''))
+        return cls(os.getenv('MP_ACCESS_TOKEN', ''), os.getenv('MP_ENABLED','false').lower() == 'true', os.getenv('MP_MODE','test'), os.getenv('MP_STORE_URL','https://los-libros-de-la-buena-memoria-edks.onrender.com').rstrip('/'), os.getenv('MP_WEBHOOK_URL',''), os.getenv('MP_WEBHOOK_SECRET',''),os.getenv('MP_API','orders'))
 
 def cents(value):
     try:
@@ -94,6 +95,7 @@ class MercadoPago:
         self.config = config
         self.http = client or httpx.AsyncClient(base_url='https://api.mercadopago.com', timeout=25)
         self.collector = None
+        self.test_account = None
 
     async def call(self, method, path, **kwargs):
         r = await self.http.request(method,path,headers={'Authorization':'Bearer '+self.config.token,**kwargs.pop('headers',{})},**kwargs)
@@ -104,11 +106,22 @@ class MercadoPago:
         if self.collector is None:
             me = await self.call('GET','/users/me')
             self.collector = str(me['id'])
+            self.test_account = 'test_user' in me.get('tags',[])
         return self.collector
 
     async def preference(self, order):
         await self.identify()
         url = self.config.store_url + '/?pedido=' + order['id']
+        if self.config.api == 'orders':
+            if self.config.mode == 'test' and self.test_account is not True:
+                raise ValueError('Las pruebas requieren credenciales de un vendedor de prueba.')
+            payload = {'type':'online','processing_mode':'manual','total_amount':f"{order['totalCents']/100:.2f}",
+                       'external_reference':order['id'],'expiration_time':'PT30M',
+                       'payer':{'email':order['customer']['email']},
+                       'items':[{'external_code':i['id'],'title':i['title'],'unit_price':f"{i['unitCents']/100:.2f}",'quantity':1} for i in order['items']],
+                       'config':{'online':{'success_url':url,'failure_url':url,'pending_url':url,'auto_return':'approved'}}}
+            remote = await self.call('POST','/v1/orders',json=payload,headers={'X-Idempotency-Key':order['id']})
+            return {'id':remote['id'],'init_point':remote.get('checkout_url'),'sandbox_init_point':remote.get('checkout_url'),'api':'orders'}
         payload = {'items':[{'id':i['id'],'title':i['title'],'quantity':1,'currency_id':'MXN','unit_price':i['unitCents']/100} for i in order['items']],
                    'external_reference':order['id'], 'payer':{'name':order['customer']['name'],'email':order['customer']['email']},
                    'back_urls':{k:url for k in ('success','failure','pending')},'auto_return':'approved','binary_mode':True,
@@ -119,8 +132,30 @@ class MercadoPago:
         return await self.call('POST','/checkout/preferences', json=payload, headers={'X-Idempotency-Key':order['id']})
 
     async def payments(self, order):
+        if order.get('api') == 'orders':
+            remote = await self.call('GET','/v1/orders/'+order['remoteOrderId'])
+            return [self.order_payment(order,remote)]
         data = await self.call('GET','/v1/payments/search',params={'external_reference':order['id'],'sort':'date_created','criteria':'desc','limit':50})
         return data.get('results',[])
+
+    def order_payment(self, order, remote):
+        if remote.get('id') != order.get('remoteOrderId'):
+            raise ValueError('El identificador remoto no coincide.')
+        sandbox = str(remote['id']).startswith('ORDTST')
+        if sandbox != (self.config.mode == 'test') or self.test_account != sandbox:
+            raise ValueError('El entorno de la orden no coincide con las credenciales.')
+        status, detail = remote.get('status'), remote.get('status_detail')
+        mapped = {'failed':'rejected','canceled':'cancelled','refunded':'refunded'}.get(status,'pending')
+        transactions = remote.get('transactions') or {}
+        if transactions.get('chargebacks'): mapped='charged_back'
+        elif detail == 'partially_refunded': mapped='partially_refunded'
+        elif status == 'processed' and detail == 'accredited':
+            if cents(remote.get('total_paid_amount')) != order['totalCents']:
+                raise ValueError('El importe acreditado no coincide.')
+            mapped = 'approved'
+        return {'id':remote['id'],'external_reference':remote.get('external_reference'),
+                'collector_id':remote.get('user_id'),'currency_id':remote.get('currency'),
+                'live_mode':not sandbox,'transaction_amount':remote.get('total_amount'),'status':mapped}
 
 class Fulfillment(BaseModel):
     status: str
@@ -195,12 +230,17 @@ class PaymentsService:
             if not order.get('preferenceId'):
                 # Recover a preference created just before a crash, without issuing
                 # another payable URL for the same external reference.
-                found = await self.mp.call('GET','/checkout/preferences/search',params={'external_reference':order['id']})
-                matches = found.get('elements',[])
-                pref = await self.mp.call('GET','/checkout/preferences/'+str(matches[0]['id'])) if matches else await self.mp.preference(order)
+                if self.config.api == 'orders':
+                    # Identical payload + durable UUID guarantees idempotent recovery.
+                    pref = await self.mp.preference(order)
+                else:
+                    found = await self.mp.call('GET','/checkout/preferences/search',params={'external_reference':order['id']})
+                    matches = found.get('elements',[])
+                    pref = await self.mp.call('GET','/checkout/preferences/'+str(matches[0]['id'])) if matches else await self.mp.preference(order)
                 checkout = pref.get('sandbox_init_point') if self.config.mode == 'test' else pref.get('init_point')
                 if not safe_checkout_url(checkout): raise RuntimeError('Mercado Pago no devolvió una URL de pago válida.')
                 fields={'preferenceId':str(pref['id']),'checkoutUrl':checkout,'expiresAt':now()+timedelta(minutes=30)}
+                if pref.get('api') == 'orders': fields.update(api='orders',remoteOrderId=str(pref['id']))
                 await asyncio.to_thread(order_ref.update,fields); order.update(fields)
             await asyncio.to_thread(ref.update,{'status':'ready','updatedAt':now(),'message':'Pedido preparado. Revisa el total y continúa en Mercado Pago.'})
         except ValueError as error:
@@ -288,12 +328,18 @@ class PaymentsService:
         async def webhook(request:Request):
             identifier=request.query_params.get('data.id','')
             if not re.fullmatch(r'[A-Za-z0-9_-]{1,100}',identifier) or not valid_signature(self.config.webhook_secret,request.headers.get('x-signature',''),request.headers.get('x-request-id',''),identifier): raise HTTPException(401,'Firma inválida.')
-            p=await self.mp.call('GET','/v1/payments/'+identifier)
+            is_order=identifier.startswith('ORD')
+            p=await self.mp.call('GET',('/v1/orders/' if is_order else '/v1/payments/')+identifier)
             external=str(p.get('external_reference',''))
             if not re.fullmatch(r'[a-f0-9-]{36}',external): return {'ok':True,'ignored':True}
             ref=self.db.collection('mp_orders').document(external)
             snap=await asyncio.to_thread(ref.get)
-            if snap.exists: await self.reconcile(snap.to_dict(),p)
+            if snap.exists:
+                local = snap.to_dict()
+                if is_order:
+                    await self.mp.identify()
+                    p = self.mp.order_payment(local,p)
+                await self.reconcile(local,p)
             return {'ok':True}
         return router
 
