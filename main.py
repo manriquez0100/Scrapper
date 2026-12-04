@@ -1377,6 +1377,11 @@ app.add_middleware(CatalogCORSMiddleware)
 app.mount("/catalogos", StaticFiles(directory=CATALOG_DIR), name="catalogos")
 
 
+# Mercado Pago is isolated from the scraper and agent lifecycle.
+from mercado_pago import install_payments
+install_payments(app, getattr(catalog_writer, 'db', None))
+
+
 if __name__ == "__main__":
     import uvicorn
 

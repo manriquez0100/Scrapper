@@ -84,3 +84,6 @@ geckodriver.log
 Thumbs.db
 # Firebase configuration (keep credentials private)
 firebase_config.py
+
+# Local Mercado Pago credentials
+mercadopago.env
