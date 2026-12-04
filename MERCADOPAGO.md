@@ -39,7 +39,7 @@ El botón usa la geolocalización del navegador solo tras una acción del client
 
 `python -m unittest test_mercado_pago test_mercado_pago_orders`: integración FastAPI + repositorio simulado + transporte HTTP de Mercado Pago simulado: precios, stock, envío, firma, rechazo, aprobación repetida, importe/cuenta/moneda/entorno y entrega manual.
 
-`node test_mercado_pago.mjs` y `npm run build` en la tienda; `npm run build` en el panel vendedor. Las pruebas con transporte simulado no sustituyen una compra Sandbox completa: requiere credenciales reales de pruebas, comprador de prueba y la confirmación de la cuenta. No realizar cargos reales durante QA.
+`node test_mercado_pago.mjs` y `npm run build` en la tienda; `npm run build` en el panel vendedor. Las pruebas con transporte simulado no sustituyen una compra Sandbox completa. Para Checkout Pro Orders se usan las credenciales de prueba y una tarjeta de prueba, sin sesión de Mercado Pago, desde incógnito; no requiere una cuenta de comprador de prueba. No realizar cargos reales durante QA.
 
 Fuentes oficiales: https://www.mercadopago.com.mx/developers/es/docs/checkout-pro-preferences/overview y https://www.mercadopago.com.mx/developers/es/docs/checkout-pro-preferences/payment-notifications
 
@@ -53,4 +53,20 @@ El ambiente productivo de la aplicación fue activado con autorización del titu
 
 Ejecuta `check_mercadopago.py --production --frontend` para verificar sin cobrar. Cuando la rama de la tienda esté publicada en la URL configurada, `start_mercadopago_production.bat` repite la comprobación, habilita e inicia el backend. El manifiesto Render y los pasos de publicación están en `store/DEPLOY_MERCADOPAGO.md`. Los secretos se quedan en la PC.
 
-No se han configurado un receptor Webhook público ni correo SMTP; se conserva la conciliación local y los avisos del panel. Para notificaciones con la computadora apagada es necesario un receptor siempre disponible o los avisos de la propia app de Mercado Pago. La prueba de acreditación con tarjeta Sandbox continúa pendiente; las pruebas automatizadas y la prueba API de orden sin pagar no la sustituyen.
+No se han configurado un receptor Webhook público ni correo SMTP; se conserva la conciliación local y los avisos del panel. Para notificaciones con la computadora apagada es necesario un receptor siempre disponible o los avisos de la propia app de Mercado Pago.
+
+## Compra Sandbox acreditada · 3 de diciembre de 2026
+
+Se completó una compra real en el entorno Sandbox desde la tienda local, con datos ficticios de entrega y la Mastercard de prueba oficial terminada en 0366, titular APRO, en una ventana de incógnito. No hubo dinero real ni envío.
+
+- Pedido local: `b2437a39-c20d-4744-b4db-8ed840e2b4b7`.
+- Orden remota: `ORDTST01M8ZP7RSBN06HNR2VZ1AGR7PK`.
+- Operación de prueba: `193236599158`; importe: **479.00 MXN**.
+- La consulta autenticada a `/v1/orders/{id}` devolvió `processed / accredited`, `currency=MXN`, `total_amount=479.00` y `total_paid_amount=479.00`, con cuenta `test_user` verificada.
+- El backend concilió automáticamente y guardó `paymentStatus=approved`, `paidAt`, `notificationPending=true`, `alertSeen=false`, `fulfillmentStatus=new` y `mode=test`.
+- La tienda local mostró «Pago confirmado» y el panel vendedor «Compras y envíos 1 pagos por atender», con la compra identificada como PRUEBA. Se conservó el pedido para revisión; no se registró envío ni se enviaron correos.
+- Se corrigió la consulta anticipada de un documento privado aún inexistente: ahora se espera a que la solicitud esté preparada antes de leer la orden, sin ocultar errores de permisos.
+
+El regreso automático apunta todavía al sitio público, que no contiene esta versión. Falta publicar la rama para validar allí la recuperación del pedido con el mismo navegador. Los permisos de notificaciones de escritorio y el envío SMTP no se probaron.
+
+Guía oficial utilizada: https://www.mercadopago.com.mx/developers/es/docs/checkout-pro-orders/integration-test/test-purchase-with-card
