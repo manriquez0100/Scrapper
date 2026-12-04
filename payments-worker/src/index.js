@@ -1,0 +1,88 @@
+import { PublicError, uuid, verifySignature } from './domain.js';
+import { Payments } from './service.js';
+const identities = new Map();
+const json = (value, status = 200, headers = {}) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers } });
+async function body(request) {
+  if (!request.headers.get('content-type')?.startsWith('application/json')) throw new PublicError('Se requiere JSON.', 415);
+  if (Number(request.headers.get('content-length') || 0) > 8192) throw new PublicError('Solicitud demasiado grande.', 413);
+  const reader = request.body?.getReader(); let bytes = 0, text = ''; const decoder = new TextDecoder();
+  if (!reader) throw new PublicError('Faltan los datos.');
+  while (true) { const chunk = await reader.read(); if (chunk.done) break; bytes += chunk.value.length; if (bytes > 8192) { await reader.cancel(); throw new PublicError('Solicitud demasiado grande.', 413); } text += decoder.decode(chunk.value, { stream: true }); }
+  try { return JSON.parse(text + decoder.decode()); } catch { throw new PublicError('JSON inválido.'); }
+}
+async function customer(request, env, http) {
+  const token = request.headers.get('Authorization')?.match(/^Bearer ([A-Za-z0-9._-]{20,8192})$/)?.[1];
+  if (!token) throw new PublicError('Inicia tu sesión de compra desde la tienda.', 401);
+  const cacheKey = env.FIREBASE_PROJECT_ID + ':' + token;
+  const saved = identities.get(cacheKey);
+  if (saved && saved.expires > Date.now()) return saved.uid;
+  const r = await http('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' + encodeURIComponent(env.FIREBASE_API_KEY), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ idToken: token }), signal: AbortSignal.timeout(15000) });
+  const uid = r.ok ? (await r.json()).users?.[0]?.localId : null;
+  if (!uid || !/^[A-Za-z0-9_-]{1,128}$/.test(uid)) throw new PublicError('La sesión no es válida para esta tienda.', 401);
+  if (identities.size >= 256) identities.clear();
+  identities.set(cacheKey, { uid, expires: Date.now() + 60000 }); return uid;
+}
+async function admin(request, env) {
+  const token = request.headers.get('Authorization')?.replace(/^Bearer /, '');
+  if (!env.ADMIN_TOKEN || env.ADMIN_TOKEN.length < 40 || !token) throw new PublicError('Acceso no autorizado.', 401);
+  const bytes = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', bytes.encode(env.ADMIN_TOKEN), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  const suppliedKey = await crypto.subtle.importKey('raw', bytes.encode(token), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const supplied = await crypto.subtle.sign('HMAC', suppliedKey, bytes.encode('admin'));
+  if (!await crypto.subtle.verify('HMAC', key, supplied, bytes.encode('admin'))) throw new PublicError('Acceso no autorizado.', 401);
+}
+export function makeWorker({ serviceFactory = env => new Payments(env), http = (input, options) => fetch(input, options) } = {}) {
+  return {
+    async fetch(request, env) {
+      const origin = request.headers.get('Origin');
+      const allowed = (env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim());
+      const cors = origin && allowed.includes(origin) ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Max-Age': '600' } : {};
+      try {
+        if (origin && !allowed.includes(origin)) throw new PublicError('Origen no permitido.', 403);
+        if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+        const url = new URL(request.url), path = url.pathname;
+        if (request.method === 'GET' && path === '/health') return json({ ok: true, service: 'buena-memoria-pagos', mode: env.MP_MODE, enabled: env.MP_ENABLED === 'true' }, 200, cors);
+        const service = serviceFactory(env);
+        if (request.method === 'POST' && path === '/payments/webhook') {
+          const id = url.searchParams.get('data.id');
+          if (!await verifySignature(env.MP_WEBHOOK_SECRET, request.headers.get('x-signature'), request.headers.get('x-request-id'), id)) throw new PublicError('Firma inválida.', 401);
+          await service.webhook(id);
+          return json({ ok: true }, 200, cors);
+        }
+        if (path.startsWith('/admin/')) {
+          await admin(request, env);
+          if (path === '/admin/ready' && request.method === 'GET') {
+            await service.merchant(); await service.db.get('mp_service_state/health');
+            return json({ ok: true, mode: env.MP_MODE, configured: true, webhookConfigured: Boolean(env.MP_WEBHOOK_SECRET) }, 200, cors);
+          }
+          if (path === '/admin/orders' && request.method === 'GET') {
+            const orders = await service.db.query('mp_orders', null, [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }], 200);
+            return json({ orders: orders.map(({ _name, _updateTime, ...o }) => o), mode: env.MP_MODE, configured: true, error: '' }, 200, cors);
+          }
+          const match = path.match(/^\/admin\/orders\/([a-f0-9-]{36})\/(seen|fulfillment|sync)$/);
+          if (match && uuid(match[1]) && request.method === 'POST') {
+            if (match[2] === 'seen') await service.db.change('mp_orders/' + match[1], () => ({ alertSeen: true }));
+            if (match[2] === 'sync') await service.reconcile(match[1], { force: true });
+            if (match[2] === 'fulfillment') await service.fulfill(match[1], await body(request));
+            return json({ ok: true }, 200, cors);
+          }
+          throw new PublicError('Ruta no encontrada.', 404);
+        }
+        if (request.method === 'POST' && path === '/payments/prepare') {
+          const owner = await customer(request, env, http), data = await body(request);
+          return json(await service.prepare(owner, data.orderId), 200, cors);
+        }
+        const match = path.match(/^\/payments\/orders\/([a-f0-9-]{36})\/sync$/);
+        if (request.method === 'POST' && match && uuid(match[1])) {
+          const owner = await customer(request, env, http);
+          await service.reconcile(match[1], { owner }); return json({ ok: true }, 200, cors);
+        }
+        throw new PublicError('Ruta no encontrada.', 404);
+      } catch (e) {
+        return json({ detail: e instanceof PublicError ? e.message : 'No se pudo completar la operación. Reintenta.', retryable: !(e instanceof PublicError) || e.status >= 500 }, e instanceof PublicError ? e.status : 503, cors);
+      }
+    },
+    async scheduled(event, env, ctx) { ctx.waitUntil(serviceFactory(env).tick()); },
+  };
+}
+export default makeWorker();

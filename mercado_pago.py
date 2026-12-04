@@ -168,6 +168,15 @@ class Fulfillment(BaseModel):
 class PaymentsService:
     def __init__(self, db, config=None, mp=None):
         self.db, self.config = db, config or Config.load()
+        cloud_file = Path(os.getenv('MP_CLOUD_ENV_FILE', 'mercadopago.cloud.env'))
+        if config is None:
+            load_dotenv(cloud_file if cloud_file.is_absolute() else Path(__file__).parent / cloud_file, override=False)
+        self.cloud_url = os.getenv('MP_CLOUD_URL', '').rstrip('/') if config is None else ''
+        self.cloud_token = os.getenv('MP_CLOUD_ADMIN_TOKEN', '') if config is None else ''
+        if self.cloud_url:
+            url = urlparse(self.cloud_url)
+            if url.scheme != 'https' or not (url.hostname or '').endswith('.workers.dev') or url.username or url.query or url.path:
+                raise ValueError('La dirección del servicio de pagos en Cloudflare no es válida.')
         self.mp = mp or MercadoPago(self.config)
         self.orders, self.requests, self.lock = {}, {}, threading.Lock()
         self.watches, self.task, self.last_check = [], None, {}
@@ -186,13 +195,19 @@ class PaymentsService:
             try:
                 if self.db is None: self.error='Firestore no está disponible.'; await asyncio.sleep(30); continue
                 if not self.watches:
-                    self.watches.append(self.db.collection('mp_checkout_requests').where(filter=FieldFilter('status','in',['queued','processing'])).limit(50).on_snapshot(lambda d,c,t:self.capture(self.requests,d,c,t)))
+                    if not self.cloud_url:
+                        self.watches.append(self.db.collection('mp_checkout_requests').where(filter=FieldFilter('status','in',['queued','processing'])).limit(50).on_snapshot(lambda d,c,t:self.capture(self.requests,d,c,t)))
                     self.watches.append(self.db.collection('mp_orders').order_by('createdAt',direction='DESCENDING').limit(200).on_snapshot(lambda d,c,t:self.capture(self.orders,d,c,t)))
+                if self.cloud_url:
+                    self.error = '' if self.cloud_token else 'Falta configurar el acceso privado al servicio de compras.'
+                    await asyncio.sleep(10)
+                    continue
                 if self.config.enabled and self.config.token:
                     await self.mp.identify()
                     with self.lock: rows=list(self.requests.values()); orders=list(self.orders.values())
                     for row in rows: await self.prepare(row)
                     for order in orders:
+                        if order.get('processor') == 'cloudflare': continue
                         if order.get('mode') != self.config.mode: continue
                         delay = 600 if order.get('paymentStatus') == 'approved' else 30
                         if order.get('paymentStatus') in ('refunded','charged_back') or (now()-order['createdAt']).days > 90: continue
@@ -282,6 +297,14 @@ class PaymentsService:
             transaction(self.db.transaction())
         await asyncio.to_thread(apply)
 
+    async def cloud_action(self, identifier, action, body=None):
+        if not self.cloud_url or not self.cloud_token: raise HTTPException(503, 'Configura el acceso privado al servicio de pagos en Cloudflare.')
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(self.cloud_url + '/admin/orders/' + identifier + '/' + action, headers={'Authorization':'Bearer ' + self.cloud_token}, json=body or {})
+        if not response.is_success:
+            raise HTTPException(response.status_code, 'El servicio de pagos no permitió actualizar el pedido. Verifica el pago y los datos de envío.')
+        return {'ok':True}
+
     async def notify_email(self, order):
         if time.monotonic()-self.last_check.get('email:'+order['id'],0)<300: return
         self.last_check['email:'+order['id']]=time.monotonic()
@@ -304,13 +327,18 @@ class PaymentsService:
         @router.get('/orders')
         async def orders():
             with self.lock: values=list(self.orders.values())
-            return {'orders':sorted(values,key=lambda o:o['createdAt'],reverse=True),'error':self.error,'mode':self.config.mode,'configured':bool(self.config.enabled and self.config.token)}
+            return {'orders':sorted(values,key=lambda o:o['createdAt'],reverse=True),'error':self.error,'mode':os.getenv('MP_CLOUD_MODE',self.config.mode) if self.cloud_url else self.config.mode,'provider':'cloudflare' if self.cloud_url else 'local','configured':bool(self.cloud_token) if self.cloud_url else bool(self.config.enabled and self.config.token)}
         @router.post('/orders/{identifier}/seen')
         async def seen(identifier:str):
             await asyncio.to_thread(self.db.collection('mp_orders').document(identifier).update,{'alertSeen':True})
             return {'ok':True}
         @router.post('/orders/{identifier}/fulfillment')
         async def fulfill(identifier:str, body:Fulfillment):
+            if not re.fullmatch(r'[a-f0-9-]{36}', identifier): raise HTTPException(400, 'Pedido inválido.')
+            snapshot = await asyncio.to_thread(self.db.collection('mp_orders').document(identifier).get)
+            if not snapshot.exists: raise HTTPException(404, 'Pedido no encontrado.')
+            if snapshot.to_dict().get('processor') == 'cloudflare':
+                return await self.cloud_action(identifier, 'fulfillment', body.model_dump())
             if body.status == 'shipped':
                 snapshot = await asyncio.to_thread(self.db.collection('mp_orders').document(identifier).get)
                 if not snapshot.exists: raise HTTPException(404, 'Pedido no encontrado.')
