@@ -48,7 +48,7 @@ async function keysFor(sale) {
 export function publicSale(sale) {
   const parts = sale.customerName.trim().split(/\s+/);
   const customerLabel = parts.map(p => p[0].toLocaleUpperCase('es-MX') + '.').join(' ');
-  return { folio: sale.folio, bookTitle: sale.bookTitle, imageUrl: coverUrl(sale.imageUrl), customerLabel, status: sale.status,
+  return { folio: sale.folio, bookTitle: sale.bookTitle, imageUrl: coverUrl(sale.imageUrl), customerName: sale.customerName.trim(), customerLabel, status: sale.status,
     estimatedArrival: sale.estimatedArrival, soldOn: sale.soldOn, deliveredAt: sale.deliveredAt || null, updatedAt: sale.updatedAt };
 }
 function summaryDelta(stats, old, sale) {
@@ -132,9 +132,15 @@ export class Sales {
     const normalized = normalize(text(query, 'el nombre, título o folio', 300));
     if (normalized.length < 3) throw new PublicError('Escribe al menos 3 caracteres.');
     const rows = await this.db.query(this.publicCollection, { fieldFilter: { field: { fieldPath: 'searchKeys' }, op: 'ARRAY_CONTAINS', value: { stringValue: await hash(normalized) } } }, null, 11);
-    // Build the response explicitly: no costs, profits, full names or index keys.
-    return { orders: await Promise.all(rows.slice(0, 10).map(async row => ({ folio: row.folio, bookTitle: row.bookTitle,
-      imageUrl: coverUrl(row.imageUrl) || await this.catalogCover(row.bookTitle), customerLabel: row.customerLabel,
-      status: row.status, estimatedArrival: row.estimatedArrival, soldOn: row.soldOn, deliveredAt: row.deliveredAt || null, updatedAt: row.updatedAt }))), more: rows.length > 10 };
+    // Only the customer name is added; contact details and financial fields stay private.
+    return { orders: await Promise.all(rows.slice(0, 10).map(async row => {
+      // Older projections stored initials only. Resolve the recorded name without
+      // changing the sale, profit totals or existing search keys.
+      const legacy = row.customerName ? null : await this.db.get(this.privateCollection + '/' + row.id);
+      return { folio: row.folio, bookTitle: row.bookTitle,
+        imageUrl: coverUrl(row.imageUrl) || await this.catalogCover(row.bookTitle),
+        customerName: String(row.customerName || legacy?.customerName || ''), customerLabel: row.customerLabel,
+        status: row.status, estimatedArrival: row.estimatedArrival, soldOn: row.soldOn, deliveredAt: row.deliveredAt || null, updatedAt: row.updatedAt };
+    })), more: rows.length > 10 };
   }
 }

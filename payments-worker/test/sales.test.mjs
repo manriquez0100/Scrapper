@@ -43,16 +43,16 @@ test('atomic sale edits keep profit totals accurate and reject stale updates',as
   await sales.save(id,{...form,status:'entregado',version:current._updateTime});
   assert.ok((await db.get('sales_ledger/'+id)).deliveredAt);
 });
-test('public tracking searches accents, names, book phrases and folios without financial or personal fields',async()=>{
+test('public tracking shows the recorded name but no financial or contact fields',async()=>{
   const db=new Memory(),sales=new Sales(db);await sales.save(id,form);
   const response=await sales.search('Maria del Carmen Perez');assert.equal(response.orders.length,1);
-  assert.equal(response.orders[0].customerLabel,'M. D. C. P.');assert.equal(response.orders[0].status,'preparando');
+  assert.equal(response.orders[0].customerName,form.customerName);assert.equal(response.orders[0].customerLabel,'M. D. C. P.');assert.equal(response.orders[0].status,'preparando');
   assert.equal((await sales.search('heroe de las')).orders.length,1);
   assert.equal((await sales.search(response.orders[0].folio)).orders.length,1);
   assert.equal((await sales.search('no existe')).orders.length,0);
   await assert.rejects(sales.search('ab'));
   const raw=JSON.stringify(response);
-  for(const value of ['María del Carmen Pérez','costCents','saleCents','expensesCents','profitCents','searchKeys','customerName','700.25'])assert.ok(!raw.includes(value));
+  for(const value of ['costCents','saleCents','expensesCents','profitCents','searchKeys','phone','email','street','700.25'])assert.ok(!raw.includes(value));
 });
 test('sandbox sales stay separate; list pagination is bounded and the summary spans all pages',async()=>{
   const db=new Memory(),sales=new Sales(db,'test');
@@ -120,4 +120,15 @@ test('purchase stores are validated, editable and private; legacy edits retain t
   assert.ok(!('store' in (await sales.search(form.bookTitle)).orders[0]));
   assert.ok(!('store' in await db.get('sales_public/'+id)));
   assert.equal((await db.get('sales_ledger_stats/all')).profitCents,39860);
+});
+
+test('existing tracking entries resolve the full name without writes or private data disclosure',async()=>{
+  const db=new Memory(),sales=new Sales(db);await sales.save(id,form);
+  delete db.rows.get('sales_public/'+id).customerName;
+  Object.assign(db.rows.get('sales_ledger/'+id),{phone:'SECRET PHONE',email:'SECRET EMAIL',address:'SECRET ADDRESS'});
+  const revision=db.revision;
+  const response=await sales.search(form.bookTitle);
+  assert.equal(response.orders[0].customerName,form.customerName);
+  assert.equal(db.revision,revision);
+  for(const secret of ['SECRET PHONE','SECRET EMAIL','SECRET ADDRESS','profitCents','costCents'])assert.ok(!JSON.stringify(response).includes(secret));
 });
