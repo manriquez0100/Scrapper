@@ -46,3 +46,11 @@ Fuentes oficiales: https://www.mercadopago.com.mx/developers/es/docs/checkout-pr
 ## Configuración verificada el 3 de diciembre de 2026
 
 Se creó la aplicación `Los libros de la buena memoria` (Checkout Pro / Orders) y se guardó su token de prueba solo en `mercadopago.env`, excluido de Git. `/users/me` confirmó una cuenta `test_user`. La API real creó y consultó una orden `ORDTST` de $10.00 MXN en estado `created`, sin presentar pago. La orden de diagnóstico caduca automáticamente. Esto valida autenticación y creación/consulta de órdenes, pero todavía no una transacción acreditada con tarjeta de prueba. Para probar el regreso completo desde localhost hay que configurar `MP_STORE_URL` con una URL HTTPS de este frontend (túnel o despliegue de la rama); la URL productiva actual todavía no sirve la rama Mercado Pago.
+
+## Producción preparada
+
+El ambiente productivo de la aplicación fue activado con autorización del titular. `mercadopago.env` contiene la credencial real validada mediante una consulta de autenticación, `MP_MODE=live`, `MP_API=orders` y `MP_ENABLED=false` hasta publicar el frontend. La configuración anterior se conservó en `mercadopago.test.env`; ambos archivos están excluidos de Git. No se creó una orden productiva ni se hizo un cargo real.
+
+Ejecuta `check_mercadopago.py --production --frontend` para verificar sin cobrar. Cuando la rama de la tienda esté publicada en la URL configurada, `start_mercadopago_production.bat` repite la comprobación, habilita e inicia el backend. El manifiesto Render y los pasos de publicación están en `store/DEPLOY_MERCADOPAGO.md`. Los secretos se quedan en la PC.
+
+No se han configurado un receptor Webhook público ni correo SMTP; se conserva la conciliación local y los avisos del panel. Para notificaciones con la computadora apagada es necesario un receptor siempre disponible o los avisos de la propia app de Mercado Pago. La prueba de acreditación con tarjeta Sandbox continúa pendiente; las pruebas automatizadas y la prueba API de orden sin pagar no la sustituyen.

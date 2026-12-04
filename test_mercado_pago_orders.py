@@ -37,4 +37,12 @@ class OrdersTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):await mp.preference({'id':'a'})
         finally:await client.aclose()
 
+    async def test_test_account_cannot_create_live_orders(self):
+        async def handler(request):return httpx.Response(200,json={'id':99,'tags':['test_user']})
+        client=httpx.AsyncClient(base_url='https://api.mercadopago.com',transport=httpx.MockTransport(handler))
+        mp=MercadoPago(Config('fake',True,'live','https://shop.example.test',api='orders'),client)
+        try:
+            with self.assertRaises(ValueError):await mp.preference({'id':'a'})
+        finally:await client.aclose()
+
 if __name__=='__main__':unittest.main()

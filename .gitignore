@@ -87,3 +87,4 @@ firebase_config.py
 
 # Local Mercado Pago credentials
 mercadopago.env
+mercadopago.*.env

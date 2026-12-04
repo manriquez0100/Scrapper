@@ -39,7 +39,8 @@ class Config:
 
     @classmethod
     def load(cls):
-        load_dotenv(Path(__file__).with_name('mercadopago.env'), override=False)
+        configured = Path(os.getenv('MP_ENV_FILE','mercadopago.env'))
+        load_dotenv(configured if configured.is_absolute() else Path(__file__).parent / configured, override=False)
         return cls(os.getenv('MP_ACCESS_TOKEN', ''), os.getenv('MP_ENABLED','false').lower() == 'true', os.getenv('MP_MODE','test'), os.getenv('MP_STORE_URL','https://los-libros-de-la-buena-memoria-edks.onrender.com').rstrip('/'), os.getenv('MP_WEBHOOK_URL',''), os.getenv('MP_WEBHOOK_SECRET',''),os.getenv('MP_API','orders'))
 
 def cents(value):
@@ -115,6 +116,8 @@ class MercadoPago:
         if self.config.api == 'orders':
             if self.config.mode == 'test' and self.test_account is not True:
                 raise ValueError('Las pruebas requieren credenciales de un vendedor de prueba.')
+            if self.config.mode == 'live' and self.test_account is not False:
+                raise ValueError('Producción requiere credenciales de una cuenta real, no de prueba.')
             payload = {'type':'online','processing_mode':'manual','total_amount':f"{order['totalCents']/100:.2f}",
                        'external_reference':order['id'],'expiration_time':'PT30M',
                        'payer':{'email':order['customer']['email']},
@@ -190,12 +193,14 @@ class PaymentsService:
                     with self.lock: rows=list(self.requests.values()); orders=list(self.orders.values())
                     for row in rows: await self.prepare(row)
                     for order in orders:
+                        if order.get('mode') != self.config.mode: continue
                         delay = 600 if order.get('paymentStatus') == 'approved' else 30
                         if order.get('paymentStatus') in ('refunded','charged_back') or (now()-order['createdAt']).days > 90: continue
                         if time.monotonic()-self.last_check.get(order['id'],0) < delay: continue
                         self.last_check[order['id']] = time.monotonic()
                         await self.reconcile(order)
                     for order in orders:
+                        if order.get('mode') != self.config.mode: continue
                         if order.get('paymentStatus') == 'approved' and order.get('notificationPending') and os.getenv('MP_NOTIFY_EMAIL'): await self.notify_email(order)
                     self.error = ''
                 else: self.error='Mercado Pago pendiente de activar: configura mercadopago.env.'
