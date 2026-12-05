@@ -1381,6 +1381,9 @@ app.mount("/catalogos", StaticFiles(directory=CATALOG_DIR), name="catalogos")
 from mercado_pago import install_payments
 install_payments(app, getattr(catalog_writer, 'db', None))
 
+from card_exports import card_exports_router
+app.include_router(card_exports_router())
+
 
 if __name__ == "__main__":
     import uvicorn

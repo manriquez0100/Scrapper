@@ -1,7 +1,10 @@
+from catalog_formats import digital_reason
 import firebase_admin
 from firebase_admin import credentials, firestore
 import json
 import os
+from pathlib import Path
+from dotenv import load_dotenv
 from datetime import datetime
 
 # Importar configuracion de Firebase
@@ -19,16 +22,21 @@ class FirebaseUploader:
     
     def initialize_firebase(self):
         """Configurar credenciales y conexion a Firebase"""
+        backend_dir = Path(__file__).resolve().parent
+        load_dotenv(backend_dir / ".env")
+        self.enabled = False
         try:
             # Verificar si Firebase ya esta inicializado
             if not firebase_admin._apps:
                 
                 # Buscar archivo de credenciales especifico del proyecto store-ea555
-                credentials_file = "store-ea555-firebase-adminsdk-4znay-c3f26d3ea7.json"
+                credentials_file = Path(os.getenv("FIREBASE_SERVICE_ACCOUNT_KEY_PATH") or os.getenv("GOOGLE_APPLICATION_CREDENTIALS") or "store-ea555-firebase-adminsdk-4znay-c3f26d3ea7.json")
+                if not credentials_file.is_absolute():
+                    credentials_file = backend_dir / credentials_file
                 
                 if os.path.exists(credentials_file):
                     cred = credentials.Certificate(credentials_file)
-                    print("Usando credenciales: " + credentials_file)
+                    print("Usando credenciales: " + str(credentials_file))
                 elif CONFIG_AVAILABLE and FIREBASE_CONFIG.get('project_id') not in ['tu-project-id-aqui', 'NECESITA_CONFIGURARSE']:
                     # Usar configuracion del archivo firebase_config.py si esta completa
                     cred = credentials.Certificate(FIREBASE_CONFIG)
@@ -41,10 +49,10 @@ class FirebaseUploader:
                     print("3. O configure las variables de entorno de Google Cloud")
                     
                     # Intentar usar archivo JSON de credenciales genérico
-                    generic_credentials_file = "firebase-credentials.json"
+                    generic_credentials_file = backend_dir / "firebase-credentials.json"
                     if os.path.exists(generic_credentials_file):
                         cred = credentials.Certificate(generic_credentials_file)
-                        print("Usando archivo de credenciales: " + generic_credentials_file)
+                        print("Usando archivo de credenciales: " + str(generic_credentials_file))
                     else:
                         # Usar credenciales por defecto del sistema
                         cred = credentials.ApplicationDefault()
@@ -53,6 +61,11 @@ class FirebaseUploader:
                 firebase_admin.initialize_app(cred)
             
             self.db = firestore.client()
+            expected_project = os.getenv("FIREBASE_PROJECT_ID")
+            if expected_project and self.db.project != expected_project:
+                self.db = None
+                raise RuntimeError("El proyecto de las credenciales no coincide con FIREBASE_PROJECT_ID.")
+            self.enabled = True
             print("Conexion a Firebase establecida")
             
         except Exception as e:
@@ -74,6 +87,8 @@ class FirebaseUploader:
         Returns:
             str: ID del documento creado o None si falla
         """
+        if digital_reason(libro_data):
+            return None
         if not self.db:
             print("No hay conexion a Firebase")
             return None

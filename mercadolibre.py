@@ -168,7 +168,7 @@ def _shipping_text(page_text: str) -> str:
     return value.strip(" -·")[:140] or "No disponible"
 
 
-def extraer_desde_html(html: str, url: str) -> Dict[str, str]:
+def extraer_desde_html(html: str, url: str) -> Dict[str, Any]:
     """Extrae los datos estables del HTML recibido desde la URL del libro."""
     parser = _ProductHTMLParser()
     parser.feed(html)
@@ -194,9 +194,11 @@ def extraer_desde_html(html: str, url: str) -> Dict[str, str]:
     condition = re.search(r"\b(Nuevo|Usado|Reacondicionado)\b", text, re.I)
     details = _details(unescape(description))
     image = _first_string(product.get("image")) or meta.get("og:image") or meta.get("twitter:image") or ""
+    from product_images import gallery_from_html
+    images = gallery_from_html(html, url, 'mercadolibre', product.get('image', []), image)
     return {
         "nombre": unescape(title), "precio": price, "moneda": (offers.get("priceCurrency") if isinstance(offers, dict) else "") or "MXN",
-        "url_imagen": image, "descripcion": unescape(description), "condicion": condition.group(1).capitalize() if condition else "No disponible",
+        "url_imagen": images[0] if images else image, "image_urls": images, "descripcion": unescape(description), "condicion": condition.group(1).capitalize() if condition else "No disponible",
         "envio": _shipping_text(text), "url_libro": url,
         "autor": details.get("autor", "No disponible"), "editorial": details.get("editorial", "No disponible"),
         "idioma": details.get("idioma", "No disponible"), "anio_publicacion": details.get("anio_publicacion", "No disponible"),
@@ -400,26 +402,25 @@ def extraer_resultados_busqueda(driver, max_results: int = 5) -> List[Dict[str, 
 def _detectar_captcha_o_login(driver) -> bool:
     """Detecta si hay captcha, muro de login o verificación de cuenta en la página."""
     captcha_indicators = [
-        "abuse-captcha-container",
-        "abuse-china-wall",
-        "recaptcha",
-        "g-recaptcha",
-        "#/captcha/wall",
-        "account-verification",
-        "andes-button--loud",  # Botón de verificación
+        '#abuse-captcha-container', '.abuse-captcha-container', 'abuse-captcha-container',
+        '.abuse-china-wall', '.g-recaptcha', 'input[name="captcha"]',
+        'form[action*="account-verification"]', 'iframe[title*="recaptcha challenge"]',
     ]
     for indicator in captcha_indicators:
         try:
-            if driver.find_elements(By.CSS_SELECTOR, indicator):
+            if any(element.is_displayed() for element in driver.find_elements(By.CSS_SELECTOR, indicator)):
                 return True
         except:
             continue
     # Verificar en URL
     current_url = driver.current_url.lower()
-    if any(x in current_url for x in ["/captcha/", "recaptcha", "account-verification", "gz/account"]):
+    if any(x in current_url for x in ["/captcha/", "#/captcha/", "account-verification", "gz/account", '/login', '/auth/']):
         return True
-    page_source_lower = driver.page_source.lower()
-    if any(x in page_source_lower for x in ["recaptcha", "verificación de cuenta", "verifica tu cuenta", "para continuar, verifica"]):
+    try:
+        visible_text = driver.find_element(By.TAG_NAME, 'body').text.lower()
+    except Exception:
+        visible_text = ''
+    if any(x in visible_text for x in ["verificación de cuenta", "verifica tu cuenta", "para continuar, verifica", 'confirma que eres humano', 'confirma que no eres un robot']):
         return True
     return False
 

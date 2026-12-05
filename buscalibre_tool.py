@@ -1,3 +1,5 @@
+from catalog_formats import digital_reason, product_format
+from scraper_checkpoint import skip_book_url
 """Buscalibre search tool - thin wrapper around buscalibreUpdating_11.py"""
 
 import sys
@@ -340,10 +342,14 @@ def extraer_detalle_libro(driver, url_libro, numero_producto, ganancia_envio: fl
 
         info_completa.update(extraer_entrega_buscalibre(driver))
         
-        info_completa['url_libro'] = url_libro
+        info_completa['url_libro'] = driver.current_url or url_libro
+        info_completa['formato'] = product_format(driver.page_source, 'buscalibre') or 'No disponible'
         
         driver.close()
         driver.switch_to.window(ventana_original)
+        if digital_reason(info_completa):
+            skip_book_url(url_libro, 'Libro digital excluido del catálogo.')
+            return None
         return info_completa
     except Exception as e:
         print(f"Error extrayendo detalle: {e}")
@@ -355,9 +361,12 @@ def extraer_detalle_libro(driver, url_libro, numero_producto, ganancia_envio: fl
         return None
 
 
+from scraper_checkpoint import pending_book_urls
+
+
 def search_buscalibre_sync(
     query: str,
-    max_results: int = 5,
+    max_results: int=15,
     ganancia_envio: float = 200,
     on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
@@ -399,9 +408,9 @@ def search_buscalibre_sync(
         productos = wait.until(EC.presence_of_all_elements_located((By.CSS_SELECTOR, ".box-producto")))
         productos = productos[:max_results]
         
-        for i, producto in enumerate(productos, 1):
+        urls=[extraer_url_libro(producto) for producto in productos]
+        for i, url in enumerate(pending_book_urls([u for u in urls if u]), 1):
             try:
-                url = extraer_url_libro(producto)
                 if not url:
                     continue
                 detail = extraer_detalle_libro(driver, url, i, ganancia_envio)
@@ -418,6 +427,7 @@ def search_buscalibre_sync(
                     "url": detail.get('url_libro', ''),
                     "image_url": detail.get('url_imagen_hq', ''),
                     "editorial": detail.get('editorial', 'No disponible'),
+                    "format": detail.get('formato', 'No disponible'),
                     "pages": detail.get('num_paginas', 'No disponible'),
                     "description": detail.get('descripcion', 'No disponible'),
                     "delivery_estimate": detail.get('delivery_estimate', 'No disponible'),
@@ -446,7 +456,7 @@ def search_buscalibre_sync(
 
 async def search_buscalibre(
     query: str,
-    max_results: int = 5,
+    max_results: int=15,
     ganancia_envio: float = 200,
     on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
@@ -455,7 +465,7 @@ async def search_buscalibre(
             # Add 120 second timeout to prevent hanging
             return await asyncio.wait_for(
                 asyncio.to_thread(search_buscalibre_sync, query, max_results, ganancia_envio, on_result),
-                timeout=120.0
+                timeout=None if os.getenv("SCRAPER_PROGRESS_FILE") else 120.0
             )
         except asyncio.TimeoutError:
             return {"results": [], "error": "Search timed out after 120 seconds"}

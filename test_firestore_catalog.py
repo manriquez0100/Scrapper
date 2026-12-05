@@ -2,16 +2,32 @@
 
 import unittest
 import logging
+import tempfile
+from pathlib import Path
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from firestore_catalog import FirestoreCatalogWriter, catalog_document_id, prepare_catalog_book_document
+from firestore_catalog import catalog_document_id, prepare_catalog_book_document, persist_catalog_books
+from catalog_cache import CatalogCache
 
 
 class FakeDocument:
     def __init__(self):
         self.calls = []
+        self.data = {}
 
     def set(self, document, merge=False):
         self.calls.append((document, merge))
+        self.data.update(deepcopy(document))
+
+    def get(self, transaction=None):
+        return SimpleNamespace(exists=bool(self.data), to_dict=lambda:deepcopy(self.data))
+
+
+class FakeTransaction:
+    def set(self, reference, document, merge=False):
+        reference.set(document, merge)
 
 
 class FakeCollection:
@@ -29,10 +45,24 @@ class FakeDatabase:
     def collection(self, name):
         return self.collections.setdefault(name, FakeCollection())
 
+    def transaction(self):
+        return FakeTransaction()
+
 
 class FirestoreCatalogTests(unittest.TestCase):
     def setUp(self):
         logging.disable(logging.CRITICAL)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        cache = CatalogCache(Path(folder.name) / 'catalog.sqlite3')
+        patcher = patch('firestore_catalog.get_catalog_cache', return_value=cache)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        public_index = patch('public_catalog_index.publish_public_index', return_value=0)
+        public_index.start()
+        self.addCleanup(public_index.stop)
+        from firestore_catalog import _recent_saves
+        _recent_saves.clear()
         self.book = {
             "title": "Segunda Fundación", "author": "Isaac Asimov", "price": "$ 289",
             "price_original": "$ 89", "url": "https://example.test/segunda-fundacion",
@@ -56,15 +86,99 @@ class FirestoreCatalogTests(unittest.TestCase):
 
     def test_saves_each_result_with_merge(self):
         database = FakeDatabase()
-        writer = FirestoreCatalogWriter(db=database, enabled=True)
-        self.assertEqual(writer.persist([self.book], "fundación"), 1)
-        document = database.collection("books").documents[catalog_document_id(self.book)]
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database,enabled=True)), patch('firebase_admin.firestore.transactional',lambda fn:fn):
+            self.assertEqual(persist_catalog_books([self.book], "fundación"), 1)
+        document = next(iter(database.collection("books").documents.values()))
         self.assertEqual(len(document.calls), 1)
         self.assertTrue(document.calls[0][1])
 
-    def test_returns_zero_when_firestore_is_disabled(self):
-        writer = FirestoreCatalogWriter(enabled=False)
-        self.assertEqual(writer.persist([self.book], "fundación"), 0)
+    def test_retry_updates_same_offer_and_preserves_previous_search_terms(self):
+        database = FakeDatabase()
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database,enabled=True)), patch('firebase_admin.firestore.transactional',lambda fn:fn):
+            persist_catalog_books([self.book], 'primera consulta')
+            persist_catalog_books([{**self.book,'price':'$ 299'}], 'consulta reanudada')
+        documents=database.collection('books').documents
+        self.assertEqual(len(documents),1)
+        document=next(iter(documents.values())).data
+        self.assertEqual(document['searchTerms'], ['primera consulta','consulta reanudada'])
+        self.assertEqual(len(document['priceHistory']),1)
+        self.assertEqual(document['priceHistory'][0]['price'],299)
+
+    def test_failed_persistence_raises_so_query_stays_pending(self):
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(enabled=False,db=None)):
+            with self.assertRaisesRegex(RuntimeError,'Firestore'):
+                persist_catalog_books([self.book], 'fundación')
+
+    def test_publication_is_immediate_and_failed_publication_can_retry_without_rewriting_book(self):
+        database = FakeDatabase()
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database, enabled=True)), \
+             patch('firebase_admin.firestore.transactional', lambda fn: fn), \
+             patch('public_catalog_index.publish_public_index', side_effect=[RuntimeError('quota'), 0]) as publish:
+            with self.assertRaisesRegex(RuntimeError, 'índice de búsqueda'):
+                persist_catalog_books([self.book], 'fundación')
+            self.assertEqual(persist_catalog_books([self.book], 'fundación'), 1)
+        document = next(iter(database.collection('books').documents.values()))
+        self.assertEqual(len(document.calls), 1)
+        self.assertEqual(publish.call_count, 2)
+        self.assertTrue(all(call.kwargs['force'] for call in publish.call_args_list))
+
+    def test_identical_retry_is_confirmed_without_a_second_write_or_read(self):
+        database = FakeDatabase()
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database, enabled=True)), patch('firebase_admin.firestore.transactional', lambda fn: fn):
+            self.assertEqual(persist_catalog_books([self.book, self.book], 'fundación'), 1)
+            document = next(iter(database.collection('books').documents.values()))
+            timestamp = document.data['updatedAt']
+            with patch.object(document, 'get', side_effect=AssertionError('unexpected duplicate read')):
+                self.assertEqual(persist_catalog_books([self.book], 'fundación'), 1)
+            self.assertEqual(len(document.calls), 1)
+            self.assertEqual(document.data['updatedAt'], timestamp)
+
+    def test_unchanged_after_memory_cache_expires_does_not_write(self):
+        from firestore_catalog import _recent_saves
+        database = FakeDatabase()
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database, enabled=True)), patch('firebase_admin.firestore.transactional', lambda fn: fn):
+            persist_catalog_books([self.book], 'fundación')
+            _recent_saves.clear()
+            persist_catalog_books([self.book], 'fundación')
+        document = next(iter(database.collection('books').documents.values()))
+        self.assertEqual(len(document.calls), 1)
+
+    def test_changed_price_and_return_to_previous_price_are_both_saved(self):
+        database = FakeDatabase()
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database, enabled=True)), patch('firebase_admin.firestore.transactional', lambda fn: fn):
+            for price in ('$ 289', '$ 299', '$ 289'):
+                persist_catalog_books([{**self.book, 'price': price}], 'fundación')
+        document = next(iter(database.collection('books').documents.values()))
+        self.assertEqual(len(document.calls), 3)
+        self.assertEqual(document.data['price'], 289)
+
+    def test_unchanged_secondary_supplier_does_not_flip_card_or_write(self):
+        from firestore_catalog import _recent_saves
+        database = FakeDatabase()
+        other = {**self.book, 'source': 'mercadolibre', 'url': 'https://other.test/book'}
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database, enabled=True)), patch('firebase_admin.firestore.transactional', lambda fn: fn):
+            persist_catalog_books([self.book], 'fundación')
+            persist_catalog_books([other], 'fundación')
+            _recent_saves.clear()
+            persist_catalog_books([self.book], 'fundación')
+        document = next(iter(database.collection('books').documents.values()))
+        self.assertEqual(len(document.calls), 2)
+        self.assertEqual(document.data['source'], 'mercadolibre')
+
+    def test_galleries_stay_with_their_offer_and_survive_partial_updates(self):
+        database=FakeDatabase()
+        first={**self.book,'image_urls':['https://example.test/cover.jpg','https://example.test/back.jpg']}
+        second={**self.book,'source':'mercadolibre','url':'https://example.test/otra-oferta','image_url':'https://example.test/otra-portada.jpg'}
+        with patch('firestore_catalog.catalog_writer',SimpleNamespace(db=database,enabled=True)),patch('firebase_admin.firestore.transactional',lambda fn:fn):
+            persist_catalog_books([first],'primera')
+            persist_catalog_books([self.book],'actualización sin galería')
+            saved=next(iter(database.collection('books').documents.values())).data
+            self.assertEqual(saved['imageUrls'],first['image_urls'])
+            persist_catalog_books([second],'otra oferta')
+        saved=next(iter(database.collection('books').documents.values())).data
+        self.assertEqual(saved['imageUrls'],[second['image_url']])
+        original=next(p for p in saved['priceHistory'] if p['url']==first['url'])
+        self.assertEqual(original['imageUrls'],first['image_urls'])
 
 
 if __name__ == "__main__":

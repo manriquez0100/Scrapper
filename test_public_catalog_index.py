@@ -1,0 +1,95 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from catalog_cache import CatalogCache
+from public_catalog_index import publish_public_index
+
+
+class PublicIndexTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.cache = CatalogCache(Path(folder.name) / 'catalog.sqlite3')
+        self.cache.set_state('ready', '1')
+        self.writes = {}
+        self.calls = 0
+
+        def document(identifier):
+            def save(value, **kwargs):
+                self.writes[identifier] = value
+                self.calls += 1
+            return SimpleNamespace(set=save, delete=lambda **kwargs: self.writes.pop(identifier, None))
+        self.client = SimpleNamespace(collection=lambda name: SimpleNamespace(document=document))
+        for index in range(45):
+            self.cache.record(str(index), {'title': f'Libro {index}', 'author': 'Autora', 'price': 200,
+                                          'markupMXN': 100, 'category': 'Literatura'})
+
+    def test_unchanged_publication_has_zero_extra_writes(self):
+        initial = publish_public_index(self.client, self.cache, force=True)
+        self.assertGreater(initial, 1)
+        self.assertEqual(publish_public_index(self.client, self.cache, force=True), 0)
+        self.assertEqual(self.calls, initial)
+        self.assertEqual(self.writes['manifest']['total'], 45)
+
+    def test_price_update_changes_one_sort_bucket_and_manifest(self):
+        publish_public_index(self.client, self.cache, force=True)
+        self.cache.record('1', {'title': 'Libro 1', 'author': 'Autora', 'price': 350, 'category': 'Literatura'})
+        self.assertEqual(publish_public_index(self.client, self.cache, force=True), 2)
+        entry = next(self.writes[bucket]['entries']['1'] for bucket in self.writes['manifest']['buckets']
+                     if '1' in self.writes[bucket]['entries'])
+        self.assertEqual(entry['price'], 350)
+
+    def test_photo_update_needs_no_public_index_write(self):
+        publish_public_index(self.client, self.cache, force=True)
+        self.cache.record('1', {'title': 'Libro 1', 'author': 'Autora', 'price': 200,
+                                'category': 'Literatura', 'imageUrl': 'https://example.test/cover.jpg'})
+        self.assertEqual(publish_public_index(self.client, self.cache, force=True), 0)
+
+    def test_prices_support_legacy_values_and_missing_quotes(self):
+        from public_catalog_index import public_price
+        self.assertEqual(public_price({'price': '$ 1,299.90'}), 1299.9)
+        self.assertEqual(public_price({'price': '', 'precio': '350.50'}), 350.5)
+        for value in (None, '', 'Consultar', 0, float('inf'), float('nan')):
+            self.assertEqual(public_price({'price': value}), 0)
+
+    def test_new_book_updates_one_bucket_and_manifest_without_private_fields(self):
+        publish_public_index(self.client, self.cache, force=True)
+        old_buckets = self.writes['manifest']['buckets'][:]
+        self.cache.record('new', {'title': 'Educación en México', 'author': 'Autora',
+                                   'category': 'Literatura', 'price': 350, 'markupMXN': 100})
+        self.assertEqual(publish_public_index(self.client, self.cache, force=True), 2)
+        manifest = self.writes['manifest']
+        self.assertEqual(manifest['total'], 46)
+        self.assertTrue(all(bucket in self.writes for bucket in old_buckets))
+        entry = next(self.writes[bucket]['entries']['new'] for bucket in manifest['buckets']
+                     if 'new' in self.writes[bucket]['entries'])
+        self.assertEqual(set(entry), {'title', 'text', 'category', 'price', 'source', 'firstEdition'})
+        self.assertEqual(entry['price'], 350)
+        self.assertIn('educacion en mexico', entry['text'])
+
+    def test_first_editions_require_explicit_bibliographic_evidence(self):
+        from public_catalog_index import collection_metadata
+        for title in ('Kafka en la orilla (1ª edición)', 'Earthlings (First Edition)',
+                      'Primera edición en español', 'Libro, 1. edición'):
+            self.assertTrue(collection_metadata({'title': title})['firstEdition'], title)
+        for title in ('Novela', 'Primera edición, facsímil', 'First Edition Library reprint',
+                      'Not a first edition', 'No es una primera edición', 'Primera edición, reimpresión'):
+            self.assertFalse(collection_metadata({'title': title, 'source': 'abebooks'})['firstEdition'], title)
+        self.assertFalse(collection_metadata({'source': 'tobeiradeoza'})['firstEdition'])
+        self.assertEqual(collection_metadata({'url': 'https://www.abebooks.com/amazonas'})['source'], 'abebooks')
+
+    def test_source_changes_update_shelf_membership_without_exposing_other_fields(self):
+        publish_public_index(self.client, self.cache, force=True)
+        self.cache.record('1', {'title': 'Libro 1', 'author': 'Autora', 'price': 200,
+                                'category': 'Literatura', 'source': 'tobeiradeoza'})
+        self.assertEqual(publish_public_index(self.client, self.cache, force=True), 2)
+        entry = next(self.writes[bucket]['entries']['1'] for bucket in self.writes['manifest']['buckets']
+                     if '1' in self.writes[bucket]['entries'])
+        self.assertEqual(entry['source'], 'tobeiradeoza')
+        self.assertFalse(entry['firstEdition'])
+
+
+if __name__ == '__main__':
+    unittest.main()

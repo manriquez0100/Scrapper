@@ -34,7 +34,10 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from mercadolibre import _detectar_captcha_o_login, extraer_desde_html, setup_chrome_driver
 from default_queries import DEFAULT_QUERIES
+from scraper_checkpoint import ScanCheckpoint, pending_book_urls, skip_book_url
+from catalog_formats import digital_reason, product_format
 from firestore_catalog import catalog_writer, persist_catalog_books
+from mercadolibre_pacing import MercadoLibrePacing, MercadoLibreVerificationRequired
 
 
 MERCADOLIBRE_HOME = "https://www.mercadolibre.com.mx/"
@@ -125,17 +128,8 @@ def _parse_price(value: Any) -> float:
 
 
 def _sale_price(cost: float, margin: float) -> float:
-    """Aplica margen y una terminación comercial, por ejemplo 840 -> 839."""
-    price = cost + max(margin, 0)
-    rounded = int(round(price))
-    unit = rounded % 10
-    if unit == 0:
-        return float(rounded - 1)
-    if 1 <= unit <= 5:
-        return float((rounded // 10) * 10 - 1)
-    if unit >= 6:
-        return float((rounded // 10) * 10 + 9)
-    return float(rounded)
+    """Keep the gross price; Firestore normalization applies the ending once."""
+    return float(cost + max(margin, 0))
 
 
 def _find_search_box(driver, wait: WebDriverWait):
@@ -283,11 +277,15 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
             pass
 
         if _detectar_captcha_o_login(driver):
-            return None
+            raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA al abrir una publicación.')
 
         data = extraer_desde_html(driver.page_source, driver.current_url)
         title = " ".join(data.get("nombre", "").split())
         if not title:
+            return None
+        offered_format = product_format(driver.page_source, "mercadolibre")
+        if digital_reason({"url": driver.current_url, "title": title, "format": offered_format}):
+            skip_book_url(url, "Libro digital excluido del catálogo.")
             return None
         cost = _parse_price(data.get("precio"))
         final_price = _sale_price(cost, margin) if cost else 0.0
@@ -298,14 +296,16 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
         delivery = _delivery_from_page(driver, data.get("envio", ""))
         seller = _seller_from_page(driver)
         return {
-            "title": title,
+            "title": title, "format": offered_format or "No disponible",
             "author": data.get("autor", "No disponible"),
-            "price": f"$ {final_price:,.0f}" if final_price else "No disponible",
+            "price": final_price if final_price else "No disponible",
+            "total_cost_mxn": cost, "markup_mxn": max(margin, 0),
             "price_original": f"$ {cost:,.0f}" if cost else "No disponible",
             "currency": data.get("moneda", "MXN") or "MXN",
             "availability": bool(cost),
             "url": driver.current_url,
             "image_url": data.get("url_imagen", ""),
+            "image_urls": data.get('image_urls', []),
             "editorial": data.get("editorial", "No disponible"),
             "pages": pages,
             "description": data.get("descripcion", "No disponible"),
@@ -315,6 +315,8 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
             **seller,
             "source": "mercadolibre",
         }
+    except MercadoLibreVerificationRequired:
+        raise
     except Exception as error:
         print(f"No se pudo leer la publicación de Mercado Libre: {error}")
         return None
@@ -329,7 +331,7 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
 
 def search_mercadolibre_sync(
     query: str,
-    max_results: int = 5,
+    max_results: int=15,
     ganancia_envio: float = 200,
     on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
     debugger_address: Optional[str] = None,
@@ -339,10 +341,27 @@ def search_mercadolibre_sync(
     browser: str = "edge",
 ) -> Dict[str, Any]:
     """Busca libros escribiendo la consulta en Mercado Libre y lee cada ficha."""
-    driver = _setup_driver(debugger_address, user_data_dir, chrome_profile, use_chrome_profile, browser)
+    try:
+        with MercadoLibrePacing() as pacing:
+            return _search_with_pacing(query, max_results, ganancia_envio, on_result,
+                                       debugger_address, user_data_dir, chrome_profile,
+                                       use_chrome_profile, browser, pacing)
+    except Exception as error:
+        return {'results': [], 'error': str(error), 'stop_batch': True,
+                'verification_required': isinstance(error, MercadoLibreVerificationRequired)}
+
+
+def _search_with_pacing(query, max_results, ganancia_envio, on_result, debugger_address,
+                        user_data_dir, chrome_profile, use_chrome_profile, browser, pacing):
+    driver = None
     results: List[Dict[str, Any]] = []
     try:
+        pacing.wait(search=True)
+        driver = _setup_driver(debugger_address, user_data_dir, chrome_profile, use_chrome_profile, browser)
+        driver.set_page_load_timeout(40)
         driver.get(MERCADOLIBRE_HOME)
+        if _detectar_captcha_o_login(driver):
+            raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA o verificación al entrar.')
         wait = WebDriverWait(driver, 20)
         search_box = _find_search_box(driver, wait)
         if not search_box:
@@ -350,17 +369,20 @@ def search_mercadolibre_sync(
 
         search_box.click()
         _pause(0.35, 1.1)
+        pacing.wait()
         _enter_search_query(search_box, query)
 
         try:
-            wait.until(lambda browser: bool(_result_urls(browser, 1)))
+            wait.until(lambda browser: _detectar_captcha_o_login(browser) or bool(_result_urls(browser, 1)))
         except TimeoutException:
+            if _detectar_captcha_o_login(driver):
+                raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA durante la búsqueda.')
             return {"results": [], "error": "Search results not found"}
         if _detectar_captcha_o_login(driver):
-            return {"results": [], "error": "Captcha or login wall detected"}
+            raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA o inicio de sesión.')
 
-        for url in _result_urls(driver, max(max_results, 1)):
-            _pause(1.8, 4.5)
+        for url in pending_book_urls(_result_urls(driver, max(max_results, 1))):
+            pacing.wait()
             book = _read_product_page(driver, url, ganancia_envio)
             if not book:
                 continue
@@ -370,18 +392,25 @@ def search_mercadolibre_sync(
                     on_result(book)
                 except Exception as callback_error:
                     print(f"No se pudo publicar el libro recién leído: {callback_error}")
-            _pause(2.2, 5.5)
         return {"results": results}
+    except MercadoLibreVerificationRequired as error:
+        pacing.block()
+        return {'results': results,
+                'error': f'{error} Se conservó el avance. Requiere verificación manual y un descanso de 15 minutos antes de reanudar.',
+                'stop_batch': True, 'verification_required': True}
     except Exception as error:
-        return {"results": [], "error": str(error)}
+        return {"results": results, "error": str(error)}
     finally:
-        if not getattr(driver, "_mercadolibre_attached_browser", False):
-            driver.quit()
+        if driver is not None and not getattr(driver, "_mercadolibre_attached_browser", False):
+            try:
+                driver.quit()
+            except Exception:
+                pass
 
 
 async def search_mercadolibre(
     query: str,
-    max_results: int = 5,
+    max_results: int=15,
     ganancia_envio: float = 200,
     on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
     debugger_address: Optional[str] = None,
@@ -393,8 +422,9 @@ async def search_mercadolibre(
     """Versión asíncrona protegida para consumir desde FastAPI."""
     async with _search_semaphore:
         try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(
+            # Request pacing can legitimately take several minutes. An outer
+            # timeout left the Selenium thread running after the caller failed.
+            return await asyncio.to_thread(
                     search_mercadolibre_sync,
                     query,
                     max_results,
@@ -405,11 +435,7 @@ async def search_mercadolibre(
                     chrome_profile,
                     use_chrome_profile,
                     browser,
-                ),
-                timeout=180.0,
             )
-        except asyncio.TimeoutError:
-            return {"results": [], "error": "Search timed out after 180 seconds"}
         except Exception as error:
             return {"results": [], "error": f"Search error: {error}"}
 
@@ -422,7 +448,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Busca libros en Mercado Libre México con navegación visible.")
     parser.add_argument("queries", nargs="*", help="Libros, autores o temas a buscar.")
     parser.add_argument("--limit", type=int, default=20, help="Máximo de consultas predeterminadas a procesar.")
-    parser.add_argument("--max-results", type=int, default=5, help="Máximo de publicaciones a leer por consulta.")
+    parser.add_argument("--max-results", type=int, default=15, help="Máximo de publicaciones a leer por consulta.")
     parser.add_argument("--ganancia-envio", type=float, default=200.0, help="Margen agregado al precio en MXN.")
     parser.add_argument("--browser", choices=("chrome", "edge"), default="edge", help="Navegador a usar (por defecto: edge).")
     parser.add_argument("--chrome-debugger-address", help="Chrome remoto, por ejemplo 127.0.0.1:9222.")
@@ -438,8 +464,10 @@ def main() -> None:
     user_data_dir = args.chrome_user_data_dir or (Path(os.getenv("LOCALAPPDATA", "")) / default_user_data)
     queries = args.queries or DEFAULT_QUERIES
     queries = queries[:max(args.limit, 1)]
+    progress = ScanCheckpoint(queries)
+    queries = progress.queries
     searches = []
-    for index, query in enumerate(queries, 1):
+    for index, query in progress.pending():
         print(f"[{index}/{len(queries)}] Buscando: {query}")
 
         saved_count = 0
@@ -451,6 +479,7 @@ def main() -> None:
                 print("[AVISO] Firebase no está disponible; no se guardó la ficha.")
                 return
             saved = persist_catalog_books([{**book, "source": "mercadolibre"}], query)
+            progress.record_book(index,book,saved)
             saved_count += saved
             print(f"[OK] Publicado en Firebase: {book.get('title', 'Libro sin título')}")
 
@@ -468,15 +497,15 @@ def main() -> None:
             )
         )
         searches.append({"query": query, "saved_to_firebase": saved_count, **result})
-        if "captcha" in str(result.get("error", "")).lower():
+        error = result.get('error') or ('Se encontraron libros, pero no se guardaron en Firebase.' if result.get('results') and not saved_count else None)
+        progress.finish(index, error=error, saved=saved_count)
+        if result.get('stop_batch') or "captcha" in str(result.get("error", "")).lower():
             print("[AVISO] Mercado Libre solicitó verificación; se detiene el lote para no insistir.")
             break
-        if index < len(queries):
-            pause_seconds = random.uniform(15, 35)
-            print(f"[PAUSA] Esperando {pause_seconds:.0f}s antes de la siguiente consulta.")
-            time.sleep(pause_seconds)
+        # The shared limiter enforces the interval across CLI/API processes and
+        # restarts, including the first query after resuming a checkpoint.
     print(json.dumps({"searches": searches}, ensure_ascii=False, indent=2))
-    if not any(search.get("results") for search in searches):
+    if any(search.get('error') for search in searches) or not any(search.get("results") for search in searches):
         raise SystemExit(1)
 
 

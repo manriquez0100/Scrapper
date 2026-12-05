@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+from catalog_formats import digital_reason
+
 import hashlib
 import logging
 import os
 import re
+import json
+import time
+import threading
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
+from product_images import image_urls
+from catalog_cache import get_catalog_cache
+from catalog_pricing import pricing_fields
 
 # Nombres de meses en español para formatear la fecha de llegada
 MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre']
@@ -96,8 +105,10 @@ def prepare_catalog_book_document(book: Dict[str, Any], search_query: str) -> Di
     price_value = _money_value(raw_price)
     price_text = _clean_text(book.get("priceText") or raw_price)
     price_original = _clean_text(book.get("price_original") or book.get("precio_original"))
-    return {
-        "id": __import__('hashlib').sha256(_clean_text(book.get("url") or book.get("url_libro")).encode("utf-8")).hexdigest()[:24],
+    images = image_urls([book.get('image_url') or book.get('imageUrl') or book.get('url_imagen') or book.get('url_imagen_hq'),
+                         book.get('image_urls'), book.get('imageUrls'), book.get('urls_imagenes')])
+    document = {
+        "id": catalog_document_id(book),
         "title": title,
         "author": _clean_text(book.get("author") or book.get("autor"), "No disponible"),
         # Firestore preserves Python numeric values as number fields.  The
@@ -110,7 +121,7 @@ def prepare_catalog_book_document(book: Dict[str, Any], search_query: str) -> Di
         "currency": _clean_text(book.get("currency"), "MXN"),
         "availability": bool(book.get("availability", True)),
         "url": _clean_text(book.get("url") or book.get("url_libro")),
-        "imageUrl": _clean_text(book.get("image_url") or book.get("url_imagen") or book.get("url_imagen_hq")),
+        "imageUrl": images[0] if images else '', 'imageUrls': images,
         "editorial": _clean_text(book.get("editorial"), "No disponible"),
         "pages": _pages_value(book.get("pages") or book.get("num_paginas")),
         "description": _clean_text(book.get("description") or book.get("descripcion"), "Descripción no disponible."),
@@ -127,37 +138,48 @@ def prepare_catalog_book_document(book: Dict[str, Any], search_query: str) -> Di
         "condition": _clean_text(book.get("condition"), "No disponible"),
         "sellerName": _clean_text(book.get("seller_name") or book.get("sellerName"), "No disponible"),
         "sellerReputation": _clean_text(book.get("seller_reputation") or book.get("sellerReputation"), "No disponible"),
+        "sellerRating": book.get("seller_rating"),
         "sellerSales": _clean_text(book.get("seller_sales") or book.get("sellerSales"), "No disponible"),
         "sellerUrl": _clean_text(book.get("seller_url") or book.get("sellerUrl")),
+        "sellerLocation": _clean_text(book.get("seller_location"), "No disponible"),
+        "originCountry": _clean_text(book.get("origin_country"), "No disponible"),
+        "sourcePrice": _money_value(book.get("source_price")),
+        "sourceCurrency": _clean_text(book.get("source_currency")),
+        "exchangeRate": _money_value(book.get("exchange_rate")),
+        "exchangeRateDate": _clean_text(book.get("exchange_rate_date")),
+        "exchangeRateSource": _clean_text(book.get("exchange_rate_source")),
+        "priceIncludesShipping": book.get("price_includes_shipping"),
+        "shippingNotes": _clean_text(book.get("shipping_notes")),
+        "shippingPriceUSD": book.get("shipping_price_usd"),
+        **({'shippingCostMXN': _money_value(book['shipping_cost_mxn'])} if book.get('shipping_cost_mxn') is not None else {}),
+        "sourceTotalUSD": book.get("source_total_usd"),
+        "totalCostMXN": book.get("total_cost_mxn"),
+        "markupMXN": book.get("markup_mxn"),
         "source": _clean_text(book.get("source"), "buscalibre"),
         "searchTerms": [_clean_text(search_query)],
         "qualityScore": _positive_int(book.get("qualityScore")),
         "coverTone": _cover_tone(title),
         "updatedAt": datetime.now(timezone.utc),
     }
+    if book.get('pricingRuleVersion'):
+        document['pricingRuleVersion'] = book['pricingRuleVersion']
+        document['priceBeforeMarketing'] = book.get('priceBeforeMarketing')
+    document.update(pricing_fields(document))
+    return document
 
 
 catalog_writer = None
 
 
-# Inicializar FirebaseUploader al importar el módulo
+# Initialize credentials without spending a document read on every worker import.
 try:
     from firebase_uploader import FirebaseUploader
     catalog_writer = FirebaseUploader()
-    # Verificar si la conexión fue exitosa probando un get simple
-    try:
-        # Intentar acceder a la colección para verificar que Firebase funciona
-        test_ref = catalog_writer.db.collection('books').limit(1)
-        test_ref.get()
-        catalog_writer.enabled = True
-    except Exception:
-        # Firebase inicializado pero sin conexión real - deshabilitado
-        catalog_writer.enabled = False
 except ImportError:
     # FirebaseUploader no disponible - catalog_writer se mantendrá en None
     catalog_writer = type('MockCatalogWriter', (), {'enabled': False})()
 except Exception:
-    catalog_writer.enabled = False
+    catalog_writer = type('MockCatalogWriter', (), {'enabled': False, 'db': None})()
 
 
 def catalog_document_id(book: Dict[str, Any]) -> str:
@@ -181,6 +203,15 @@ def _book_id_from_book(book: Dict[str, Any]) -> str:
     return hashlib.sha256(title.encode("utf-8")).hexdigest()[:24]
 
 
+_recent_saves = OrderedDict()
+_recent_saves_lock = threading.RLock()
+
+
+def _stable(document):
+    return {key: value for key, value in document.items()
+            if key not in ('updatedAt', 'date', 'exchangeRateDate')}
+
+
 def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) -> int:
     """Save all found books supporting price comparison.
     
@@ -192,70 +223,111 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
     """
     from firebase_admin import firestore
     
-    db = firestore.client()
-    collection_name = 'books'
-    saved_count = 0
+    if not catalog_writer.enabled or catalog_writer.db is None:
+        raise RuntimeError("Firestore no está disponible. Revisa las credenciales del backend.")
+    db = catalog_writer.db
+    collection_name = os.getenv("FIREBASE_CATALOG_COLLECTION", "books")
+    saved_count = written_count = unchanged_count = cached_count = 0
     
+    @firestore.transactional
+    def upsert(transaction, doc_ref, catalog_book):
+        snapshot = doc_ref.get(transaction=transaction)
+        existing = snapshot.to_dict() if snapshot.exists else {}
+        prices = list(existing.get("priceHistory") or [])
+        previous_offer = next((p for p in prices if p.get('url') == catalog_book['url'] and p.get('source') == catalog_book['source']), {})
+        if not previous_offer and existing.get('url') == catalog_book['url'] and existing.get('source') == catalog_book['source']:
+            previous_offer = existing
+        images = image_urls([catalog_book['imageUrls'], previous_offer.get('imageUrls', []), previous_offer.get('imageUrl')])
+        catalog_book = {**catalog_book, 'imageUrls': images, 'imageUrl': images[0] if images else ''}
+        entry = {
+            "format": catalog_book["format"],
+            "price": catalog_book["price"],
+            "priceText": catalog_book["priceText"],
+            "source": catalog_book["source"],
+            "url": catalog_book["url"],
+            "date": datetime.now(timezone.utc).isoformat(),
+            'imageUrl': catalog_book['imageUrl'], 'imageUrls': images,
+            **({'shippingCostMXN': catalog_book['shippingCostMXN']} if 'shippingCostMXN' in catalog_book else {}),
+            **{key: catalog_book[key] for key in (
+                "sellerName", "sellerReputation", "sellerRating", "sellerUrl", "sellerLocation",
+                "originCountry", "sourcePrice", "sourceCurrency", "exchangeRate",
+                "exchangeRateDate", "exchangeRateSource", "priceIncludesShipping",
+                "shippingNotes", "delivery",
+                "shippingPriceUSD",
+                "sourceTotalUSD", "totalCostMXN", "markupMXN",
+            )},
+        }
+        previous_terms = existing.get("searchTerms") or []
+        if isinstance(previous_terms, str):
+            previous_terms = [previous_terms]
+        terms = list(dict.fromkeys([*previous_terms, search_query]))
+        offer_changed = _stable(previous_offer) != _stable(entry)
+        if not offer_changed:
+            entry = previous_offer
+        prices = [p for p in prices if not (p.get('url') == entry['url'] and p.get('source') == entry['source'])]
+        prices.append(entry)
+        # An unchanged secondary offer must not flip the public card back and
+        # forth between suppliers and cause a write on every repeated scan.
+        same_root = existing.get('url') == catalog_book['url'] and existing.get('source') == catalog_book['source']
+        root_changed = same_root and any(existing.get(k) != v for k, v in _stable(catalog_book).items() if k != 'searchTerms')
+        changed = not existing or offer_changed or root_changed or terms != previous_terms
+        if not changed:
+            return existing, False
+        payload = {**(catalog_book if offer_changed or same_root else existing),
+                   'updatedAt': catalog_book['updatedAt'], 'priceHistory': prices, 'searchTerms': terms}
+        transaction.set(doc_ref, payload, merge=True)
+        return {**existing, **payload}, True
+
+    # Repeated callback/batch results for one offer are a single transaction.
+    unique_books = {}
     for book in books:
+        reason = digital_reason(book)
+        if reason:
+            logger.info('Digital edition excluded: %s (%s)', book.get('title') or book.get('nombre'), reason)
+            continue
+        unique_books[(_book_id_from_book(book), book.get('source', 'buscalibre'), book.get('url', ''))] = book
+    for book in unique_books.values():
         # Normalize to our catalog schema
         catalog_book = prepare_catalog_book_document(book, search_query)
         book_id = _book_id_from_book(catalog_book)
+        catalog_book["id"] = book_id
         
-        # Check if document already exists
-        doc_ref = db.collection(collection_name).document(book_id)
-        doc_snapshot = doc_ref.get()
-        
-        if doc_snapshot.exists:
-            # Document exists - merge new price into existing price list
-            existing = doc_snapshot.to_dict()
-            current_prices = existing.get('priceHistory', [])
-            new_price_entry = {
-                'price': catalog_book.get('price', 0),
-                'priceText': catalog_book.get('priceText', 'No disponible'),
-                'source': catalog_book.get('source', 'buscalibre'),
-                'url': catalog_book.get('url', ''),
-                'date': datetime.now(timezone.utc).isoformat(),
-            }
-            # Replace a record from the same source URL so a new scrape
-            # refreshes its price instead of leaving a stale top-level price.
-            matching_index = next(
-                (index for index, item in enumerate(current_prices)
-                 if item.get('url') == new_price_entry.get('url')),
-                None,
-            )
-            if matching_index is None:
-                current_prices.append(new_price_entry)
-            else:
-                current_prices[matching_index] = new_price_entry
-            # Update the document with the (possibly updated) price history
-            doc_ref.set({
-                **catalog_book,
-                'priceHistory': current_prices,
-                'updatedAt': datetime.now(timezone.utc),
-            }, merge=True)
-            # Always set top-level price fields from the latest price entry
-            if current_prices:
-                latest_price = current_prices[-1]
-                doc_ref.update({
-                    'price': latest_price.get('price'),
-                    'priceText': latest_price.get('priceText'),
-                })
-            saved_count += 1
-        else:
-            # New document - initialize with price history
-            catalog_book['priceHistory'] = [{
-                'price': catalog_book.get('price', 0),
-                'priceText': catalog_book.get('priceText', 'No disponible'),
-                'source': catalog_book.get('source', 'buscalibre'),
-                'url': catalog_book.get('url', ''),
-                'date': datetime.now(timezone.utc).isoformat(),
-            }]
-            # Set top-level price fields for immediate access
-            doc_ref.set({
-                **catalog_book,
-                'priceHistory': catalog_book['priceHistory'],
-            }, merge=False)
-            saved_count += 1
+        fingerprint = json.dumps(_stable(catalog_book), sort_keys=True, default=str)
+        cache_key = (db, collection_name, book_id, fingerprint)
+        # Short-lived process cache also removes the second read when main.py
+        # receives a result via callback and again in the final result batch.
+        with _recent_saves_lock:
+            recent = _recent_saves.get(cache_key)
+            if recent and time.monotonic() - recent[0] < 300:
+                get_catalog_cache().record(book_id, recent[1])
+                cached_count += 1
+                saved_count += 1
+                continue
+            doc_ref = db.collection(collection_name).document(book_id)
+            document, written = upsert(db.transaction(), doc_ref, catalog_book)
+            get_catalog_cache().record(book_id, document)
+            # Invalidate other fingerprints of this title after any transaction:
+            # A -> B -> A must not mistake the last A for an already saved value.
+            for key in [k for k in _recent_saves if k[:3] == cache_key[:3]]:
+                del _recent_saves[key]
+            _recent_saves[cache_key] = (time.monotonic(), document)
+            while len(_recent_saves) > 2048:
+                _recent_saves.popitem(last=False)
+            written_count += int(written)
+            unchanged_count += int(not written)
+        saved_count += 1
     
-    logger.info("Saved %d catalog books to Firestore (search: '%s').", saved_count, search_query)
+    logger.info("Catalog processed=%d; writes=%d; unchanged=%d; recent_cache_hits=%d (search: '%s').",
+                saved_count, written_count, unchanged_count, cached_count, search_query)
+    if saved_count:
+        try:
+            from public_catalog_index import publish_public_index
+            # A successfully saved scraper result must become searchable now,
+            # even when the periodic background publication is not due yet.
+            publish_public_index(db, force=True)
+        except Exception:
+            logger.exception('No se pudo actualizar el índice público; las fichas ya guardadas se conservan.')
+            raise RuntimeError('Las fichas se guardaron en Firebase, pero no se pudo publicar el índice de búsqueda. Reanuda para completar la publicación sin reinsertarlas.')
+    # Return confirmed/processed books, including unchanged ones, so durable
+    # scraper checkpoints never retry a valid no-op as a persistence failure.
     return saved_count

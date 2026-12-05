@@ -1,0 +1,288 @@
+"""Ejecución de CLI con progreso durable; nunca usa un modelo de lenguaje."""
+import asyncio
+import os
+from pathlib import Path
+import subprocess
+import sys
+from datetime import datetime, timezone
+from uuid import uuid4
+from fastapi import APIRouter, HTTPException
+from default_queries import DEFAULT_QUERIES
+from scraper_checkpoint import ScanCheckpoint, atomic_json, read_checkpoint, progress_view, checkpoint_busy
+
+SOURCES = {'buscalibre':'poblar.py', 'mercadolibre':'scrapperMercadoLibre.py',
+           'amazon':'scrapperAmazon.py', 'abebooks':'scrapperAbeBooks.py',
+           'tobeiradeoza':'scrapperTobeiraDeOza.py', 'gandhi':'scrapperGandhi.py', 'libreroenandanzas':'scrapperLibreroEnAndanzas.py'}
+ACTIVE = {'queued', 'running', 'stopping'}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class CatalogJobs:
+    def __init__(self, folder=None):
+        self.backend = Path(__file__).resolve().parent
+        self.folder = Path(folder) if folder else self.backend / 'logs' / 'scraper_jobs'
+        self.manifest = self.folder / 'jobs.json'
+        self.jobs = read_checkpoint(self.manifest).get('jobs', {})
+        self.tasks, self.processes = {}, {}
+        self.owner_lock = None
+
+    def persist(self):
+        atomic_json(self.manifest, {'jobs': self.jobs})
+
+    def recover(self, auto_resume=False):
+        self.folder.mkdir(parents=True, exist_ok=True)
+        if os.name == 'nt':
+            import msvcrt
+            handle = (self.folder / 'jobs.lock').open('a+b')
+            if os.fstat(handle.fileno()).st_size == 0:
+                handle.write(b'1'); handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                handle.close()
+                raise RuntimeError('Otro backend ya administra los scrapers del catálogo.')
+            self.owner_lock = handle
+        for job in self.jobs.values():
+            if job['status'] in ACTIVE:
+                job.update(status='interrupted', finished_at=now(), error='El backend se detuvo. Puedes reanudar desde el avance guardado.')
+        self.persist()
+        if auto_resume:
+            latest={}
+            for job in self.jobs.values(): latest[job['kind']]=job
+            for job in latest.values():
+                if job['status']=='interrupted' and job.get('resume_on_start',True) and not job.get('deep_request_id') and not checkpoint_busy(job['progress_file']):
+                    self.resume(job['id'])
+
+    def view(self, job):
+        progress = progress_view(read_checkpoint(job['progress_file']))
+        error=job.get('error','')
+        if job['status']=='failed' and (not error or error.startswith('Quedan consultas pendientes')):
+            error=self.failure_reason(job)
+        return {key: value for key,value in {**job, 'error':error,'progress': progress,
+                'resumable': job['status'] not in ACTIVE and progress['pending'] > 0}.items()
+                if key not in ('progress_file', 'cancel_requested', 'pid', 'queries','log_offset')}
+
+    def failure_reason(self, job):
+        content=''
+        try:
+            with Path(job['log_file']).open('rb') as log:
+                log.seek(0,2);end=log.tell()
+                log.seek(max(job.get('log_offset',0),end-12000))
+                content=log.read().decode('utf-8',errors='replace').lower()
+        except OSError:
+            pass
+        if 'quota exceeded' in content or 'resourceexhausted' in content:
+            return 'Firestore agotó su cuota (429). No se pudo continuar guardando; el checkpoint se conserva para reanudar cuando vuelva a estar disponible.'
+        if 'cookies' in content and 'winerror 32' in content:
+            return 'Amazon no pudo copiar las cookies porque el perfil habitual de Edge está en uso. Cierra ese perfil y reanuda Amazon; no se reinicia el contador.'
+        if 'firestore no está disponible' in content or 'firestore no est' in content:
+            return 'Firestore no está disponible para guardar las fichas. Revisa el servicio y su cuota antes de reanudar; el avance se conserva.'
+        failures=read_checkpoint(job['progress_file']).get('failures',{})
+        if failures:
+            return str(list(failures.values())[-1])[:1000]
+        return job.get('error') or 'El scraper terminó antes de completar la consulta. Se conserva el checkpoint para reanudar.'
+
+    def dispatch_all(self, query=None, restart=False):
+        jobs,errors=[],[]
+        requested=query.strip() if query and query.strip() else None
+        if requested and len(requested)>2000:
+            raise HTTPException(422,'La búsqueda es demasiado larga.')
+        for kind in SOURCES:
+            active=next((j for j in self.jobs.values() if j['kind']==kind and j['status'] in ACTIVE),None)
+            if active:
+                jobs.append({**self.view(active),'dispatch':'already_running'})
+                if restart or active['query']!=requested:
+                    errors.append({'kind':kind,'detail':'Esta fuente ya tiene otra ejecución activa; no se reemplazó. Paúsala para cambiar la consulta o reiniciar.'})
+                continue
+            try:
+                jobs.append(self.start(kind,requested,restart))
+            except Exception as error:
+                errors.append({'kind':kind,'detail':str(error.detail) if isinstance(error,HTTPException) else str(error)})
+        return {'jobs':jobs,'errors':errors,'requested_sources':list(SOURCES),'status':'partial' if errors else 'accepted'}
+
+    def get(self, identifier):
+        if identifier not in self.jobs:
+            raise HTTPException(404, 'Trabajo de scraper no encontrado.')
+        return self.jobs[identifier]
+
+    def command(self, job):
+        command = [sys.executable, '-u', str(self.backend / 'scrappers' / SOURCES[job['kind']])]
+        if not job['query']:
+            command.extend(['--limit', str(len(job['queries']))])
+        command.extend(['--max-results', '15'])
+        if job['kind'] == 'mercadolibre':
+            command.extend(['--browser', 'edge'])
+        if job['kind'] == 'amazon' and os.getenv('AMAZON_USE_EDGE_PROFILE', '').lower() in ('1', 'true'):
+            command.append('--usar-perfil-edge')
+        if job['query']:
+            command.extend(['--', job['query']])
+        return command
+
+    def start(self, kind, query=None, restart=False):
+        if kind not in SOURCES:
+            raise HTTPException(404, 'Fuente no encontrada.')
+        existing = next((j for j in self.jobs.values() if j['kind'] == kind and j['status'] in ACTIVE), None)
+        if existing:
+            raise HTTPException(409, f'Ya hay un scraper de {kind} activo. Páusalo antes de iniciar otro.')
+        if any(j['kind'] == kind and checkpoint_busy(j['progress_file']) for j in self.jobs.values()):
+            raise HTTPException(409, 'Un proceso anterior de esta fuente sigue trabajando. Su avance se conserva; espera a que termine antes de iniciar otro.')
+        query = query.strip() if query and query.strip() else None
+        if query and len(query) > 2000:
+            raise HTTPException(422, 'La búsqueda es demasiado larga.')
+        previous=next((j for j in reversed(list(self.jobs.values())) if j['kind']==kind and j['query']==query),None)
+        if previous and not restart:
+            return self.resume(previous['id'])
+        identifier = str(uuid4())
+        queries = [query] if query else list(DEFAULT_QUERIES)
+        progress_file = self.folder / f'{identifier}.progress.json'
+        checkpoint = ScanCheckpoint(queries, progress_file)
+        checkpoint.write()
+        job = {'id': identifier, 'kind': kind, 'query': query, 'queries': queries,
+               'status':'queued', 'created_at':now(), 'started_at':None, 'finished_at':None,
+               'exit_code':None, 'log_file':str(self.folder / f'{identifier}.log'),
+               'progress_file':str(progress_file), 'attempts':1, 'cancel_requested':False,'resume_on_start':True}
+        self.jobs[identifier] = job
+        self.persist()
+        self.tasks[identifier] = asyncio.create_task(self.run(job))
+        return self.view(job)
+
+    def resume(self, identifier):
+        job = self.get(identifier)
+        if job['status'] in ACTIVE:
+            return self.view(job)
+        if checkpoint_busy(job['progress_file']):
+            raise HTTPException(409, 'El proceso original sigue ejecutando esta tarea. No se lanzará una copia; el avance se seguirá actualizando.')
+        if any(j['kind'] == job['kind'] and j['status'] in ACTIVE for j in self.jobs.values()):
+            raise HTTPException(409, 'Esta fuente ya tiene otro trabajo activo.')
+        if not self.view(job)['resumable']:
+            return self.view(job)
+        job.update(status='queued', finished_at=None, exit_code=None, error='', cancel_requested=False,
+                   attempts=job.get('attempts', 1)+1,resume_on_start=True)
+        self.persist()
+        self.tasks[identifier] = asyncio.create_task(self.run(job))
+        return self.view(job)
+
+    async def run(self, job):
+        identifier = job['id']
+        if job.get('cancel_requested'):
+            return
+        job.update(status='running', started_at=now())
+        self.persist()
+        try:
+            env = {**os.environ, 'SCRAPER_PROGRESS_FILE': job['progress_file'], 'PYTHONUNBUFFERED':'1', 'PYTHONIOENCODING':'utf-8'}
+            with Path(job['log_file']).open('ab') as output:
+                job['log_offset']=output.tell()
+                process = subprocess.Popen(self.command(job), cwd=self.backend, env=env, stdout=output, stderr=subprocess.STDOUT)
+                self.processes[identifier] = process
+                job['pid'] = process.pid
+                self.persist()
+                job['exit_code'] = await asyncio.to_thread(process.wait)
+            progress = self.view(job)['progress']
+            job['status'] = 'cancelled' if job.get('cancel_requested') else 'completed' if progress['completed'] == progress['total'] else 'failed'
+            if job['status'] == 'failed':
+                job['error'] = self.failure_reason(job)
+        except asyncio.CancelledError:
+            job.update(status='interrupted', error='Ejecución interrumpida; se conserva el avance.')
+            raise
+        except Exception as error:
+            job.update(status='failed', error=str(error))
+        finally:
+            self.processes.pop(identifier, None)
+            self.tasks.pop(identifier, None)
+            job['finished_at'] = now()
+            self.persist()
+
+    @staticmethod
+    def terminate(process):
+        if process.poll() is not None:
+            return
+        if os.name == 'nt':
+            subprocess.run(['taskkill','/PID',str(process.pid),'/T','/F'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        else:
+            process.terminate()
+
+    async def cancel(self, identifier):
+        job = self.get(identifier)
+        if job['status'] not in ACTIVE:
+            return self.view(job)
+        job.update(cancel_requested=True, status='stopping',resume_on_start=False)
+        self.persist()
+        process = self.processes.get(identifier)
+        task = self.tasks.get(identifier)
+        if process:
+            await asyncio.to_thread(self.terminate, process)
+        elif task:
+            task.cancel()
+        if task:
+            await asyncio.gather(task, return_exceptions=True)
+        self.tasks.pop(identifier, None)
+        job.update(status='cancelled', finished_at=now())
+        self.persist()
+        return self.view(job)
+
+    async def shutdown(self):
+        for job in list(self.jobs.values()):
+            if job['status'] in ACTIVE:
+                await self.cancel(job['id'])
+                job.update(status='interrupted',resume_on_start=True)
+        self.persist()
+        if self.owner_lock:
+            self.owner_lock.close()
+            self.owner_lock = None
+
+    def router(self):
+        router = APIRouter(prefix='/scrapers')
+
+        @router.get('/jobs')
+        async def jobs():
+            return {'jobs': [self.view(j) for j in reversed(list(self.jobs.values()))]}
+
+        @router.get('/jobs/{identifier}')
+        async def job(identifier: str):
+            return self.view(self.get(identifier))
+
+        @router.post('/jobs/{identifier}/resume', status_code=202)
+        async def resume(identifier: str):
+            return self.resume(identifier)
+
+        @router.post('/jobs/{identifier}/cancel')
+        async def cancel(identifier: str):
+            return await self.cancel(identifier)
+
+        @router.post('/cancel-all')
+        async def cancel_all():
+            return {'jobs': [await self.cancel(j['id']) for j in list(self.jobs.values()) if j['status'] in ACTIVE]}
+
+        @router.post('/resume-all', status_code=202)
+        async def resume_all():
+            latest = {}
+            for item in self.jobs.values():
+                latest[item['kind']] = item
+            return {'jobs': [self.resume(j['id']) for j in latest.values() if self.view(j)['resumable']]}
+
+        @router.post('/all', status_code=202)
+        async def all_sources(query: str | None = None, restart: bool=False):
+            """Incluye las siete fuentes, conserva las activas y arranca o reanuda las demás."""
+            return self.dispatch_all(query,restart)
+
+        def individual(kind):
+            async def execute(query: str | None=None, restart: bool=False):
+                return self.start(kind,query,restart)
+            return execute
+
+        for kind in SOURCES:
+            router.add_api_route('/'+kind,individual(kind),methods=['POST'],status_code=202,
+                                 operation_id='scrape_'+kind,summary='Ejecutar o reanudar '+kind,
+                                 description='Sin query recorre la lista completa. Conserva el checkpoint; restart=true reinicia explícitamente la cuenta.')
+        router.add_api_route('/poblar',individual('buscalibre'),methods=['POST'],status_code=202,
+                             operation_id='scrape_poblar',summary='Ejecutar BuscaLibre (alias poblar)')
+
+        @router.post('/{kind}', status_code=202, include_in_schema=False)
+        async def source(kind: str, query: str | None = None, restart: bool=False):
+            return self.start('buscalibre' if kind == 'poblar' else kind, query,restart)
+
+        return router
