@@ -947,6 +947,8 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    catalog_jobs.recover(auto_resume=True)
+    await deep_search.start()
     # Startup: ensure Chrome debugging is available
     auto_start = os.getenv("AUTO_START_CHROME_DEBUG", "false").lower() == "true"
     if auto_start:
@@ -963,6 +965,8 @@ async def lifespan(app: FastAPI):
     
     yield
     
+    await deep_search.stop()
+    await catalog_jobs.shutdown()
     # Shutdown: close httpx client and Chrome debugging
     if hasattr(llm_provider, 'close'):
         await llm_provider.close()
@@ -977,6 +981,12 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+
+from catalog_jobs import CatalogJobs
+from deep_search import DeepSearchWorker
+catalog_jobs = CatalogJobs()
+deep_search = DeepSearchWorker(getattr(catalog_writer, 'db', None), catalog_jobs)
+app.include_router(deep_search.router())
 
 app.add_middleware(
     CORSMiddleware,
