@@ -51,6 +51,12 @@ export class Firestore {
   async createOrder(order, jobPath, job) {
     await this.call(':commit', { writes: [this.write('mp_orders/' + order.id, order, { exists: false }), this.write(jobPath, job)] });
   }
+  async createAffiliate(owner, profile) {
+    await this.call(':commit', { writes: [
+      this.write('affiliates/' + owner, profile, { exists: false }),
+      this.write('affiliate_codes/' + profile.code, { ownerId: owner }, { exists: false }),
+    ] });
+  }
   async set(path, values) { await this.call(':commit', { writes: [this.write(path, values, undefined, true)] }); }
   async change(path, update) {
     for (let i = 0; i < 4; i++) {

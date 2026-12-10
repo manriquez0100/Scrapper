@@ -99,6 +99,7 @@ class DeepSearchWorker:
         self.error = ''
         self.current = None
         self.stopping = False
+        self.busy_timeout = 120
 
     def snapshot(self, documents, changes, read_time):
         removed = []
@@ -207,21 +208,30 @@ class DeepSearchWorker:
             for saved in self.jobs.jobs.values():
                 if saved.get('deep_request_id') == row['requestId']:
                     jobs[saved['kind']] = saved['id']
-            for kind in SOURCES:
-                if kind in sources: continue
+            pending = [kind for kind in SOURCES if kind not in sources]
+            waiting_since = None
+            waiting_renewed = 0
+            while pending:
                 self.check(identifier, row['requestId'])
-                # Never attach to an unrelated manual job or interrupt it.
-                while any(j['status'] in JOB_ACTIVE for j in self.jobs.jobs.values()):
-                    self.check(identifier, row['requestId'])
-                    previous = jobs.get(kind)
-                    if previous and self.jobs.jobs.get(previous, {}).get('status') in JOB_ACTIVE:
-                        owned_job = previous
+                # A manual task owns only its own store, not the entire queue.
+                ready = [kind for kind in pending if not any(
+                    job.get('kind') == kind and job['status'] in JOB_ACTIVE
+                    and job['id'] != jobs.get(kind) for job in self.jobs.jobs.values())]
+                if not ready:
+                    waiting_since = waiting_since if waiting_since is not None else self.loop.time()
+                    if self.loop.time() - waiting_since >= self.busy_timeout:
+                        for kind in pending:
+                            failures[kind] = 'Esta tienda continúa ocupada con otra consulta. Se muestran los resultados de las demás.'
+                            sources.append(kind)
                         break
-                    await self.write(identifier, row, message='Esperando el turno de bÃºsqueda.', status='iniciando')
-                    for _ in range(30):
-                        self.check(identifier, row['requestId'])
-                        if not any(j['status'] in JOB_ACTIVE for j in self.jobs.jobs.values()): break
-                        await asyncio.sleep(2)
+                    if self.loop.time()-waiting_renewed>=30 or self.row(identifier).get('message') != 'Esperando las tiendas ocupadas; las demás ya se consultaron.':
+                        await self.write(identifier, row, message='Esperando las tiendas ocupadas; las demás ya se consultaron.', status='en_proceso')
+                        waiting_renewed=self.loop.time()
+                    await asyncio.sleep(2)
+                    continue
+                kind = ready[0]
+                pending.remove(kind)
+                waiting_since = None
                 try:
                     existing = jobs.get(kind)
                     job = self.jobs.resume(existing) if existing and existing in self.jobs.jobs else self.jobs.start(kind, row['query'], restart=True)

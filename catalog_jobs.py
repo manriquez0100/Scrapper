@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from uuid import uuid4
 from fastapi import APIRouter, HTTPException
@@ -28,6 +29,7 @@ class CatalogJobs:
         self.jobs = read_checkpoint(self.manifest).get('jobs', {})
         self.tasks, self.processes = {}, {}
         self.owner_lock = None
+        self.idle_timeout = 20 * 60
 
     def persist(self):
         atomic_json(self.manifest, {'jobs': self.jobs})
@@ -180,7 +182,7 @@ class CatalogJobs:
                 self.processes[identifier] = process
                 job['pid'] = process.pid
                 self.persist()
-                job['exit_code'] = await asyncio.to_thread(process.wait)
+                job['exit_code'] = await self.wait_process(process, job)
             progress = self.view(job)['progress']
             job['status'] = 'cancelled' if job.get('cancel_requested') else 'completed' if progress['completed'] == progress['total'] else 'failed'
             if job['status'] == 'failed':
@@ -204,6 +206,22 @@ class CatalogJobs:
             subprocess.run(['taskkill','/PID',str(process.pid),'/T','/F'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         else:
             process.terminate()
+
+    async def wait_process(self, process, job):
+        last_change = time.monotonic()
+        path = Path(job['progress_file'])
+        stamp = path.stat().st_mtime_ns if path.exists() else None
+        while True:
+            try:
+                return await asyncio.to_thread(process.wait, timeout=min(15, self.idle_timeout))
+            except subprocess.TimeoutExpired:
+                current = path.stat().st_mtime_ns if path.exists() else None
+                if current != stamp:
+                    stamp, last_change = current, time.monotonic()
+                if time.monotonic() - last_change >= self.idle_timeout:
+                    await asyncio.to_thread(self.terminate, process)
+                    await asyncio.to_thread(process.wait, timeout=10)
+                    raise RuntimeError('El scraper estuvo 20 minutos sin actualizar su avance. Se detuvo para liberar la cola; puedes reanudar su checkpoint.')
 
     async def cancel(self, identifier):
         job = self.get(identifier)

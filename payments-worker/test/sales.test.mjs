@@ -132,3 +132,20 @@ test('existing tracking entries resolve the full name without writes or private 
   assert.equal(db.revision,revision);
   for(const secret of ['SECRET PHONE','SECRET EMAIL','SECRET ADDRESS','profitCents','costCents'])assert.ok(!JSON.stringify(response).includes(secret));
 });
+
+test('shipment monitor reads one current sale privately and updates public progress without financial or address disclosure',async()=>{
+  const db=new Memory(),sales=new Sales(db);await sales.save(id,{...form,store:'mercadolibre'});
+  Object.assign(db.rows.get('sales_ledger/'+id),{shippingAddress:'PRIVATE DELIVERY ADDRESS',supplierReference:'PRIVATE PURCHASE REFERENCE'});
+  const env={MP_MODE:'live',ADMIN_TOKEN:'a'.repeat(64),ALLOWED_ORIGINS:'https://shop.test'};
+  const worker=makeWorker({serviceFactory:()=>({db})}),url='https://worker.test/admin/sales/'+id;
+  assert.equal((await worker.fetch(new Request(url),env)).status,401);
+  const headers={Authorization:'Bearer '+env.ADMIN_TOKEN,'Content-Type':'application/json'};
+  const response=await worker.fetch(new Request(url,{headers}),env);assert.equal(response.status,200);
+  const current=await response.json();assert.equal(current.version,(await db.get('sales_ledger/'+id))._updateTime);
+  assert.equal(current.shippingAddress,'PRIVATE DELIVERY ADDRESS');
+  const updated=await worker.fetch(new Request(url,{method:'PUT',headers,body:JSON.stringify({...form,store:'mercadolibre',version:current.version,status:'en_envio',estimatedArrival:'2026-12-17'})}),env);
+  assert.equal(updated.status,200);
+  const result=await sales.search(form.bookTitle);assert.equal(result.orders[0].estimatedArrival,'2026-12-17');assert.equal(result.orders[0].status,'en_envio');
+  for(const value of ['costCents','saleCents','profitCents','shippingAddress','supplierReference','PRIVATE','700.25','1149.00'])assert.ok(!JSON.stringify(result).includes(value));
+  assert.equal((await db.get('sales_ledger_stats/all')).profitCents,39860);
+});

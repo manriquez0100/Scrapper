@@ -40,3 +40,8 @@ tomes como referencia para mejorar mercadolibre.py. El resultado final debe most
 ----
 status: TODO( omitir por ahora)
 Es necesario que, al hacer una consulta, primero se responda con un saludo breve e indicando que se está buscando el libro, y despues ya seguir el flujo normal de la busqueda con LM Studio y buscalibre,
+---
+Nota pendiente 5 · Escaneo completo de Meta (actualizada el 10 de diciembre de 2026)
+status: PENDIENTE
+Mejorar el código automatizado del escáner para recorrer todos los chats de la bandeja de entrada de Meta y cargar las conversaciones disponibles, sin limitarse a los chats ya importados.
+Dejar esta mejora para más adelante. No implementar todavía el experimento AREPO frente a LM Studio ni ampliar el alcance a generación de respuestas. El trabajo actual se limita a los cuatro primeros puntos prioritarios de la tienda.

@@ -1,5 +1,6 @@
 import { PublicError, cents, decimal, uuid, validateCustomer, quote, checkoutUrl, paymentStatus, paymentChanges } from './domain.js';
 import { Firestore } from './firestore.js';
+import { resolveAffiliate, AFFILIATE_COMMISSION_CENTS, AFFILIATE_TERMS } from './affiliates.js';
 let merchantCache;
 export class Payments {
   constructor(env, db = new Firestore(env), http = (input, options) => fetch(input, options)) { this.env = env; this.db = db; this.http = http; }
@@ -32,7 +33,9 @@ export class Payments {
         // Validate IDs before constructing document paths.
         if (!Array.isArray(request.bookIds) || request.bookIds.length > 20 || request.bookIds.some(v => typeof v !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(v))) throw new PublicError('Selección de libros inválida.');
         const quoted = quote(request.bookIds, await this.db.books(request.bookIds), request.expectedCents);
+        const affiliate = await resolveAffiliate(this.db, request.affiliateCode, owner, customer);
         order = { id, ownerId: owner, ...quoted, customer, createdAt: new Date(), currency: 'MXN', paymentStatus: 'pending', fulfillmentStatus: 'new', mode: this.env.MP_MODE, processor: 'cloudflare', alertSeen: false };
+        if (affiliate) order.affiliate = { ...affiliate, commissionCents: AFFILIATE_COMMISSION_CENTS, termsVersion: AFFILIATE_TERMS };
         try { await this.db.createOrder(order, this.jobsCollection + '/' + id, { orderId: id, ownerId: owner, nextCheckAt: new Date(Date.now() + 300000), createdAt: new Date() }); }
         catch (e) { if (e.status !== 409) throw e; order = await this.db.get('mp_orders/' + id); }
       }

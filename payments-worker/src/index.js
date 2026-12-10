@@ -1,14 +1,24 @@
 import { PublicError, uuid, verifySignature } from './domain.js';
 import { Payments } from './service.js';
 import { Sales } from './sales.js';
+import { publicAffiliate, registerAffiliate, resolveAffiliate, recoverAffiliate, updateAffiliatePhoto } from './affiliates.js';
+import { coverResponse } from './cover_proxy.js';
 const identities = new Map();
+const recoveryAttempts = new Map();
+function limitRecovery(owner) {
+  const clock = Date.now(), old = recoveryAttempts.get(owner);
+  const next = old && clock - old.start < 600000 ? { start: old.start, count: old.count + 1 } : { start: clock, count: 1 };
+  if (next.count > 10) throw new PublicError('Hiciste varias consultas seguidas. Espera diez minutos antes de volver a consultar tu código.', 429);
+  if (recoveryAttempts.size >= 512 && !recoveryAttempts.has(owner)) recoveryAttempts.delete(recoveryAttempts.keys().next().value);
+  recoveryAttempts.set(owner, next);
+}
 const json = (value, status = 200, headers = {}) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers } });
-async function body(request) {
+async function body(request, maxBytes = 8192) {
   if (!request.headers.get('content-type')?.startsWith('application/json')) throw new PublicError('Se requiere JSON.', 415);
-  if (Number(request.headers.get('content-length') || 0) > 8192) throw new PublicError('Solicitud demasiado grande.', 413);
+  if (Number(request.headers.get('content-length') || 0) > maxBytes) throw new PublicError('Solicitud demasiado grande.', 413);
   const reader = request.body?.getReader(); let bytes = 0, text = ''; const decoder = new TextDecoder();
   if (!reader) throw new PublicError('Faltan los datos.');
-  while (true) { const chunk = await reader.read(); if (chunk.done) break; bytes += chunk.value.length; if (bytes > 8192) { await reader.cancel(); throw new PublicError('Solicitud demasiado grande.', 413); } text += decoder.decode(chunk.value, { stream: true }); }
+  while (true) { const chunk = await reader.read(); if (chunk.done) break; bytes += chunk.value.length; if (bytes > maxBytes) { await reader.cancel(); throw new PublicError('Solicitud demasiado grande.', 413); } text += decoder.decode(chunk.value, { stream: true }); }
   try { return JSON.parse(text + decoder.decode()); } catch { throw new PublicError('JSON inválido.'); }
 }
 async function customer(request, env, http) {
@@ -42,8 +52,33 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
         if (origin && !allowed.includes(origin)) throw new PublicError('Origen no permitido.', 403);
         if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
         const url = new URL(request.url), path = url.pathname;
+        if(request.method==='GET'&&path==='/catalog/cover'){
+          const result=await coverResponse(url.searchParams.get('url'),http);
+          const headers=new Headers(result.headers);for(const [key,value] of Object.entries(cors))headers.set(key,value);
+          return new Response(result.body,{status:result.status,headers});
+        }
         if (request.method === 'GET' && path === '/health') return json({ ok: true, service: 'buena-memoria-pagos', mode: env.MP_MODE, enabled: env.MP_ENABLED === 'true' }, 200, cors);
         const service = serviceFactory(env);
+        if (request.method === 'POST' && path.startsWith('/affiliates/')) {
+          const owner = await customer(request, env, http);
+          const data = await body(request, ['/affiliates/register','/affiliates/photo'].includes(path) ? 65536 : 8192);
+          if (path === '/affiliates/recover') {
+            limitRecovery(owner);
+            return json(await recoverAffiliate(service.db, data), 200, cors);
+          }
+          if (path === '/affiliates/register') return json(await registerAffiliate(service.db, owner, data), 200, cors);
+          if (path === '/affiliates/photo') return json(await updateAffiliatePhoto(service.db, owner, data), 200, cors);
+          if (path === '/affiliates/me') {
+            const own = await service.db.get('affiliates/' + owner);
+            return json({ affiliate: own ? publicAffiliate(own, true) : null }, 200, cors);
+          }
+          if (path === '/affiliates/lookup') {
+            const affiliate = await resolveAffiliate(service.db, data.code, owner);
+            if (!affiliate) throw new PublicError('Escribe el código que quieres validar.');
+            return json(affiliate, 200, cors);
+          }
+          throw new PublicError('Ruta no encontrada.', 404);
+        }
         if (request.method === 'POST' && path === '/tracking/search') {
           const data = await body(request);
           return json(await new Sales(service.db, env.MP_MODE).search(data.query), 200, cors);
@@ -58,6 +93,7 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
           await admin(request, env);
           if (path === '/admin/sales' && request.method === 'GET') return json(await new Sales(service.db, env.MP_MODE).list(url.searchParams.get('after')), 200, cors);
           const saleMatch = path.match(/^\/admin\/sales\/([a-f0-9-]{36})$/);
+          if (saleMatch && request.method === 'GET') return json(await new Sales(service.db, env.MP_MODE).get(saleMatch[1]), 200, cors);
           if (saleMatch && request.method === 'PUT') return json(await new Sales(service.db, env.MP_MODE).save(saleMatch[1], await body(request)), 200, cors);
           if (path === '/admin/ready' && request.method === 'GET') {
             await service.merchant(); await service.db.get('mp_service_state/health');

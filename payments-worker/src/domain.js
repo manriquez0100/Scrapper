@@ -1,3 +1,12 @@
+import { deliveryEstimate, mexicoDate } from './delivery.js';
+export function catalogPrice(b, now=Date.now()) {
+  const regular=Number(b.price??b.precio),price=Number(b.promotionPrice);
+  const positive=value=>Number.isFinite(Number(value))&&Number(value)>0?Number(value):0;
+  const sourceCost=positive(b.totalCostMXN)||(!['abebooks','tobeiradeoza'].includes(b.source)&&String(b.currency||'MXN').toUpperCase()==='MXN'&&positive(b.priceOriginalValue)?positive(b.priceOriginalValue)+positive(b.shippingCostMXN):0);
+  return b.promotionId==='christmas-2026'&&b.promotionExpiresAt==='2026-12-21T00:00:00-06:00'
+    &&now>=Date.parse('2026-12-07T00:00:00-06:00')&&now<Date.parse(b.promotionExpiresAt)
+    &&(!sourceCost||price>=sourceCost)&&Number(b.promotionRegularPrice)===regular&&Number.isInteger(price)&&price>0&&price<regular&&price%100===99?price:(b.price??b.precio);
+}
 export class PublicError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
 }
@@ -18,12 +27,13 @@ export function validateCustomer(c) {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(c.email) || !/^\+?[0-9]{10,15}$/.test(c.phone) || !/^[0-9]{5}$/.test(c.postalCode) || c.country !== 'MX' || c.consent !== true) throw new PublicError('Revisa los datos y confirma la entrega en México.');
   return Object.fromEntries(required.map(k => [k, c[k].trim()]).concat([['country', 'MX'], ['consent', true], ['interior', String(c.interior || '').slice(0, 80)], ['references', String(c.references || '').slice(0, 300)]]));
 }
-export function quote(ids, documents, expected) {
+export function quote(ids, documents, expected, clock=new Date()) {
   if (!Array.isArray(ids) || !ids.length || ids.length > 20 || new Set(ids).size !== ids.length || ids.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(id))) throw new PublicError('Selecciona entre 1 y 20 libros distintos.');
+  const deliveryBaseDate=mexicoDate(clock);
   const items = ids.map(id => {
     const b = documents.get(id);
     if (!b || b.availability === false || Number(b.stock ?? 1) <= 0) throw new PublicError('Un libro ya no está disponible. Actualiza tu selección para continuar.');
-    return { id, title: String(b.title || b.titulo || 'Libro').slice(0, 200), unitCents: cents(b.price ?? b.precio), quantity: 1, imageUrl: String(b.imageUrl || ''), delivery: String(b.delivery || b.tiempo_entrega || 'Por confirmar') };
+    return { id, title: String(b.title || b.titulo || 'Libro').slice(0, 200), unitCents: cents(catalogPrice(b)), quantity: 1, imageUrl: String(b.imageUrl || ''), delivery: deliveryEstimate(b.delivery||b.tiempo_entrega,deliveryBaseDate), deliveryBaseDate };
   });
   const totalCents = items.reduce((n, i) => n + i.unitCents, 0);
   if (!Number.isSafeInteger(expected) || totalCents !== expected) throw new PublicError('El precio cambió. Actualiza el carrito y confirma el importe.');

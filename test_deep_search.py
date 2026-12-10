@@ -112,6 +112,21 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('amazon', final['failures'])
         self.assertIsNone(self.worker.store.cache)
 
+    async def test_busy_manual_store_does_not_block_other_stores_or_get_cancelled(self):
+        self.jobs.jobs['manual']={'id':'manual','kind':'amazon','status':'running'}
+        self.worker.busy_timeout=0
+        cache=type('Cache',(),{'page':lambda *args:{'books':[{'id':'found'}]}})()
+        with patch('catalog_cache.get_catalog_cache',return_value=cache),patch('public_catalog_index.publish_public_index'):
+            await self.worker.process('user',self.row)
+        self.assertEqual(len(self.jobs.started),6)
+        self.assertNotIn('amazon',self.jobs.started)
+        self.assertEqual(self.jobs.jobs['manual']['status'],'running')
+        self.assertEqual(self.jobs.cancelled,[])
+        final=self.worker.store.writes[-1]
+        self.assertEqual(final['status'],'terminado')
+        self.assertIn('amazon',final['failures'])
+        self.assertEqual(final['resultIds'],['found'])
+
     async def test_cancel_all_job_cancels_request(self):
         async def cancel_job(identifier, row, job_id): self.jobs.jobs[job_id]['status'] = 'cancelled'
         self.worker.wait_job = cancel_job

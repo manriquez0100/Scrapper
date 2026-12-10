@@ -128,6 +128,13 @@ export class Sales {
     return { sales: rows.slice(0, 50).map(({ _name, _updateTime, ...row }) => ({ ...row, version: _updateTime })),
       nextCursor: rows.length > 50 ? rows[49].id : '', summary: summary ? (({ _name, _updateTime, ...s }) => s)(summary) : { count: 0, costCents: 0, saleCents: 0, expensesCents: 0, profitCents: 0 } };
   }
+  async get(id) {
+    if (!uuid(id)) throw new PublicError('Registro de venta inválido.');
+    const row = await this.db.get(this.privateCollection + '/' + id);
+    if (!row) throw new PublicError('Venta no encontrada.', 404);
+    const { _name, _updateTime, ...sale } = row;
+    return { ...sale, id, version: _updateTime };
+  }
   async search(query) {
     const normalized = normalize(text(query, 'el nombre, título o folio', 300));
     if (normalized.length < 3) throw new PublicError('Escribe al menos 3 caracteres.');

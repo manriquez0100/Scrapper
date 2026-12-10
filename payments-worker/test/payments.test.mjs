@@ -4,6 +4,8 @@ import { cents, quote, verifySignature, paymentChanges, paymentStatus } from '..
 import { Payments } from '../src/service.js';
 import { makeWorker } from '../src/index.js';
 import { encodeField, decodeField } from '../src/firestore.js';
+import { affiliateProfile, registerAffiliate, resolveAffiliate } from '../src/affiliates.js';
+import { Firestore } from '../src/firestore.js';
 
 const id = 'b2437a39-c20d-4744-b4db-8ed840e2b4b7';
 const customer = { name: 'APRO Sandbox', email: 'qa@example.test', phone: '+12025550100', street: 'Prueba', number: '123', neighborhood: 'Centro', city: 'CDMX', state: 'CDMX', postalCode: '06000', country: 'MX', consent: true };
@@ -13,6 +15,10 @@ class Memory {
   async get(path) { return this.docs.get(path) || null; }
   async books() { return new Map([['book', { title: 'Libro', price: '123.45', priceIncludesShipping: true, stock: 1 }]]); }
   async createOrder(order, jobPath, job) { if (this.docs.has('mp_orders/' + order.id)) throw Object.assign(new Error(), { status: 409 }); this.docs.set('mp_orders/' + order.id, order); this.docs.set(jobPath, job); }
+  async createAffiliate(owner, profile) {
+    if (this.docs.has('affiliates/' + owner) || this.docs.has('affiliate_codes/' + profile.code)) throw Object.assign(new Error(), { status: 409 });
+    this.docs.set('affiliates/' + owner, profile); this.docs.set('affiliate_codes/' + profile.code, { ownerId: owner });
+  }
   async change(path, update) { const before = await this.get(path); assert.ok(before); const changes = update(before); if (changes) this.docs.set(path, { ...before, ...changes }); return this.get(path); }
   async set(path, values) { this.docs.set(path, { ...this.docs.get(path), ...values }); }
   async query(collection) { return [...this.docs.entries()].filter(([path]) => path.startsWith(collection + '/')).map(([path, doc]) => ({ ...doc, id: path.split('/').at(-1) })); }
@@ -100,4 +106,82 @@ test('Firestore fields preserve timestamps, exact integer cents and nested deliv
   const value = { total: 12345, paid: true, customer, items: [{ title: 'Libro', unitCents: 12345 }], createdAt: new Date('2026-12-04T00:00:00Z') };
   const decoded = decodeField(encodeField(value)); assert.equal(decoded.total, 12345); assert.equal(decoded.createdAt, value.createdAt.toISOString()); assert.deepEqual(decoded.customer, customer);
   assert.equal(paymentChanges({ paymentStatus: 'approved', paidAt: 'once', paymentId: 'same', remoteOrderId: 'same' }, 'approved', 'now'), null);
+});
+
+const profile = { name: 'Creadora QA', email: 'creadora@example.test', phone: '4771234567', code: 'LEER5', consent: true, termsVersion: 'referrals-v2' };
+test('affiliate registration validates consent, unique uppercase codes and keeps contacts private', async () => {
+  const db = new Memory();
+  for (const patch of [{ code: 'TOOLONG' }, { code: 'abc' }, { code: '../x' }, { consent: false }, { email: 'bad' }, { phone: '1' }, { termsVersion: 'other' }]) assert.throws(() => affiliateProfile({ ...profile, ...patch }));
+  const first = await registerAffiliate(db, 'creator', profile);
+  assert.deepEqual(first, { code: 'LEER5', name: 'Creadora QA' });
+  assert.equal((await db.get('affiliates/creator')).phone, '+524771234567');
+  assert.deepEqual(await registerAffiliate(db, 'creator', { ...profile, code: 'OTHER' }), first);
+  assert.equal(await db.get('affiliate_codes/OTHER'), null);
+  await assert.rejects(registerAffiliate(db, 'another', profile), /en uso/);
+  assert.equal(await db.get('affiliates/another'), null);
+  assert.deepEqual(await resolveAffiliate(db, 'LEER5', 'buyer'), first);
+  await assert.rejects(resolveAffiliate(db, 'LEER5', 'creator'), /compra propia/);
+  await assert.rejects(resolveAffiliate(db, 'LEER5', 'buyer', { email: profile.email.toUpperCase() }), /compra propia/);
+  await assert.rejects(resolveAffiliate(db, 'LEER5', 'buyer', { phone: '+524771234567' }), /compra propia/);
+  db.docs.get('affiliates/creator').active = false;
+  await assert.rejects(resolveAffiliate(db, 'LEER5', 'buyer'), /no está activo/);
+});
+test('code reservation and profile creation use one atomic commit with create-only preconditions', async () => {
+  const db = new Firestore({ FIREBASE_PROJECT_ID: 'fixture' });
+  let commit;
+  db.call = async (path, body) => { assert.equal(path, ':commit'); commit = body; };
+  await db.createAffiliate('creator', affiliateProfile(profile));
+  assert.equal(commit.writes.length, 2);
+  assert.ok(commit.writes.every(w => w.currentDocument.exists === false));
+  assert.ok(commit.writes[0].update.name.endsWith('/affiliates/creator'));
+  assert.ok(commit.writes[1].update.name.endsWith('/affiliate_codes/LEER5'));
+});
+test('concurrent registrations cannot assign the same code to two creators', async () => {
+  const db = new Memory();
+  const results = await Promise.allSettled([registerAffiliate(db, 'one', profile), registerAffiliate(db, 'two', profile)]);
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(results.filter(r => r.status === 'rejected').length, 1);
+  const owner = (await db.get('affiliate_codes/LEER5')).ownerId;
+  assert.equal((await db.get('affiliates/' + owner)).code, 'LEER5');
+  assert.equal(await db.get('affiliates/' + (owner === 'one' ? 'two' : 'one')), null);
+});
+test('affiliate snapshot is server-validated, immutable on retries and does not alter the charged total', async () => {
+  const f = fixture();
+  await registerAffiliate(f.db, 'creator', profile);
+  Object.assign(f.db.docs.get('mp_cloud_checkout_requests/owner'), { affiliateCode: 'LEER5', affiliate: { name: 'Forged', code: 'FAKE' } });
+  await f.service.prepare('owner', id);
+  let order = await f.db.get('mp_orders/' + id);
+  assert.deepEqual(order.affiliate, { name: profile.name, code: profile.code, commissionCents:2000, termsVersion:'referrals-v2' });
+  assert.equal(order.totalCents, 12345); assert.equal(order.paymentStatus, 'pending'); assert.equal(order.paidAt, undefined);
+  f.db.docs.get('affiliates/creator').name = 'Renamed';
+  await f.service.prepare('owner', id);
+  assert.equal((await f.db.get('mp_orders/' + id)).affiliate.name, profile.name);
+  await f.service.reconcile(id, { force: true });
+  order = await f.db.get('mp_orders/' + id);
+  assert.equal(order.paymentStatus, 'approved'); assert.ok(order.paidAt); assert.equal(order.affiliate.code, 'LEER5');
+  f.remote = { ...f.remote, status: 'refunded' };
+  await f.service.reconcile(id, { force: true });
+  assert.equal((await f.db.get('mp_orders/' + id)).paymentStatus, 'refunded');
+  assert.equal((await f.db.get('mp_orders/' + id)).affiliate.code, 'LEER5');
+});
+test('invalid or own referral cannot prepare a payable order', async () => {
+  for (const code of ['NONE', 'bad!']) {
+    const f = fixture(); f.db.docs.get('mp_cloud_checkout_requests/owner').affiliateCode = code;
+    await assert.rejects(f.service.prepare('owner', id));
+    assert.equal(await f.db.get('mp_orders/' + id), null);
+    assert.equal(f.requests.filter(r => r.url.endsWith('/v1/orders')).length, 0);
+  }
+  const f = fixture(); await registerAffiliate(f.db, 'owner', profile);
+  f.db.docs.get('mp_cloud_checkout_requests/owner').affiliateCode = 'LEER5';
+  await assert.rejects(f.service.prepare('owner', id), /compra propia/);
+  assert.equal(await f.db.get('mp_orders/' + id), null);
+});
+test('affiliate HTTP endpoints authenticate callers and expose only code and creator name', async () => {
+  const f = fixture(); const worker = makeWorker({ serviceFactory: () => f.service, http: async () => Response.json({ users: [{ localId: 'creator-http' }] }) });
+  const request = (path, data, authorized = true) => new Request('https://worker.test/affiliates/' + path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(authorized ? { Authorization: 'Bearer ' + 'a'.repeat(30) } : {}) }, body: JSON.stringify(data) });
+  assert.equal((await worker.fetch(request('register', profile, false), env)).status, 401);
+  assert.equal((await worker.fetch(request('register', profile), env)).status, 200);
+  const own = await (await worker.fetch(request('me', {}), env)).json();
+  assert.deepEqual(own.affiliate, { name: profile.name, code: profile.code });
+  assert.equal(own.affiliate.email, undefined); assert.equal(own.affiliate.phone, undefined);
 });

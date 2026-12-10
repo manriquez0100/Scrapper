@@ -4,6 +4,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from promotions import promotional_price
+from affiliates import affiliate_snapshot
+from delivery import delivery_estimate, mexico_date
 import hashlib
 import hmac
 import logging
@@ -62,12 +65,13 @@ def validate_customer(c):
 def quote_books(ids, documents, expected):
     if not isinstance(ids,list) or not 1 <= len(ids) <= 20 or len(set(ids)) != len(ids): raise ValueError('Selecciona entre 1 y 20 libros distintos.')
     items = []
+    base_date=mexico_date()
     for identifier in ids:
         b = documents.get(identifier)
         if not b or b.get('availability') is False or int(b.get('stock',1)) <= 0:
             raise ValueError('Un libro ya no está disponible. Actualiza tu selección para continuar.')
-        price = cents(b.get('price'))
-        items.append({'id':identifier,'title':str(b.get('title','Libro'))[:200],'unitCents':price,'quantity':1,'imageUrl':b.get('imageUrl',''),'delivery':b.get('delivery','Por confirmar')})
+        price = cents(promotional_price(b))
+        items.append({'id':identifier,'title':str(b.get('title','Libro'))[:200],'unitCents':price,'quantity':1,'imageUrl':b.get('imageUrl',''),'delivery':delivery_estimate(b.get('delivery') or b.get('tiempo_entrega'),base_date),'deliveryBaseDate':base_date})
     total = sum(i['unitCents'] for i in items)
     if isinstance(expected,bool) or total != expected: raise ValueError('El precio cambió. Actualiza el carrito y confirma el nuevo importe.')
     return items, total
@@ -240,6 +244,8 @@ class PaymentsService:
                 snapshots = await asyncio.to_thread(lambda:list(self.db.get_all([self.db.collection('books').document(i) for i in ids])))
                 items,total = quote_books(ids,{s.id:s.to_dict() for s in snapshots if s.exists},row.get('expectedCents'))
                 order = {'id':row['orderId'],'ownerId':row['ownerId'],'items':items,'totalCents':total,'currency':'MXN','customer':customer,'createdAt':now(),'paymentStatus':'pending','fulfillmentStatus':'new','mode':self.config.mode,'alertSeen':False}
+                affiliate = await asyncio.to_thread(affiliate_snapshot, self.db, row.get('affiliateCode'), row['ownerId'], customer)
+                if affiliate: order['affiliate'] = affiliate
                 try: await asyncio.to_thread(order_ref.create,order)
                 except Exception:
                     saved = await asyncio.to_thread(order_ref.get)
