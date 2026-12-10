@@ -3,6 +3,7 @@ import { Payments } from './service.js';
 import { Sales } from './sales.js';
 import { publicAffiliate, registerAffiliate, resolveAffiliate, recoverAffiliate, updateAffiliatePhoto } from './affiliates.js';
 import { coverResponse } from './cover_proxy.js';
+import { storefrontStats } from './storefront_stats.js';
 const identities = new Map();
 const recoveryAttempts = new Map();
 function limitRecovery(owner) {
@@ -59,6 +60,7 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
         }
         if (request.method === 'GET' && path === '/health') return json({ ok: true, service: 'buena-memoria-pagos', mode: env.MP_MODE, enabled: env.MP_ENABLED === 'true' }, 200, cors);
         const service = serviceFactory(env);
+        if (request.method === 'GET' && path === '/storefront/stats') return json(await storefrontStats(service.db, env.MP_MODE, env.FIREBASE_PROJECT_ID), 200, cors);
         if (request.method === 'POST' && path.startsWith('/affiliates/')) {
           const owner = await customer(request, env, http);
           const data = await body(request, ['/affiliates/register','/affiliates/photo'].includes(path) ? 65536 : 8192);
