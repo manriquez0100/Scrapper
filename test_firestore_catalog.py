@@ -180,6 +180,24 @@ class FirestoreCatalogTests(unittest.TestCase):
         original=next(p for p in saved['priceHistory'] if p['url']==first['url'])
         self.assertEqual(original['imageUrls'],first['image_urls'])
 
+    def test_supplier_offer_deadline_is_persisted_once_and_cleared_without_offer(self):
+        from firestore_catalog import _recent_saves
+        database = FakeDatabase()
+        offer = {**self.book, 'source_price': 89, 'supplier_list_price': 500}
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database, enabled=True)), patch('firebase_admin.firestore.transactional', lambda fn:fn):
+            persist_catalog_books([offer], 'fundación')
+            document = next(iter(database.collection('books').documents.values()))
+            deadline = document.data['supplierOfferExpiresAt']
+            self.assertTrue(deadline)
+            _recent_saves.clear()
+            persist_catalog_books([offer], 'fundación')
+            self.assertEqual(document.data['supplierOfferExpiresAt'], deadline)
+            self.assertEqual(len(document.calls), 1)
+            persist_catalog_books([{**offer, 'supplier_list_price': 0}], 'fundación')
+        self.assertEqual(document.data['supplierListPrice'], 0)
+        self.assertEqual(document.data['supplierOfferExpiresAt'], '')
+        self.assertEqual(document.data['priceHistory'][0]['supplierOfferExpiresAt'], '')
+
 
 if __name__ == "__main__":
     unittest.main()

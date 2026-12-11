@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterable, Optional
 from product_images import image_urls
 from catalog_cache import get_catalog_cache
 from catalog_pricing import pricing_fields
+from buscalibre_prices import offer_fields, register_offer, OFFER_FIELDS
 
 # Nombres de meses en español para formatear la fecha de llegada
 MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre']
@@ -165,6 +166,7 @@ def prepare_catalog_book_document(book: Dict[str, Any], search_query: str) -> Di
         document['pricingRuleVersion'] = book['pricingRuleVersion']
         document['priceBeforeMarketing'] = book.get('priceBeforeMarketing')
     document.update(pricing_fields(document))
+    document.update(offer_fields(book, document["price"]))
     return document
 
 
@@ -237,9 +239,11 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
         previous_offer = next((p for p in prices if p.get('url') == catalog_book['url'] and p.get('source') == catalog_book['source']), {})
         if not previous_offer and existing.get('url') == catalog_book['url'] and existing.get('source') == catalog_book['source']:
             previous_offer = existing
+        catalog_book = register_offer(catalog_book, previous_offer)
         images = image_urls([catalog_book['imageUrls'], previous_offer.get('imageUrls', []), previous_offer.get('imageUrl')])
         catalog_book = {**catalog_book, 'imageUrls': images, 'imageUrl': images[0] if images else ''}
         entry = {
+            **{key: catalog_book[key] for key in OFFER_FIELDS},
             "format": catalog_book["format"],
             "price": catalog_book["price"],
             "priceText": catalog_book["priceText"],

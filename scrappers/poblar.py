@@ -99,7 +99,9 @@ def enrich_book(book: Dict[str, Any], query: str, sale_price: float, source_pric
         "author": clean_text(book.get("author"), "Autor no disponible"),
         "price": sale_price,
         "priceText": f"$ {sale_price:,.0f}",
-        "price_original": book.get("price_original") or f"$ {source_price:,.0f}",
+        "price_original": f"$ {source_price:,.2f}",
+        "source_price": source_price,
+        "markup_mxn": max(0, sale_price - source_price),
         "category": category_for_query(query),
         "format": clean_text(book.get("format") or book.get("formato"), "No disponible"),
         "pages": book.get("pages") or book.get("num_paginas") or 0,
@@ -166,13 +168,20 @@ def main():
         print(f"\n[{i}/{len(queries)}] Buscando: '{query}'")
 
         immediate_saved = 0
+        saved_ids = set()
 
         def save_after_detail(book: Dict[str, Any]) -> None:
             """Persist a product as soon as Selenium finishes its detail page."""
             nonlocal immediate_saved
             if not firestore_available:
                 return
-            saved = persist_catalog_books([book], query)
+            cost = parse_mxn(book.get("source_price")) or parse_mxn(book.get("price_original"))
+            if cost <= 0:
+                return
+            pricing = calculate_smart_price(original_price=cost, ganancia_envio=100.0, min_margin=100.0, psychological=True, prefer_psychological=True)
+            enriched = enrich_book(book, query, pricing["precio_venta"], cost)
+            saved = persist_catalog_books([enriched], query)
+            saved_ids.add(catalog_document_id(book))
             immediate_saved += saved
             print(
                 f"   [OK] Guardado inmediato: "
@@ -188,6 +197,8 @@ def main():
                 on_result=save_after_detail if firestore_available else None,
             )
         )
+
+        total_saved += immediate_saved
 
         # Verificar si hay errores o no hay resultados
         if result.get("error"):
@@ -207,6 +218,8 @@ def main():
         for book in books:
             # Generar el ID documental usando la misma función que el backend
             book_id = catalog_document_id(book)
+            if book_id in saved_ids:
+                continue
 
             # Verificar si ya existe en la base de datos
             if firestore_available and check_book_exists(db, book_id):
@@ -214,71 +227,12 @@ def main():
                 # upsert, including refreshed metadata and price history.
                 print("   [ACTUALIZAR] Libro existente: se actualizarán precio y ficha.")
 
-            # Obtener el precio original del libro
-            precio_original = 0.0
-            precio_original_texto = book.get("price_original")
-            if precio_original_texto:
-                import re
-                # Normalizar: quitar símbolo de moneda y espacios
-                texto_limpio = str(precio_original_texto).replace("$", "").strip()
-                
-                # Detectar formato: si tiene periodos y comas, tratar como número localizable
-                # Formatos comunes:
-                # - "8.917.27" (periodos como separadores de miles, formato mexicano)
-                # - "1,299.50" (comas como separadores de miles, punto decimal)
-                # - "239.25" (solo decimal, sin separadores de miles)
-                # - "$ 499" (con símbolo de moneda)
-                
-                # Paso 1: Remover el símbolo $ si está presente
-                # Ya lo hice arriba, pero por seguridad:
-                texto_limpio = texto_limpio.replace("$", "").strip()
-                
-                # Paso 2: Verificar si el formato usa periodos como separadores de miles
-                # Si hay 2 o más periodos y el último grupo tiene 2 dígitos, es probable que sea "8.917.27"
-                # Si hay 1 periodo y el último grupo tiene 2-3 dígitos, podría ser decimal
-                # Si hay comas, es formato EE.UU. "1,299.50"
-                
-                # Contar periodos y comas
-                count_periods = texto_limpio.count(".")
-                count_commas = texto_limpio.count(",")
-                
-                if count_periods >= 2 and count_commas == 0:
-                    # Formato probable: "8.917.27" - quitar todos los periodos (mil separadores)
-                    texto_numerico = texto_limpio.replace(".", "")
-                elif count_commas >= 1 and count_periods == 1:
-                    # Formato EE.UU.: "1,299.50" - quitar coma, mantener punto decimal
-                    texto_numerico = texto_limpio.replace(",", "")
-                elif count_periods == 1 and count_commas == 0:
-                    # Formato decimal simple: "239.25" - mantener como está
-                    texto_numerico = texto_limpio
-                else:
-                    # Formato desconocido - quitar todos los caracteres no numéricos excepto un punto
-                    texto_numerico = re.sub(r"[^\d.]", "", texto_limpio)
-                
-                # Paso 3: Convertir a float, manejando múltiples periodos
-                # Si aún queda más de un periodo, quitar todos menos el último
-                if texto_numerico.count(".") > 1:
-                    # Encontrar el último periodo y quitar los anteriores
-                    last_dot = texto_numerico.rfind(".")
-                    texto_numerico = texto_numerico[:last_dot] + texto_numerico[last_dot+1:]
-                
-                try:
-                    precio_original = float(texto_numerico)
-                except ValueError:
-                    # Último intento: quitar todos los periodos y convertir
-                    try:
-                        precio_original = float(texto_numerico.replace(".", ""))
-                    except ValueError:
-                        precio_original = 0.0
-
-            # The scraper's displayed price is the most reliable cost basis;
-            # price_original is only a fallback when it is unavailable.
-            precio_base = parse_mxn(book.get("price")) or parse_mxn(book.get("price_original"))
-            if precio_base <= 0:
+            # Use the supplier's payable price; the displayed price already has markup.
+            precio_original = parse_mxn(book.get("source_price")) or parse_mxn(book.get("price_original"))
+            if precio_original <= 0:
                 print(f"[!] Se omite '{book.get('title', 'Desconocido')}': no tiene un precio válido.")
                 total_skipped += 1
                 continue
-            precio_original = precio_base
 
             # Aplicar pricing inteligente en lugar de simple ganancia_envio fija
             # Usamos la estrategia de pricing con:
