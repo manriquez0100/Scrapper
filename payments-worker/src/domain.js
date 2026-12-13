@@ -29,14 +29,15 @@ export function validateCustomer(c) {
   return Object.fromEntries(required.map(k => [k, c[k].trim()]).concat([['country', 'MX'], ['consent', true], ['interior', String(c.interior || '').slice(0, 80)], ['references', String(c.references || '').slice(0, 300)]]));
 }
 export function quote(ids, documents, expected, clock=new Date()) {
-  if (!Array.isArray(ids) || !ids.length || ids.length > 20 || new Set(ids).size !== ids.length || ids.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(id))) throw new PublicError('Selecciona entre 1 y 20 libros distintos.');
+  if (!Array.isArray(ids) || !ids.length || ids.length > 20 || ids.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(id))) throw new PublicError('Selecciona entre 1 y 20 ejemplares.');
   const deliveryBaseDate=mexicoDate(clock);
-  const items = ids.map(id => {
+  const quantities=new Map(); for(const id of ids) quantities.set(id,(quantities.get(id)||0)+1);
+  const items = [...quantities].map(([id,quantity]) => {
     const b = documents.get(id);
     if (!b || b.availability === false || Number(b.stock ?? 1) <= 0) throw new PublicError('Un libro ya no está disponible. Actualiza tu selección para continuar.');
-    return { id, title: String(b.title || b.titulo || 'Libro').slice(0, 200), unitCents: cents(catalogPrice(b)), quantity: 1, imageUrl: String(b.imageUrl || ''), delivery: deliveryEstimate(b.delivery||b.tiempo_entrega,deliveryBaseDate), deliveryBaseDate };
+    return { id, title: String(b.title || b.titulo || 'Libro').slice(0, 200), unitCents: cents(catalogPrice(b)), quantity, imageUrl: String(b.imageUrl || ''), delivery: deliveryEstimate(b.delivery||b.tiempo_entrega,deliveryBaseDate), deliveryBaseDate };
   });
-  const totalCents = items.reduce((n, i) => n + i.unitCents, 0);
+  const totalCents = items.reduce((n, i) => n + i.unitCents*i.quantity, 0);
   if (!Number.isSafeInteger(expected) || totalCents !== expected) throw new PublicError('El precio cambió. Actualiza el carrito y confirma el importe.');
   return { items, totalCents };
 }

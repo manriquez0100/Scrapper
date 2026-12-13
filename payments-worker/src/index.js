@@ -6,7 +6,8 @@ import { coverResponse } from './cover_proxy.js';
 import { storefrontStats } from './storefront_stats.js';
 import { analyticsLimit,recordCatalogEvent,catalogAnalytics } from './catalog_analytics.js';
 import {recordStoreActivity,storeActivityReport} from './store_activity.js';
-import {enqueueSearch,searchStatus,searchContact,searchBooks} from './search_queue.js';
+import {enqueueSearch,searchStatus,searchContact,searchBooks,searchPush} from './search_queue.js';
+import {deliverSearchPush} from './search_push.js';
 const identities = new Map();
 const recoveryAttempts = new Map();
 function limitRecovery(owner) {
@@ -69,6 +70,7 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
           analyticsLimit('search-'+data?.requestId);
           if(path==='/search/status')return json(await searchStatus(service.db,data,env.MP_MODE),200,cors);
           if(path==='/search/contact')return json(await searchContact(service.db,data,env.MP_MODE),200,cors);
+          if(path==='/search/push')return json(await searchPush(service.db,data,env.MP_MODE),200,cors);
           if(path==='/search/results')return json(await searchBooks(service.db,data,env.MP_MODE),200,cors);
           throw new PublicError('Ruta no encontrada.',404);
         }
@@ -154,7 +156,7 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
         return json({ detail: e instanceof PublicError ? e.message : 'No se pudo completar la operación. Reintenta.', retryable: !(e instanceof PublicError) || e.status >= 500 }, e instanceof PublicError ? e.status : 503, cors);
       }
     },
-    async scheduled(event, env, ctx) { ctx.waitUntil(serviceFactory(env).tick()); },
+    async scheduled(event, env, ctx) { ctx.waitUntil(event.cron==='*/5 * * * *'?deliverSearchPush(env):serviceFactory(env).tick()); },
   };
 }
 export default makeWorker();

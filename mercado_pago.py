@@ -63,16 +63,18 @@ def validate_customer(c):
     return {k: c[k].strip() for k in required} | {'country':'MX','consent':True,'interior':str(c.get('interior',''))[:80],'references':str(c.get('references',''))[:300]}
 
 def quote_books(ids, documents, expected):
-    if not isinstance(ids,list) or not 1 <= len(ids) <= 20 or len(set(ids)) != len(ids): raise ValueError('Selecciona entre 1 y 20 libros distintos.')
+    if not isinstance(ids,list) or not 1 <= len(ids) <= 20: raise ValueError('Selecciona entre 1 y 20 ejemplares.')
     items = []
     base_date=mexico_date()
-    for identifier in ids:
+    quantities={}
+    for identifier in ids: quantities[identifier]=quantities.get(identifier,0)+1
+    for identifier, quantity in quantities.items():
         b = documents.get(identifier)
         if not b or b.get('availability') is False or int(b.get('stock',1)) <= 0:
             raise ValueError('Un libro ya no está disponible. Actualiza tu selección para continuar.')
         price = cents(promotional_price(b))
-        items.append({'id':identifier,'title':str(b.get('title','Libro'))[:200],'unitCents':price,'quantity':1,'imageUrl':b.get('imageUrl',''),'delivery':delivery_estimate(b.get('delivery') or b.get('tiempo_entrega'),base_date),'deliveryBaseDate':base_date})
-    total = sum(i['unitCents'] for i in items)
+        items.append({'id':identifier,'title':str(b.get('title','Libro'))[:200],'unitCents':price,'quantity':quantity,'imageUrl':b.get('imageUrl',''),'delivery':delivery_estimate(b.get('delivery') or b.get('tiempo_entrega'),base_date),'deliveryBaseDate':base_date})
+    total = sum(i['unitCents']*i['quantity'] for i in items)
     if isinstance(expected,bool) or total != expected: raise ValueError('El precio cambió. Actualiza el carrito y confirma el nuevo importe.')
     return items, total
 
@@ -125,11 +127,11 @@ class MercadoPago:
             payload = {'type':'online','processing_mode':'manual','total_amount':f"{order['totalCents']/100:.2f}",
                        'external_reference':order['id'],'expiration_time':'PT30M',
                        'payer':{'email':order['customer']['email']},
-                       'items':[{'external_code':i['id'],'title':i['title'],'unit_price':f"{i['unitCents']/100:.2f}",'quantity':1} for i in order['items']],
+                       'items':[{'external_code':i['id'],'title':i['title'],'unit_price':f"{i['unitCents']/100:.2f}",'quantity':i['quantity']} for i in order['items']],
                        'config':{'online':{'success_url':url,'failure_url':url,'pending_url':url,'auto_return':'approved'}}}
             remote = await self.call('POST','/v1/orders',json=payload,headers={'X-Idempotency-Key':order['id']})
             return {'id':remote['id'],'init_point':remote.get('checkout_url'),'sandbox_init_point':remote.get('checkout_url'),'api':'orders'}
-        payload = {'items':[{'id':i['id'],'title':i['title'],'quantity':1,'currency_id':'MXN','unit_price':i['unitCents']/100} for i in order['items']],
+        payload = {'items':[{'id':i['id'],'title':i['title'],'quantity':i['quantity'],'currency_id':'MXN','unit_price':i['unitCents']/100} for i in order['items']],
                    'external_reference':order['id'], 'payer':{'name':order['customer']['name'],'email':order['customer']['email']},
                    'back_urls':{k:url for k in ('success','failure','pending')},'auto_return':'approved','binary_mode':True,
                    'expires':True,'expiration_date_from':now().isoformat(),'expiration_date_to':(now()+timedelta(minutes=30)).isoformat()}

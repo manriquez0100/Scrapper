@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {enqueueSearch,searchStatus,searchContact,searchBooks} from '../src/search_queue.js';
+import {enqueueSearch,searchStatus,searchContact,searchBooks,searchPush} from '../src/search_queue.js';
 import {makeWorker} from '../src/index.js';
 class DB{
   constructor(){this.rows=new Map();this.version=0;this.commits=0;}
@@ -13,6 +13,21 @@ class DB{
 }
 const env={MP_MODE:'test',ADMIN_TOKEN:'search-fixture-secret'.repeat(3),STORE_URL:'https://shop.example.test',FIREBASE_PROJECT_ID:'fixture',ALLOWED_ORIGINS:'https://shop.example.test'};
 const id=()=>crypto.randomUUID();
+test('push consent is tied to the private request and creates one completed-search notice',async()=>{
+  const db=new DB(),requestId=id();
+  const row=await enqueueSearch(db,'owner',{query:'Libro raro',attemptId:requestId},env);
+  const token='fcm:'+('x'.repeat(120));
+  const access={requestId,token:row.token,pushToken:token,consent:true};
+  await assert.rejects(searchPush(db,{...access,token:'0'.repeat(64)},'test'));
+  await searchPush(db,access,'test');
+  assert.equal(db.rows.get('test_search_queue/'+requestId).pushToken,token);
+  db.rows.set('test_search_queue/'+requestId,{...db.rows.get('test_search_queue/'+requestId),status:'terminado'});
+  await searchPush(db,{...access,pushToken:'fcm:'+('y'.repeat(120))},'test');
+  assert.equal(db.rows.get('test_search_push_outbox/'+requestId).status,'pendiente');
+  const count=db.commits;
+  await searchPush(db,{...access,pushToken:'fcm:'+('y'.repeat(120))},'test');
+  assert.equal(db.commits,count);
+});
 test('retries, reload attempts and concurrent submissions share one durable request and quota increment',async()=>{
   const db=new DB(),attemptId=id(),clock=new Date();
   const results=await Promise.all([enqueueSearch(db,'owner',{query:' Diccionario  infernal ',attemptId},env,clock),enqueueSearch(db,'owner',{query:'Diccionario infernal',attemptId},env,clock)]);

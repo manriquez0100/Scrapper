@@ -16,19 +16,19 @@ export const encodeFields = obj => Object.fromEntries(Object.entries(obj).map(([
 function document(doc) {
   return doc?.fields ? { ...Object.fromEntries(Object.entries(doc.fields).map(([k, v]) => [k, decodeField(v)])), _updateTime: doc.updateTime, _name: doc.name } : null;
 }
-async function accessToken(env, http) {
+export async function accessToken(env, http, scope='https://www.googleapis.com/auth/datastore') {
   const sa = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT || '{}');
   if (sa.project_id !== env.FIREBASE_PROJECT_ID || !sa.client_email || !sa.private_key) throw new PublicError('Falta configurar el servicio de pagos.', 503);
-  if (oauthCache?.email === sa.client_email && oauthCache.expires > Date.now()) return oauthCache.token;
+  if (oauthCache?.email === sa.client_email && oauthCache.scope===scope && oauthCache.expires > Date.now()) return oauthCache.token;
   const t = Math.floor(Date.now() / 1000);
   const header = b64url(encoder.encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
-  const payload = b64url(encoder.encode(JSON.stringify({ iss: sa.client_email, scope: 'https://www.googleapis.com/auth/datastore', aud: 'https://oauth2.googleapis.com/token', iat: t, exp: t + 3600 })));
+  const payload = b64url(encoder.encode(JSON.stringify({ iss: sa.client_email, scope, aud: 'https://oauth2.googleapis.com/token', iat: t, exp: t + 3600 })));
   const key = await crypto.subtle.importKey('pkcs8', Uint8Array.from(atob(sa.private_key.replace(/-----[^-]+-----|\s/g, '')), c => c.charCodeAt(0)), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
   const assertion = `${header}.${payload}.${b64url(new Uint8Array(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, encoder.encode(`${header}.${payload}`))))}`;
   const r = await http('https://oauth2.googleapis.com/token', { method: 'POST', body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }), signal: AbortSignal.timeout(15000) });
   if (!r.ok) throw new PublicError('No se pudo autenticar el almacenamiento de pagos.', 503);
   const data = await r.json();
-  oauthCache = { email: sa.client_email, token: data.access_token, expires: Date.now() + 3300000 };
+  oauthCache = { email: sa.client_email, scope, token: data.access_token, expires: Date.now() + 3300000 };
   return data.access_token;
 }
 export class Firestore {

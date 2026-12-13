@@ -46,6 +46,19 @@ async function authorize(db,data,mode){
   return row;
 }
 export async function searchStatus(db,data,mode){return publicStatus(await authorize(db,data,mode));}
+export async function searchPush(db,data,mode,clock=new Date()){
+  const row=await authorize(db,data,mode);
+  const token=typeof data.pushToken==='string'?data.pushToken:'';
+  if(!/^[A-Za-z0-9:_-]{80,4096}$/.test(token)||data.consent!==true)throw new PublicError('Autoriza las notificaciones para esta búsqueda.');
+  if(row.pushToken===token)return publicStatus(row);
+  const p=queuePrefix(mode),update={pushToken:token,pushConsent:true,pushConsentAt:clock,pushStatus:'pendiente',updatedAt:clock};
+  const writes=[db.write(p+'search_queue/'+row.requestId,update,{updateTime:row._updateTime},true)];
+  const outbox=row.status==='terminado'?await db.get(p+'search_push_outbox/'+row.requestId):null;
+  if(row.status==='terminado'&&!outbox)writes.push(db.write(p+'search_push_outbox/'+row.requestId,{requestId:row.requestId,pushToken:token,trackingUrl:row.trackingUrl,outcome:row.outcome||'not_found',status:'pendiente',createdAt:clock},{exists:false}));
+  if(outbox?.status==='pendiente')writes.push(db.write(p+'search_push_outbox/'+row.requestId,{pushToken:token},{updateTime:outbox._updateTime},true));
+  try{await db.call(':commit',{writes});}catch(error){if(error.status!==409)throw error;const latest=await authorize(db,data,mode);return publicStatus(latest);}
+  return publicStatus({...row,...update});
+}
 export async function searchBooks(db,data,mode){
   const row=await authorize(db,data,mode),ids=[...new Set(row.resultIds||[])].slice(0,20);
   const fields=['title','author','publisher','price','description','category','format','condition','edition','pages','isbn','stock','delivery','coverTone','imageUrl','imageUrls','source','sellerName','sellerReputation','sellerRating','sellerLocation','originCountry','shippingNotes','priceIncludesShipping','retailRegularPrice','retailOfferPrice','retailOfferStartedAt','retailOfferExpiresAt','promotionId','promotionPrice','promotionRegularPrice','promotionExpiresAt'];

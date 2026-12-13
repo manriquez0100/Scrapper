@@ -27,6 +27,7 @@ class QueueStore(RequestStore):
         self.requests = db.collection(namespace + 'search_queue')
         self.history = self.requests
         self.notices = db.collection(namespace + 'search_queue_notices')
+        self.push_outbox = db.collection(namespace + 'search_push_outbox')
 
     def update(self, identifier, request_id, worker, fields):
         ref = self.requests.document(identifier)
@@ -39,6 +40,9 @@ class QueueStore(RequestStore):
             updates = dict(fields)
             final = {**row, **updates}
             notice_ref = self.notices.document(request_id + '_results')
+            push_ref = self.push_outbox.document(request_id)
+            needs_push = final.get('status') == 'terminado' and final.get('pushConsent') and final.get('pushToken')
+            push_exists = push_ref.get(transaction=tx).exists if needs_push else False
             needs_notice = final.get('status') == 'terminado' and final.get('whatsappConsent') and final.get('whatsapp')
             notice = notice_ref.get(transaction=tx).to_dict() if needs_notice else None
             if needs_notice and not notice:
@@ -46,6 +50,10 @@ class QueueStore(RequestStore):
                 tx.create(notice_ref, {'requestId': request_id, 'query': row['query'], 'whatsapp': row['whatsapp'],
                     'trackingUrl': row['trackingUrl'], 'status': 'pendiente', 'createdAt': firestore.SERVER_TIMESTAMP,
                     'consentVersion': row.get('consentVersion', 'search-result-only-v1')})
+            if needs_push and not push_exists:
+                tx.create(push_ref, {'requestId':request_id,'pushToken':row['pushToken'],
+                    'trackingUrl':row['trackingUrl'],'outcome':final.get('outcome','not_found'),
+                    'status':'pendiente','createdAt':firestore.SERVER_TIMESTAMP})
             tx.update(ref, {**updates, 'leaseUntil': updates.get('leaseUntil', utcnow() if final.get('status') in FINAL else utcnow() + timedelta(minutes=2)), 'updatedAt': firestore.SERVER_TIMESTAMP})
             return True
         return transaction(self.db.transaction())
