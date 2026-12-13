@@ -299,6 +299,7 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
             "title": title, "format": offered_format or "No disponible",
             "author": data.get("autor", "No disponible"),
             "price": final_price if final_price else "No disponible",
+            "source_price": cost, "source_currency": "MXN",
             "total_cost_mxn": cost, "markup_mxn": max(margin, 0),
             "price_original": f"$ {cost:,.0f}" if cost else "No disponible",
             "currency": data.get("moneda", "MXN") or "MXN",

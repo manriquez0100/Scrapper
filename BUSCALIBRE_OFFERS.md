@@ -8,7 +8,22 @@
 - El porcentaje público compara la referencia con nuestro precio final, no copia el porcentaje del proveedor. Si el margen elimina el ahorro, no se anuncia un descuento. Las promociones navideñas mantienen su validación y sus campos independientes.
 - Resultados, detalle y PNG usan la misma comparación. El PNG incluye fecha y hora absolutas de vencimiento en Ciudad de México. Los contadores no consultan Firebase.
 
-Los registros anteriores no tienen una referencia verificada: la incorporarán cuando el scraper vuelva a leerlos. No se hizo una migración masiva ni se fabricaron ofertas para esos registros.
+Los registros anteriores pueden actualizarse sin repetir búsquedas ni ejecutar los otros scrapers:
+
+```powershell
+# Previsualiza una ficha; no escribe cambios en Firebase.
+.\.venv\Scripts\python.exe refresh_buscalibre_offers.py
+# Actualiza únicamente enlaces ya registrados de BuscaLibre; reanuda el avance.
+.\.venv\Scripts\python.exe refresh_buscalibre_offers.py --apply
+# Consulta el avance local, sin lecturas de Firebase ni del proveedor.
+.\.venv\Scripts\python.exe refresh_buscalibre_offers.py --status
+```
+
+El programa consulta solo `books` con `source=buscalibre`, en páginas de 100. Conserva los documentos originales y sus versiones en `data/buscalibre-offers-refresh/checkpoint.sqlite3`, carpeta ignorada por Git. Cada escritura exige que la versión de Firebase siga vigente; si hubo otra edición se vuelve a leer esa ficha antes de decidir. No cambia portadas, descripciones, entrega ni campos de campañas independientes.
+
+Los precios automáticos se calculan con el costo comprobado y la ganancia de `pricing_config.json`. Se respetan indicadores de precio manual y cambios detectables posteriores a la regla de precios. También se protege el precio de $1,499 de la ficha de Michoacán editada explícitamente por el dueño en este chat, cuyo registro antiguo carece de ese indicador. Una campaña navideña cuyo precio regular ya no coincida o cuyo descuento deje de cubrir el costo conserva sus campos y pasa por las validaciones habituales; no se fuerza un descuento inválido.
+
+Dos lecturas HTTP como máximo, con separación fija. CAPTCHA, HTTP 403/429 o cuota agotada detienen el proceso y conservan pendientes. No se utilizan proxies ni se eluden verificaciones. Las páginas sin una edición seleccionada o sin precio comprobable se dejan sin modificar y se anotan para revisión. `--retry-errors` permite revisarlas de nuevo expresamente. El índice público se publica cada 100 cambios y al terminar, sin releer toda la colección.
 
 Validación sin cobros ni escrituras reales:
 

@@ -38,6 +38,7 @@ from pricing_strategy import calculate_smart_price
 
 
 from default_queries import DEFAULT_QUERIES
+from scraper_checkpoint import ScanCheckpoint
 
 def parse_mxn(value: Any) -> float:
     """Parse common BuscaLibre price formats without silently inflating them."""
@@ -128,7 +129,7 @@ def main():
     parser = argparse.ArgumentParser(description="Puebla el catálogo de libros con fichas enriquecidas.")
     parser.add_argument("queries", nargs="*", help="Temas o títulos a buscar.")
     parser.add_argument("--limit", type=int, default=20, help="Máximo de consultas a procesar (predeterminado: 20).")
-    parser.add_argument("--max-results", type=int, default=5, help="Resultados por consulta (predeterminado: 5).")
+    parser.add_argument("--max-results", type=int, default=15, help="Resultados por consulta (predeterminado: 15).")
     parser.add_argument("--dry-run", action="store_true", help="Busca y valida, pero no escribe en Firestore.")
     args = parser.parse_args()
 
@@ -139,6 +140,8 @@ def main():
         print(f"[*] Sin argumentos proporcionados. Usando {len(queries)} temas por defecto.")
 
     queries = queries[:max(args.limit, 1)]
+    progress = ScanCheckpoint(queries)
+    queries = progress.queries
 
     # Inicializar Firestore
     from firestore_catalog import catalog_writer
@@ -147,9 +150,7 @@ def main():
         print("[*] Modo simulación: no se escribirá ningún libro en Firestore.")
         firestore_available = False
     elif not catalog_writer.enabled:
-        print("[!] Firestore deshabilitado. Ejecutando búsqueda pero sin guardar en BD.")
-        print("[*] Los resultados se mostrarán pero no se insertarán en la base.")
-        firestore_available = False
+        raise SystemExit("No se puede poblar: Firestore no está disponible. Revisa las credenciales. Usa --dry-run para buscar sin guardar.")
     else:
         catalog_writer.initialize_firebase()
         db = catalog_writer.db
@@ -163,7 +164,8 @@ def main():
     total_skipped = 0  # Contador de libros duplicados
     total_searched = 0
 
-    for i, query in enumerate(queries, 1):
+    for i, query in progress.pending():
+        saved_before_query = total_saved
         total_searched += 1
         print(f"\n[{i}/{len(queries)}] Buscando: '{query}'")
 
@@ -175,13 +177,18 @@ def main():
             nonlocal immediate_saved
             if not firestore_available:
                 return
-            cost = parse_mxn(book.get("source_price")) or parse_mxn(book.get("price_original"))
-            if cost <= 0:
+            try:
+                cost = parse_mxn(book.get("source_price")) or parse_mxn(book.get("price_original"))
+                if cost <= 0:
+                    return
+                pricing = calculate_smart_price(original_price=cost, ganancia_envio=100.0, min_margin=100.0, psychological=True, prefer_psychological=True)
+                enriched = enrich_book(book, query, pricing["precio_venta"], cost)
+                saved = persist_catalog_books([enriched], query)
+            except Exception as error:
+                print(f"[ERROR] No se guardó la ficha: {error}", flush=True)
                 return
-            pricing = calculate_smart_price(original_price=cost, ganancia_envio=100.0, min_margin=100.0, psychological=True, prefer_psychological=True)
-            enriched = enrich_book(book, query, pricing["precio_venta"], cost)
-            saved = persist_catalog_books([enriched], query)
             saved_ids.add(catalog_document_id(book))
+            progress.record_book(i,book,saved)
             immediate_saved += saved
             print(
                 f"   [OK] Guardado inmediato: "
@@ -197,12 +204,12 @@ def main():
                 on_result=save_after_detail if firestore_available else None,
             )
         )
-
         total_saved += immediate_saved
 
         # Verificar si hay errores o no hay resultados
         if result.get("error"):
             print(f"[!] Error en la busqueda: {result['error']}")
+            progress.finish(i, error=result['error'], saved=immediate_saved)
             continue
 
         books = result.get("results", [])
@@ -212,6 +219,7 @@ def main():
 
         if not books:
             print(f"[!] No se encontraron resultados para '{query}'. Sin guardar en BD.")
+            progress.finish(i)
             continue
 
         # Procesar cada libro encontrado
@@ -221,11 +229,8 @@ def main():
             if book_id in saved_ids:
                 continue
 
-            # Verificar si ya existe en la base de datos
-            if firestore_available and check_book_exists(db, book_id):
-                # The shared persistence layer performs the full idempotent
-                # upsert, including refreshed metadata and price history.
-                print("   [ACTUALIZAR] Libro existente: se actualizarán precio y ficha.")
+            # Persistence checks existence in its transaction. A preliminary
+            # get here used to charge a second read for the same book.
 
             # Use the supplier's payable price; the displayed price already has markup.
             precio_original = parse_mxn(book.get("source_price")) or parse_mxn(book.get("price_original"))
@@ -288,6 +293,7 @@ def main():
             # Solo si Firestore está disponible
             if firestore_available:
                 saved = persist_catalog_books([enriched_book], query)
+                progress.record_book(i,enriched_book,saved)
                 total_saved += saved
             else:
                 saved = 0
@@ -295,13 +301,18 @@ def main():
             # Ajustar el contador ya que persist_catalog_books puede guardar 0 o 1
             # Si Firestore no está disponible, saved será 0
 
+        saved_this_query = total_saved - saved_before_query
+        progress.finish(i, error='Se encontraron libros, pero no se guardaron en Firebase.' if not args.dry_run and saved_this_query == 0 else None, saved=saved_this_query)
+
     print("-" * 60)
     print(f"[+] Proceso completado!")
     print(f"[+] Temas buscados: {total_searched}")
-    print(f"[+] Libros guardados nuevos: {total_saved}")
+    print(f"[+] Libros insertados o actualizados: {total_saved}")
     if total_skipped > 0:
-        print(f"[+] Libros duplicados (ya existían): {total_skipped}")
+        print(f"[+] Libros omitidos sin precio válido: {total_skipped}")
     print("=" * 60)
+    if not args.dry_run and total_saved == 0:
+        raise SystemExit("No se guardaron libros. Revisa los errores de búsqueda y los precios extraídos.")
 
 
 if __name__ == "__main__":

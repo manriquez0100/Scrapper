@@ -8,6 +8,14 @@ from scrappers.scrapperAbeBooks import parse_listings
 
 
 class GalleryTests(unittest.TestCase):
+    def test_meli_slug_sizes_are_one_photo_and_payment_logos_are_excluded(self):
+        zoom='https://http2.mlstatic.com/D_NQ_NP_2X_927070-MLM113946965374_072026-F-antologia-del-psicoanalisis.webp'
+        thumb='https://http2.mlstatic.com/D_Q_NP_2X_927070-MLM113946965374_072026-R-antologia-del-psicoanalisis.webp'
+        original='https://http2.mlstatic.com/D_NQ_NP_927070-MLM113946965374_072026-O.webp'
+        logo='https://http2.mlstatic.com/storage/logos-api-admin/payment.svg'
+        html=f'<div class="ui-pdp-gallery"><img data-zoom="{zoom}" src="{thumb}"><img src="{original}"><img src="{logo}"></div>'
+        self.assertEqual(gallery_from_html(html,'https://www.mercadolibre.com.mx/libro/up/MLMU4449272723','mercadolibre'),[zoom])
+
     def test_mercadolibre_keeps_full_gallery_and_ignores_recommendations(self):
         first='https://http2.mlstatic.com/D_NQ_NP_2X_123456-MLM123456789_012026-F.webp'
         thumb='https://http2.mlstatic.com/D_Q_NP_123456-MLM123456789_012026-R.webp'
@@ -56,7 +64,8 @@ class GalleryTests(unittest.TestCase):
         from scrappers.scrapperTobeiraDeOza import search_tobeiradeoza_sync
         from scrappers.scrapperGandhi import search_gandhi_sync
         from scrappers.scrapperLibreroEnAndanzas import search_libreroenandanzas_sync
-        for function in (search_buscalibre,search_buscalibre_sync,search_mercadolibre,search_mercadolibre_sync,search_amazon_sync,search_abebooks_sync,search_tobeiradeoza_sync,search_gandhi_sync,search_libreroenandanzas_sync):
+        from scrappers.scrapperValhalla import search_valhalla_sync
+        for function in (search_buscalibre,search_buscalibre_sync,search_mercadolibre,search_mercadolibre_sync,search_amazon_sync,search_abebooks_sync,search_tobeiradeoza_sync,search_gandhi_sync,search_libreroenandanzas_sync,search_valhalla_sync):
             with self.subTest(function=function.__name__):
                 self.assertEqual(inspect.signature(function).parameters['max_results'].default,15)
 

@@ -5,6 +5,8 @@ test('cover proxy only accepts public provider images and never redirects to arb
  for(const url of ['http://m.media-amazon.com/image.jpg','https://localhost/a','https://127.0.0.1/a','https://evil.test/a','https://m.media-amazon.com.evil.test/a','https://user:pass@m.media-amazon.com/a'])assert.equal(allowedCover(url),null);
  const url='https://m.media-amazon.com/images/I/test.jpg';
  assert.ok(allowedCover(url));
+ assert.ok(allowedCover('https://libreriavalhalla.com/wp-content/uploads/2026/12/portada.jpg'));
+ assert.equal(allowedCover('https://libreriavalhalla.com/wp-admin/'),null);
  assert.equal((await coverResponse(url,async()=>new Response('<html/>',{headers:{'content-type':'text/html'}}))).status,422);
  assert.equal((await coverResponse(url,async()=>new Response(null,{status:302,headers:{location:'https://127.0.0.1/a'}}))).status,400);
  assert.equal((await coverResponse(url,async()=>new Response('too big',{headers:{'content-type':'image/png','content-length':'7000000'}}))).status,413);

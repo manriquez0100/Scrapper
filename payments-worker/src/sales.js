@@ -1,7 +1,7 @@
 import { PublicError, uuid } from './domain.js';
 
 export const SALE_STATES = ['preparando', 'en_envio', 'entregado'];
-export const SALE_STORES = ['buscalibre', 'amazon', 'mercadolibre', 'abebooks', 'gandhi', 'tobeiradeoza', 'libreroenandanzas'];
+export const SALE_STORES = ['buscalibre', 'amazon', 'mercadolibre', 'abebooks', 'gandhi', 'tobeiradeoza', 'libreroenandanzas', 'valhalla'];
 const encoder = new TextEncoder();
 const normalize = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const hash = async value => [...new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)))].map(n => n.toString(16).padStart(2, '0')).join('');

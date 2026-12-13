@@ -22,6 +22,8 @@ def catalog_cover(title):
 
 def sales_router(payments):
     router = APIRouter(prefix='/sales', tags=['Ventas y seguimiento'])
+    from shipment_tracking import shipment_router
+    router.include_router(shipment_router(payments), prefix='')
 
     async def call(method, path, data=None, params=None):
         if not payments.cloud_url or not payments.cloud_token:
@@ -36,6 +38,14 @@ def sales_router(payments):
         if not response.is_success:
             raise HTTPException(response.status_code, result.get('detail', 'No se pudo actualizar la venta.'))
         return result
+
+    @router.get('/catalog/analytics')
+    async def analytics():
+        return await call('GET','/admin/catalog/analytics')
+
+    @router.get('/catalog/activity')
+    async def catalog_activity():
+        return await call('GET','/admin/catalog/activity')
 
     @router.get('')
     async def sales(after: str = ''):

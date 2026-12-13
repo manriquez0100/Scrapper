@@ -66,6 +66,7 @@ data/
 output/
 *.csv
 *.json
+!chrome-shipment-reader/manifest.json
 *.xlsx
 !behavior.json
 
@@ -84,7 +85,13 @@ geckodriver.log
 Thumbs.db
 # Firebase configuration (keep credentials private)
 firebase_config.py
+.browser-profiles/
+reports/
+catalog_campaign_config.json
 
 # Local Mercado Pago credentials
 mercadopago.env
 mercadopago.*.env
+
+# Public setup metadata for the isolated search queue.
+!storefront-metrics.seed.example.json

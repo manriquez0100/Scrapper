@@ -19,6 +19,7 @@ from product_images import image_urls
 from catalog_cache import get_catalog_cache
 from catalog_pricing import pricing_fields
 from buscalibre_prices import offer_fields, register_offer, OFFER_FIELDS
+from catalog_campaigns import register_retail_offer, RETAIL_FIELDS, empty_retail_fields
 
 # Nombres de meses en español para formatear la fecha de llegada
 MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre']
@@ -167,6 +168,8 @@ def prepare_catalog_book_document(book: Dict[str, Any], search_query: str) -> Di
         document['priceBeforeMarketing'] = book.get('priceBeforeMarketing')
     document.update(pricing_fields(document))
     document.update(offer_fields(book, document["price"]))
+    if book.get('price_manually_set'):
+        document['priceManuallySet'] = True
     return document
 
 
@@ -240,10 +243,12 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
         if not previous_offer and existing.get('url') == catalog_book['url'] and existing.get('source') == catalog_book['source']:
             previous_offer = existing
         catalog_book = register_offer(catalog_book, previous_offer)
+        catalog_book = register_retail_offer(catalog_book, previous_offer)
         images = image_urls([catalog_book['imageUrls'], previous_offer.get('imageUrls', []), previous_offer.get('imageUrl')])
         catalog_book = {**catalog_book, 'imageUrls': images, 'imageUrl': images[0] if images else ''}
         entry = {
             **{key: catalog_book[key] for key in OFFER_FIELDS},
+            **{key:catalog_book[key] for key in RETAIL_FIELDS if key in catalog_book},
             "format": catalog_book["format"],
             "price": catalog_book["price"],
             "priceText": catalog_book["priceText"],
@@ -279,6 +284,11 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
             return existing, False
         payload = {**(catalog_book if offer_changed or same_root else existing),
                    'updatedAt': catalog_book['updatedAt'], 'priceHistory': prices, 'searchTerms': terms}
+        # Clear stale campaign fields only when the public root actually switches.
+        # Keep those merge sentinels out of offer history/comparison: otherwise
+        # rescanning an unchanged secondary offer would flip the card and write.
+        if not payload.get('retailOfferExpiresAt') and any(existing.get(k) for k in RETAIL_FIELDS) and (existing.get('source'),existing.get('url')) != (payload.get('source'),payload.get('url')):
+            payload.update(empty_retail_fields())
         transaction.set(doc_ref, payload, merge=True)
         return {**existing, **payload}, True
 

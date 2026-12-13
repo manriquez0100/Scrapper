@@ -25,7 +25,7 @@ def collection_metadata(document):
     if source.startswith(('http://', 'https://')):
         source = urlsplit(source).hostname or ''
     source = re.sub(r'[^a-z]', '', source.lower())
-    source = next((key for key in ('abebooks', 'amazon', 'buscalibre', 'mercadolibre', 'tobeiradeoza', 'gandhi', 'libreroenandanzas')
+    source = next((key for key in ('abebooks', 'amazon', 'buscalibre', 'mercadolibre', 'tobeiradeoza', 'gandhi', 'libreroenandanzas', 'valhalla')
                    if key in source), 'other')
     text = ' '.join(str(document.get(key) or '') for key in ('title', 'titulo', 'edition', 'edicion', 'format'))
     text = ''.join(c for c in unicodedata.normalize('NFD', text.lower()) if not unicodedata.combining(c))
@@ -95,7 +95,8 @@ def publish_public_index(client, cache=None, force=False):
         for row in rows:
             document = json.loads(row[4])
             entries[row[0]] = {'title': row[1], 'text': row[2], 'category': row[3],
-                              'price': public_price(document), **collection_metadata(document)}
+                              'price': public_price(document), **collection_metadata(document),
+                              **{k:document[k] for k in ('retailRegularPrice','retailOfferPrice','retailOfferStartedAt','retailOfferExpiresAt') if k in document}}
         groups = {}
         for identifier, entry in entries.items():
             prefix = hashlib.sha256(identifier.encode()).hexdigest()[0]

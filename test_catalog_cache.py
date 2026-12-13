@@ -95,6 +95,19 @@ class CatalogCacheTests(unittest.TestCase):
         self.assertEqual(self.source.calls[2], (20, f'{19:024x}'))
         self.assertEqual(restarted.page()['total'], 45)
 
+    def test_promotion_search_prioritizes_exact_title_and_store_before_page_limit(self):
+        self.cache.bootstrap(self.client)
+        for index in range(30):
+            self.cache.record(f'noise{index}', {'title': f'Otro libro {index}',
+                'searchTerms': ['El héroe de las mil caras'], 'source': 'buscalibre'})
+        self.cache.record('a-abebooks', {'title':'EL HÉROE DE LAS MIL CARAS','source':'abebooks','price':2399})
+        self.cache.record('z-buscalibre', {'title':'El Héroe de las mil Caras','source':'buscalibre','price':1149})
+        self.cache.record('b-amazon', {'title':'El héroe de las mil caras','source':'amazon','price':3959})
+        page=self.cache.page(1,'el heroe de las mil caras',rank_titles=True)
+        self.assertEqual([b['id'] for b in page['books'][:3]],['z-buscalibre','b-amazon','a-abebooks'])
+        self.assertEqual(len(page['books']),20)
+        self.assertEqual(len(self.source.calls),3)  # Ranking adds no Firestore reads.
+
     def test_search_works_across_whole_catalog_and_scraper_updates_count(self):
         self.cache.bootstrap(self.client)
         self.cache.record('nuevo', {'title': 'Historia de la Educación Pública en México', 'author': 'Fili',

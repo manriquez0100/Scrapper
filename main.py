@@ -21,10 +21,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from buscalibre_tool import search_buscalibre
+from customer_lifecycle import FacebookInput, eligible, route, subscription
+from messenger_channel import messenger_router
+from meta_workflow import create_meta_workflow
 from catalog_generator import FacebookAdGenerator
 from llm_provider import LLMProvider, get_llm_provider
 from scrappers.scrapperMercadoLibre import search_mercadolibre
+from scrappers.scrapperAbeBooks import search_abebooks
+from scrappers.scrapperAmazon import search_amazon
+from scrappers.scrapperTobeiraDeOza import search_tobeiradeoza
+from scrappers.scrapperGandhi import search_gandhi
+from scrappers.scrapperLibreroEnAndanzas import search_libreroenandanzas
+from scrappers.scrapperValhalla import search_valhalla
+from sales_router import SalesRouter
 from default_queries import DEFAULT_QUERIES
+from catalog_jobs import CatalogJobs
+from catalog_cache import catalog_router
 from chrome_manager import ensure_chrome_debugging, terminate_chrome_debugging
 
 load_dotenv()
@@ -55,10 +67,7 @@ def _load_pricing_config() -> Dict[str, float]:
 
 
 _pricing_config = _load_pricing_config()
-SCRAPER_JOBS: Dict[str, Dict] = {}
-SCRAPER_JOB_TASKS: Dict[str, asyncio.Task] = {}
-SCRAPER_PROCESSES: Dict[str, subprocess.Popen] = {}
-SCRAPER_JOB_LOG_DIR = Path(__file__).with_name("logs") / "scraper_jobs"
+
 
 
 async def get_pricing_config() -> Dict[str, float]:
@@ -85,7 +94,7 @@ def _migrate_conversations(data: Dict) -> Dict:
         name = conv.get("client_name") or conv.get("sender_name")
         if not name:
             continue
-        profile = clients.setdefault(name.lower().strip(), {
+        profile = clients.setdefault(conv.get("customer_id") or name.lower().strip(), {
             "name": name,
             "first_seen": conv.get("created_at"),
             "last_seen": conv.get("created_at"),
@@ -104,7 +113,7 @@ async def load_conversations() -> Dict:
             with CONVERSATIONS_FILE.open("r", encoding="utf-8") as f:
                 data = json.load(f)
             return _migrate_conversations(data)
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             return {"clients": {}, "conversations": []}
 
 
@@ -118,6 +127,7 @@ async def save_conversations(data: Dict) -> None:
             temporary_file.replace(CONVERSATIONS_FILE)
         except OSError as exc:
             logger.error("Failed to save conversations: %s", exc)
+            raise
 
 
 async def add_message_to_conversation(
@@ -147,7 +157,7 @@ async def add_message_to_conversation(
     if resolved_client_name:
         conv.setdefault("client_name", resolved_client_name)
         # Update client profile
-        normalized_name = resolved_client_name.lower().strip()
+        normalized_name = conv.get("customer_id") or resolved_client_name.lower().strip()
         if normalized_name not in clients:
             clients[normalized_name] = {
                 "name": resolved_client_name,
@@ -169,6 +179,7 @@ async def add_message_to_conversation(
     if search_results:
         message["search_results"] = search_results
     conv["messages"].append(message)
+    conv["pending_response"] = role == "assistant"
     conv["updated_at"] = datetime.now(ZoneInfo(ASSISTANT_TIMEZONE)).isoformat()
     
     data["clients"] = clients
@@ -200,10 +211,8 @@ async def get_client_conversations(client_name: str) -> List[Dict]:
     clients = data.get("clients", {})
     normalized_name = client_name.lower().strip()
     
-    if normalized_name not in clients:
-        return []
-    
-    conversation_ids = clients[normalized_name].get("conversation_ids", [])
+    matching = [p for p in clients.values() if p.get("name", "").strip().casefold() == normalized_name.casefold()]
+    conversation_ids = {cid for p in matching for cid in p.get("conversation_ids", [])}
     conversations = data.get("conversations", [])
     return [c for c in conversations if c["id"] in conversation_ids]
 
@@ -295,6 +304,7 @@ def generate_catalog_images(results: List[Dict], client_name: str = "", query: s
                 "nombre": result.get("title", "Libro disponible"),
                 "autor": result.get("author", ""),
                 "precio_con_envio": result.get("price", "Consultar precio"),
+                "entrega": result.get("delivery_estimate", ""),
                 "numero": index,
             },
             scheme_index=index - 1,
@@ -739,13 +749,13 @@ class Agent:
             return "No tengo esa información registrada. Si gusta, puedo consultar el libro de nuevo."
         return " ".join(response.strip().split()) or "No tengo esa información registrada."
 
-    async def handle_message(self, message: str, session_id: Optional[str] = None) -> Tuple[str, List[str], str, List[Dict]]:
+    async def handle_message(self, message: str, session_id: Optional[str] = None, *, query_override: Optional[str] = None, context_override: str = "") -> Tuple[str, List[str], str, List[Dict]]:
         # Extract sender name from message
         sender_name = await self.extract_sender_name(message)
         
         # If we have a session_id, check for persisted name
         persisted_name = ""
-        conversation_context = ""
+        conversation_context = context_override
         previous_messages: List[Dict] = []
         previous_search_results: List[Dict] = []
         last_book_query = ""
@@ -817,7 +827,7 @@ class Agent:
                 [],
             )
         
-        query = await self.extract_book_query(message, conversation_context)
+        query = query_override or await self.extract_book_query(message, conversation_context)
         
         # SMART FOLLOW-UP: Si el cliente pregunta por el mismo libro que buscó antes
         # y ya tenemos el precio, usar template de seguimiento
@@ -837,7 +847,7 @@ class Agent:
                 return await self.generate_context_response(message, conversation_context), [], name, []
             return self.behavior["no_book_query_response"], [], name, []
         
-        search_query = await self.enrich_book_query(query, conversation_context)
+        search_query = query if query_override else await self.enrich_book_query(query, conversation_context)
         if search_query != query:
             logger.info("Consulta enriquecida para búsqueda: %s", search_query)
         
@@ -871,14 +881,14 @@ class Agent:
         # Buscar en paralelo en BuscaLibre y MercadoLibre
         buscalibre_task = search_buscalibre(
             search_query,
-            max_results=5,
+            max_results=15,
             ganancia_envio=ganancia_envio,
             on_result=save_buscalibre_result,
         )
         debugger_address = os.getenv("MELI_CHROME_DEBUGGER_ADDRESS")
         mercadolibre_task = search_mercadolibre(
             search_query,
-            max_results=5,
+            max_results=15,
             ganancia_envio=ganancia_envio,
             on_result=save_mercadolibre_result,
             debugger_address=debugger_address,
@@ -949,6 +959,17 @@ from contextlib import asynccontextmanager
 async def lifespan(app: FastAPI):
     catalog_jobs.recover(auto_resume=True)
     await deep_search.start()
+    await search_queue.start()
+    async def publish_catalog_directory():
+        from public_catalog_index import refresh_and_publish
+        while True:
+            if getattr(catalog_writer, 'enabled', False):
+                try:
+                    await asyncio.to_thread(refresh_and_publish, catalog_writer.db)
+                except Exception:
+                    logger.exception('No se pudo sincronizar el índice público del catálogo')
+            await asyncio.sleep(60)
+    public_index_task = asyncio.create_task(publish_catalog_directory())
     # Startup: ensure Chrome debugging is available
     auto_start = os.getenv("AUTO_START_CHROME_DEBUG", "false").lower() == "true"
     if auto_start:
@@ -965,6 +986,10 @@ async def lifespan(app: FastAPI):
     
     yield
     
+    public_index_task.cancel()
+    await asyncio.gather(public_index_task, return_exceptions=True)
+    meta_reader.stop()
+    await search_queue.stop()
     await deep_search.stop()
     await catalog_jobs.shutdown()
     # Shutdown: close httpx client and Chrome debugging
@@ -982,11 +1007,82 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-from catalog_jobs import CatalogJobs
-from deep_search import DeepSearchWorker
 catalog_jobs = CatalogJobs()
+from deep_search import DeepSearchWorker
 deep_search = DeepSearchWorker(getattr(catalog_writer, 'db', None), catalog_jobs)
 app.include_router(deep_search.router())
+from search_queue import SearchQueueWorker
+search_queue = SearchQueueWorker(getattr(catalog_writer, 'db', None), catalog_jobs)
+app.include_router(search_queue.router())
+app.include_router(catalog_jobs.router())
+
+@app.post('/all',status_code=202,tags=['Scrapers'],summary='Ejecutar o reanudar todas las librerías')
+async def all_catalog_scrapers(query:str|None=None,restart:bool=False):
+    return catalog_jobs.dispatch_all(query,restart)
+
+app.include_router(catalog_router())
+from catalog_import import import_router
+app.include_router(import_router(persist_catalog_books, margin_provider=lambda:_pricing_config['ganancia_envio']))
+
+
+async def search_meta_mercadolibre(query, **kwargs):
+    return await search_mercadolibre(query, **kwargs, browser=os.getenv("MELI_BROWSER", "edge"),
+                                    debugger_address=os.getenv("MELI_CHROME_DEBUGGER_ADDRESS"))
+
+
+def learned_business_context():
+    try:
+        insights = json.loads(Path(__file__).with_name('reports').joinpath('customer_insights.json').read_text(encoding='utf-8'))
+        return f"Tono: {insights['tone']}. Consultas frecuentes: {', '.join(list(insights['topics'])[:4])}. " + ' '.join(insights['recommendations'][:3])
+    except (OSError, ValueError, KeyError):
+        return 'Atención cercana y respetuosa. Confirmar datos reales, acompañar la compra y respetar el consentimiento.'
+
+
+sales_router = SalesRouter(llm_provider, {
+    "buscalibre": search_buscalibre, "mercadolibre": search_meta_mercadolibre,
+    "abebooks": search_abebooks, "amazon": search_amazon,
+    "tobeiradeoza": search_tobeiradeoza,
+    "gandhi": search_gandhi,
+    "libreroenandanzas": search_libreroenandanzas,
+    "valhalla": search_valhalla,
+}, persist_catalog_books, generate_catalog_images, get_pricing_config, extract_query_fallback, learned_business_context)
+
+
+async def generate_meta_draft(name, messages, latest, report=None):
+    async def noop(**updates):
+        pass
+    return await sales_router.run(name, messages, latest, report or noop)
+
+
+async def route_sales_message(message, session_id):
+    """Las consultas manuales usan las mismas siete fuentes que Meta."""
+    data = await load_conversations()
+    conversation = next(c for c in data["conversations"] if c["id"] == session_id)
+    name = conversation.get("client_name") or "cliente"
+    messages = conversation["messages"]
+    previous = messages[:-1]
+    if re.search(r"\b(pagar|pago|pagos|comprar|compra|pedido|transferencia|comprobante|deposito|depósito)\b", message, re.I):
+        selected = selected_result_from_message(message, latest_search_results(previous))
+        response = purchase_selected_result_response(selected, agent.purchase_and_shipping_response()) if selected else agent.purchase_and_shipping_response()
+        return response, [], name, []
+    if is_delivery_question(message):
+        answer = latest_delivery_answer(previous)
+        return answer or "No tengo un plazo de entrega confirmado para esta conversación. Puedo consultar de nuevo el libro.", [], name, []
+    clean = re.sub(r"^.{1,120}?\s+dice\s*:\s*", "", message, count=1, flags=re.I)
+    response, images, results = await generate_meta_draft(name, messages, clean)
+    return response, images, name, results
+
+
+@app.get("/llm/status")
+async def llm_queue_status():
+    return llm_provider.queue_status()
+
+
+meta_router, meta_reader, ingest_meta_conversation = create_meta_workflow(
+    load_conversations, save_conversations, generate_meta_draft
+)
+app.include_router(meta_router)
+app.include_router(messenger_router(load_conversations, save_conversations))
 
 app.add_middleware(
     CORSMiddleware,
@@ -1018,6 +1114,11 @@ class ConversationSummary(BaseModel):
     updated_at: Optional[str] = None
     preview: str
     client_name: Optional[str] = None
+    pending_response: bool = False
+
+
+class ManualSentInput(BaseModel):
+    timestamp: str
 
 
 class Conversation(BaseModel):
@@ -1027,105 +1128,40 @@ class Conversation(BaseModel):
     messages: List[Dict]
 
 
-def _scraper_command(script_name: str, query: Optional[str]) -> List[str]:
-    """Build a safe subprocess command for either catalog scraper."""
-    command = [
-        sys.executable,
-        str(Path(__file__).resolve().parent / "scrappers" / script_name),
-    ]
-    if query and query.strip():
-        command.append(query.strip())
+@app.get("/facebook/customers")
+async def facebook_customers():
+    data = await load_conversations()
+    return [{"name": p["name"], "eligible": eligible(p), "status": subscription(p)["status"]}
+            for p in data["clients"].values()]
+
+
+@app.post("/facebook/interactions")
+async def facebook_interaction(request: FacebookInput):
+    name = " ".join(request.name.split())
+    message = request.message.strip()
+    if not name or (request.action == "message" and not message):
+        raise HTTPException(422, "Indica el nombre y el mensaje del cliente.")
+    data = await load_conversations()
+    now = datetime.now(ZoneInfo(ASSISTANT_TIMEZONE)).isoformat()
+    key = next((k for k,p in data["clients"].items() if " ".join(p.get("name", k).split()).casefold() == name.casefold()), name.lower())
+    profile = data["clients"].setdefault(key, dict(name=name, first_seen=now, conversation_ids=[]))
+    events = profile.setdefault("events", [])
+    event_id = str(request.request_id)
+    previous = next((e for e in events if e["id"] == event_id), None)
+    if previous:
+        return {"response": previous["response"], "subscription": subscription(profile), "history": events[-8:]}
+    if request.action == "invite":
+        if not eligible(profile):
+            raise HTTPException(409, "Este cliente no es elegible para otra invitación.")
+        intent = "invitacion"
+        response = f"¡Hola, {name}! Hace tiempo nos contactaste por un libro. ¿Te gustaría recibir recomendaciones semanales según tus gustos? Cuéntanos qué géneros o autores te gustan. Si no te interesa, responde NO. Puedes darte de baja en cualquier momento escribiendo CANCELAR."
+        subscription(profile).update(status="AWAITING_RESPONSE", invited_at=now)
     else:
-        # Explicitly override the CLI's safety limit: no input means the
-        # complete shared DEFAULT_QUERIES list, as requested by the endpoint.
-        command.extend(["--limit", str(len(DEFAULT_QUERIES))])
-    command.extend(["--max-results", "5"])
-    if script_name == "scrapperMercadoLibre.py":
-        command.extend(["--browser", "edge"])
-    if script_name == "scrapperAmazon.py":
-        # Amazon Prime eligibility is account-specific; use the temporary
-        # Edge-profile clone implemented by its scraper.
-        command.append("--usar-perfil-edge")
-    return command
-
-
-def _scraper_job_view(job: Dict) -> Dict:
-    return {
-        key: job.get(key)
-        for key in ("id", "kind", "query", "status", "created_at", "started_at", "finished_at", "exit_code", "log_file")
-    }
-
-
-async def _run_scraper_job(job_id: str, command: List[str]) -> None:
-    job = SCRAPER_JOBS[job_id]
-    if job.get("cancel_requested"):
-        job["status"] = "cancelled"
-        job["finished_at"] = datetime.now(ZoneInfo(ASSISTANT_TIMEZONE)).isoformat()
-        return
-    SCRAPER_JOB_LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path = SCRAPER_JOB_LOG_DIR / f"{job_id}.log"
-    job["log_file"] = str(log_path)
-    job["status"] = "running"
-    job["started_at"] = datetime.now(ZoneInfo(ASSISTANT_TIMEZONE)).isoformat()
-    try:
-        with log_path.open("wb") as log_file:
-            # ``asyncio.create_subprocess_exec`` is unavailable when Uvicorn
-            # runs with Windows' selector event loop.  Popen works on both
-            # Windows loop implementations; waiting in a worker thread keeps
-            # the FastAPI event loop responsive while the scraper runs.
-            process = subprocess.Popen(
-                command,
-                cwd=str(Path(__file__).parent),
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-            )
-            SCRAPER_PROCESSES[job_id] = process
-            job["pid"] = process.pid
-            job["exit_code"] = await asyncio.to_thread(process.wait)
-        job["status"] = "cancelled" if job.get("cancel_requested") else (
-            "completed" if job["exit_code"] == 0 else "failed"
-        )
-    except asyncio.CancelledError:
-        job["status"] = "cancelled"
-        raise
-    except Exception as error:
-        job["status"] = "cancelled" if job.get("cancel_requested") else "failed"
-        job["error"] = str(error)
-        logger.exception("Scraper job %s failed to start", job_id)
-    finally:
-        SCRAPER_PROCESSES.pop(job_id, None)
-        job["finished_at"] = datetime.now(ZoneInfo(ASSISTANT_TIMEZONE)).isoformat()
-
-
-def _terminate_scraper_process_tree(process: subprocess.Popen) -> None:
-    """Stop a scraper and the browser processes it started, without touching the API."""
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    elif process.poll() is None:
-        process.terminate()
-
-
-def _start_scraper_job(kind: str, script_name: str, query: Optional[str]) -> Dict:
-    job_id = str(uuid4())
-    job = {
-        "id": job_id,
-        "kind": kind,
-        "query": query.strip() if query and query.strip() else None,
-        "status": "queued",
-        "created_at": datetime.now(ZoneInfo(ASSISTANT_TIMEZONE)).isoformat(),
-        "exit_code": None,
-        "log_file": None,
-    }
-    SCRAPER_JOBS[job_id] = job
-    SCRAPER_JOB_TASKS[job_id] = asyncio.create_task(
-        _run_scraper_job(job_id, _scraper_command(script_name, query))
-    )
-    return _scraper_job_view(job)
+        intent, response = route(profile, message, now)
+        profile["last_seen"] = now
+    events.append(dict(id=event_id, at=now, channel="Messenger", intent=intent, message=message, response=response))
+    await save_conversations(data)
+    return {"response": response, "subscription": subscription(profile), "history": events[-8:]}
 
 
 @app.post("/message", response_model=MessageResponse)
@@ -1141,14 +1177,13 @@ async def receive_message(request: MessageRequest) -> MessageResponse:
         )
         
         # Handle message with session for name persistence
-        response, catalog_images, sender_name, search_results = await agent.handle_message(
+        response, catalog_images, sender_name, search_results = await route_sales_message(
             request.message,
             session_id,
         )
         
         # Get greeting with name
-        greeting = get_greeting(agent.behavior, sender_name)
-        response_with_greeting = f"{greeting} {response}"
+        response_with_greeting = response
         
         # Save name to conversation if we have a new one
         if sender_name:
@@ -1199,6 +1234,7 @@ async def list_conversations() -> List[ConversationSummary]:
             updated_at=conv.get("updated_at", conv["created_at"]),
             preview=preview,
             client_name=conv.get("client_name") or conv.get("sender_name"),
+            pending_response=bool(conv.get("pending_response", False)),
         ))
     return summaries
 
@@ -1227,87 +1263,23 @@ async def delete_conversation(conversation_id: str) -> Dict[str, str]:
     return {"status": "deleted"}
 
 
+@app.post("/conversations/{conversation_id}/sent")
+async def mark_manual_sent(conversation_id: str, body: ManualSentInput):
+    data = await load_conversations()
+    conv = next((c for c in data["conversations"] if c["id"] == conversation_id), None)
+    if not conv:
+        raise HTTPException(404, "Conversación no encontrada.")
+    latest = conv.get("messages", [])[-1] if conv.get("messages") else {}
+    if latest.get("role") != "assistant" or latest.get("timestamp") != body.timestamp:
+        raise HTTPException(409, "Hay un mensaje más reciente. Revisa el borrador actual.")
+    conv.update(pending_response=False, manually_sent_at=datetime.now(ZoneInfo(ASSISTANT_TIMEZONE)).isoformat())
+    await save_conversations(data)
+    return {"status": "sent"}
+
+
 @app.get("/health")
 async def health() -> Dict[str, str]:
     return {"status": "ok"}
-
-
-@app.post("/scrapers/poblar", status_code=202)
-async def start_poblar_scraper(query: Optional[str] = None) -> Dict:
-    """Start BuscaLibre population; no query processes all DEFAULT_QUERIES."""
-    return _start_scraper_job("buscalibre", "poblar.py", query)
-
-
-@app.post("/scrapers/mercadolibre", status_code=202)
-async def start_mercadolibre_scraper(query: Optional[str] = None) -> Dict:
-    """Start Mercado Libre population; no query processes all DEFAULT_QUERIES."""
-    return _start_scraper_job("mercadolibre", "scrapperMercadoLibre.py", query)
-
-
-@app.post("/scrapers/amazon", status_code=202)
-async def start_amazon_scraper(query: Optional[str] = None) -> Dict:
-    """Start Amazon Prime population; no query processes all DEFAULT_QUERIES."""
-    return _start_scraper_job("amazon", "scrapperAmazon.py", query)
-
-
-@app.post("/scrapers/all", status_code=202)
-async def start_all_scrapers(query: Optional[str] = None) -> Dict[str, List[Dict]]:
-    """Start BuscaLibre, Mercado Libre and Amazon Prime scrapers concurrently."""
-    return {
-        "jobs": [
-            _start_scraper_job("buscalibre", "poblar.py", query),
-            _start_scraper_job("mercadolibre", "scrapperMercadoLibre.py", query),
-            _start_scraper_job("amazon", "scrapperAmazon.py", query),
-        ]
-    }
-
-
-@app.get("/scrapers/jobs/{job_id}")
-async def get_scraper_job(job_id: str) -> Dict:
-    job = SCRAPER_JOBS.get(job_id)
-    if not job:
-        raise HTTPException(404, "Trabajo de scraper no encontrado")
-    return _scraper_job_view(job)
-
-
-@app.post("/scrapers/jobs/{job_id}/cancel")
-async def cancel_scraper_job(job_id: str) -> Dict:
-    """Cancel one catalog-scraper job and any browser processes it owns."""
-    job = SCRAPER_JOBS.get(job_id)
-    if not job:
-        raise HTTPException(404, "Trabajo de scraper no encontrado")
-    await _cancel_scraper_job(job)
-    return _scraper_job_view(job)
-
-
-async def _cancel_scraper_job(job: Dict) -> None:
-    """Cancel a queued or running scraper job without stopping the API."""
-    if job.get("status") in {"completed", "failed", "cancelled"}:
-        return
-
-    job["cancel_requested"] = True
-    process = SCRAPER_PROCESSES.get(job["id"])
-    if process and process.poll() is None:
-        await asyncio.to_thread(_terminate_scraper_process_tree, process)
-    else:
-        task = SCRAPER_JOB_TASKS.get(job["id"])
-        if task and not task.done():
-            task.cancel()
-
-    job["status"] = "cancelled"
-    job["finished_at"] = datetime.now(ZoneInfo(ASSISTANT_TIMEZONE)).isoformat()
-
-
-@app.post("/scrapers/cancel-all")
-async def cancel_all_scraper_jobs() -> Dict[str, List[Dict]]:
-    """Cancel every scraper currently queued or running."""
-    active_jobs = [
-        job for job in SCRAPER_JOBS.values()
-        if job.get("status") in {"queued", "running"}
-    ]
-    for job in active_jobs:
-        await _cancel_scraper_job(job)
-    return {"jobs": [_scraper_job_view(job) for job in active_jobs]}
 
 
 @app.get("/pricing", response_model=PricingConfig)
@@ -1391,6 +1363,13 @@ app.mount("/catalogos", StaticFiles(directory=CATALOG_DIR), name="catalogos")
 from mercado_pago import install_payments
 install_payments(app, getattr(catalog_writer, 'db', None))
 
+from promotions import promotion_router
+app.include_router(promotion_router(getattr(catalog_writer, 'db', None)))
+from catalog_campaigns import campaign_router
+app.include_router(campaign_router())
+from affiliates import affiliates_router
+app.include_router(affiliates_router(getattr(catalog_writer, 'db', None)))
+
 from card_exports import card_exports_router
 app.include_router(card_exports_router())
 
@@ -1398,4 +1377,4 @@ app.include_router(card_exports_router())
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000, loop='server_runtime:event_loop')

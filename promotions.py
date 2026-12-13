@@ -35,7 +35,8 @@ def price_limits(regular,cost):
     return {'costMXN':float(cost),'minimumPrice':int(minimum),'maxDiscountPercent':float(maximum),'maxDiscountAmount':float(max(Decimal(0),base-minimum))}
 
 def promotional_price(book, clock=None):
-    regular=Decimal(str(book.get('price') or book.get('precio') or 0))
+    from catalog_campaigns import retail_price
+    regular=Decimal(str(retail_price(book,clock)))
     try:
         price=Decimal(str(book.get('promotionPrice',0)))
         now=clock or datetime.now(timezone.utc)
@@ -67,6 +68,8 @@ def promotion_router(db):
         return db.collection(os.getenv('FIREBASE_CATALOG_COLLECTION','books'))
     def public(doc, confirmed=None):
         b=doc.to_dict() or {}
+        from catalog_campaigns import retail_price
+        b['price']=retail_price(b)
         raw=catalog_cost(b)
         saved=money_number(confirmed)
         cost=max(raw or Decimal(0),saved or Decimal(0)) or None
@@ -106,6 +109,8 @@ def promotion_router(db):
                 snap=ref.get(transaction=tx)
                 if not snap.exists:raise HTTPException(404,'Libro no encontrado.')
                 b=snap.to_dict()
+                from catalog_campaigns import retail_price
+                b['price']=retail_price(b)
                 cost_ref=db.collection('promotion_costs').document(identifier)
                 saved=cost_ref.get(transaction=tx).to_dict() or {}
                 cost=max(catalog_cost(b) or Decimal(0),money_number(saved.get('costMXN')) or Decimal(0),money_number(offer.costMXN) or Decimal(0))

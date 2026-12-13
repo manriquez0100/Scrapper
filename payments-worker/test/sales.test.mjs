@@ -107,7 +107,7 @@ test('catalog covers work for new and legacy tracking entries without catalog sc
 
 test('purchase stores are validated, editable and private; legacy edits retain the selected store',async()=>{
   const db=new Memory(),sales=new Sales(db);
-  for(const store of ['buscalibre','amazon','mercadolibre','abebooks','gandhi','tobeiradeoza','libreroenandanzas'])assert.equal(validateSale({...form,store}).store,store);
+  for(const store of ['buscalibre','amazon','mercadolibre','abebooks','gandhi','tobeiradeoza','libreroenandanzas','valhalla'])assert.equal(validateSale({...form,store}).store,store);
   for(const store of ['','unknown',null,123])assert.throws(()=>validateSale({...form,store}));
   assert.equal(validateSale(form).store,'','legacy records have no fabricated purchase store');
   await sales.save(id,{...form,store:'buscalibre'});

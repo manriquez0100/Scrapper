@@ -111,12 +111,26 @@ class CatalogCache:
                 db.execute('INSERT OR REPLACE INTO scan_seen VALUES (?, ?)', (identifier, generation))
             db.commit()
 
-    def page(self, page=1, query='', selection=0):
+    def page(self, page=1, query='', selection=0, *, rank_titles=False):
         if self.state('ready') != '1':
             raise RuntimeError('El índice del catálogo todavía no está listo.')
         terms = normalize(query).split()
         where = ' AND '.join('search LIKE ?' for _ in terms) or '1=1'
         parameters = [f'%{term}%' for term in terms]
+        title_order = 'CASE WHEN title=? THEN 0 ELSE 1 END'
+        order_parameters = [normalize(query)]
+        if rank_titles and terms:
+            # Administration must distinguish editions before limiting Firebase reads.
+            title_matches = ' AND '.join('title LIKE ?' for _ in terms)
+            title_order = f'''CASE WHEN title=? THEN 0
+                WHEN instr(' '||title||' ', ' '||?||' ')>0 THEN 1
+                WHEN {title_matches} THEN 2 ELSE 3 END,
+                CASE lower(coalesce(json_extract(document,'$.source'),''))
+                    WHEN 'buscalibre' THEN 0 WHEN 'amazon' THEN 1
+                    WHEN 'mercadolibre' THEN 2 WHEN 'abebooks' THEN 3
+                    WHEN 'gandhi' THEN 4 WHEN 'tobeiradeoza' THEN 5
+                    WHEN 'libreroenandanzas' THEN 6 WHEN 'valhalla' THEN 7 ELSE 8 END'''
+            order_parameters = [normalize(query), normalize(query), *parameters]
         with self.connect() as db:
             # One SQLite snapshot keeps count, page boundaries and cards consistent.
             db.execute('BEGIN')
@@ -125,9 +139,9 @@ class CatalogCache:
             # Stable rotation offers another selection without randomizing every page.
             pivot = hashlib.sha256(str(selection).encode()).hexdigest()[:24] if selection else ''
             rows = db.execute(f'''SELECT id, document FROM books WHERE {where}
-                ORDER BY CASE WHEN title=? THEN 0 ELSE 1 END,
+                ORDER BY {title_order},
                     CASE WHEN id>=? THEN 0 ELSE 1 END, id LIMIT ? OFFSET ?''',
-                [*parameters, normalize(query), pivot, PAGE_SIZE, (current - 1) * PAGE_SIZE]).fetchall()
+                [*parameters, *order_parameters, pivot, PAGE_SIZE, (current - 1) * PAGE_SIZE]).fetchall()
             catalog_total = db.execute('SELECT COUNT(*) FROM books').fetchone()[0]
             categories = [r[0] for r in db.execute('SELECT DISTINCT category FROM books ORDER BY category')]
         return {'books': [{'id': row[0], **json.loads(row[1])} for row in rows],

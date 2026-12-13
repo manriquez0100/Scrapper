@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from deep_search import DeepSearchWorker, RequestCancelled, RequestStore, query_key, utcnow
+from catalog_jobs import SOURCES
 
 
 class FakeStore:
@@ -83,12 +84,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         cache = type('Cache', (), {'page': lambda *args: {'books': [{'id': 'b1'}]}})()
         with patch('catalog_cache.get_catalog_cache', return_value=cache), patch('public_catalog_index.publish_public_index'):
             await self.worker.process('user', self.row)
-        self.assertEqual(len(self.jobs.started), 7)
+        self.assertEqual(len(self.jobs.started), len(SOURCES))
         self.assertEqual(self.worker.store.writes[-1]['status'], 'terminado')
         self.assertEqual(self.worker.store.writes[-1]['notificationStatus'], 'pendiente')
 
     async def test_resume_skips_completed_sources_and_resumes_saved_job(self):
-        self.row.update(sources=['buscalibre', 'mercadolibre', 'amazon', 'abebooks', 'tobeiradeoza', 'gandhi'], jobs={'libreroenandanzas': 'saved'})
+        self.row.update(sources=[kind for kind in SOURCES if kind!='libreroenandanzas'], jobs={'libreroenandanzas': 'saved'})
         self.jobs.jobs['saved'] = {'id': 'saved', 'kind': 'libreroenandanzas', 'status': 'completed'}
         cache = type('Cache', (), {'page': lambda *args: {'books': []}})()
         with patch('catalog_cache.get_catalog_cache', return_value=cache), patch('public_catalog_index.publish_public_index'):
@@ -107,7 +108,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         with patch('catalog_cache.get_catalog_cache', return_value=cache), patch('public_catalog_index.publish_public_index'):
             await self.worker.process('user', self.row)
         final = self.worker.store.writes[-1]
-        self.assertEqual(len(self.jobs.started), 6)
+        self.assertEqual(len(self.jobs.started), len(SOURCES)-1)
         self.assertEqual(final['status'], 'terminado')
         self.assertIn('amazon', final['failures'])
         self.assertIsNone(self.worker.store.cache)
@@ -118,7 +119,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         cache=type('Cache',(),{'page':lambda *args:{'books':[{'id':'found'}]}})()
         with patch('catalog_cache.get_catalog_cache',return_value=cache),patch('public_catalog_index.publish_public_index'):
             await self.worker.process('user',self.row)
-        self.assertEqual(len(self.jobs.started),6)
+        self.assertEqual(len(self.jobs.started),len(SOURCES)-1)
         self.assertNotIn('amazon',self.jobs.started)
         self.assertEqual(self.jobs.jobs['manual']['status'],'running')
         self.assertEqual(self.jobs.cancelled,[])

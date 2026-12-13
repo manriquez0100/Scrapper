@@ -37,14 +37,15 @@ class CheckpointTests(unittest.TestCase):
             finally: loop.close()
 
     def test_each_cli_records_successful_empty_scan_without_using_a_browser(self):
-        from scrappers import poblar, scrapperMercadoLibre, scrapperAmazon, scrapperAbeBooks, scrapperTobeiraDeOza, scrapperGandhi, scrapperLibreroEnAndanzas
+        from scrappers import poblar, scrapperMercadoLibre, scrapperAmazon, scrapperAbeBooks, scrapperTobeiraDeOza, scrapperGandhi, scrapperLibreroEnAndanzas, scrapperValhalla
         cases = [(poblar,'search_buscalibre',['--dry-run']),
                  (scrapperMercadoLibre,'search_mercadolibre',[]),
                  (scrapperAmazon,'search_amazon',[]),
                  (scrapperAbeBooks,'search_abebooks',['--dry-run']),
                  (scrapperTobeiraDeOza,'search_tobeiradeoza',['--dry-run']),
                  (scrapperGandhi,'search_gandhi',['--dry-run']),
-                 (scrapperLibreroEnAndanzas,'search_libreroenandanzas',['--dry-run'])]
+                 (scrapperLibreroEnAndanzas,'search_libreroenandanzas',['--dry-run']),
+                 (scrapperValhalla,'search_valhalla',['--dry-run'])]
         for module, function, extra in cases:
             with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as directory:
                 path=Path(directory)/'progress.json'
@@ -54,7 +55,7 @@ class CheckpointTests(unittest.TestCase):
                     if module in (scrapperAbeBooks, scrapperTobeiraDeOza):
                         with patch.object(module,'exchange_rate',return_value={'rate':'20','date':'2026-11-27','source':'prueba'}):
                             with self.assertRaises(SystemExit): module.main()
-                    elif module in (poblar, scrapperGandhi, scrapperLibreroEnAndanzas):
+                    elif module in (poblar, scrapperGandhi, scrapperLibreroEnAndanzas, scrapperValhalla):
                         module.main()
                     else:
                         with self.assertRaises(SystemExit): module.main()
@@ -88,7 +89,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
     def test_swagger_lists_individual_scrapers(self):
         app=FastAPI();app.include_router(self.manager.router())
         paths=app.openapi()['paths']
-        for name in ('buscalibre','poblar','mercadolibre','amazon','abebooks','tobeiradeoza','gandhi','libreroenandanzas','all'):
+        for name in ('buscalibre','poblar','mercadolibre','amazon','abebooks','tobeiradeoza','gandhi','libreroenandanzas','valhalla','all'):
             self.assertIn('post',paths['/scrapers/'+name])
         self.assertNotIn('/scrapers/{kind}',paths)
 
@@ -96,7 +97,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         with patch('catalog_jobs.subprocess.Popen',self.worker([])):
             first=self.manager.start('buscalibre','prueba')
             response=self.manager.dispatch_all('prueba')
-            self.assertEqual(len(response['jobs']),7)
+            self.assertEqual(len(response['jobs']),8)
             self.assertEqual(response['errors'],[])
             self.assertEqual(response['jobs'][0]['id'],first['id'])
             await asyncio.gather(*list(self.manager.tasks.values()))
@@ -111,7 +112,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
             response=self.manager.dispatch_all('prueba')
             self.assertEqual(response['status'],'partial')
             self.assertEqual({e['kind'] for e in response['errors']},{'amazon','buscalibre'})
-            self.assertEqual({j['kind'] for j in response['jobs']},{'buscalibre','mercadolibre','abebooks','tobeiradeoza','gandhi','libreroenandanzas'})
+            self.assertEqual({j['kind'] for j in response['jobs']},{'buscalibre','mercadolibre','abebooks','tobeiradeoza','gandhi','libreroenandanzas','valhalla'})
             await asyncio.gather(*list(self.manager.tasks.values()))
 
     async def test_failed_job_explains_firestore_quota(self):
@@ -251,18 +252,18 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         finally:
             handle.close()
 
-    async def test_api_lists_all_seven_sources_with_progress(self):
+    async def test_api_lists_all_eight_sources_with_progress(self):
         app=FastAPI(); app.include_router(self.manager.router())
         visited=[]
         with patch('catalog_jobs.subprocess.Popen', self.worker(visited)), TestClient(app) as client:
             response=client.post('/scrapers/all?query=Libro%20de%20prueba')
             self.assertEqual(response.status_code,202)
-            self.assertEqual({j['kind'] for j in response.json()['jobs']}, {'buscalibre','mercadolibre','amazon','abebooks','tobeiradeoza','gandhi','libreroenandanzas'})
+            self.assertEqual({j['kind'] for j in response.json()['jobs']}, {'buscalibre','mercadolibre','amazon','abebooks','tobeiradeoza','gandhi','libreroenandanzas','valhalla'})
             for _ in range(30):
                 jobs=client.get('/scrapers/jobs').json()['jobs']
                 if all(j['status']=='completed' for j in jobs): break
             self.assertTrue(all(j['progress']['percent']==100 for j in jobs))
-            self.assertEqual(visited, ['Libro de prueba']*7)
+            self.assertEqual(visited, ['Libro de prueba']*8)
             detail=client.get('/scrapers/jobs/'+jobs[0]['id']).json()
             self.assertEqual(detail['progress']['completed'],1)
 

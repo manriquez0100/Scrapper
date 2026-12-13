@@ -4,6 +4,9 @@ import { Sales } from './sales.js';
 import { publicAffiliate, registerAffiliate, resolveAffiliate, recoverAffiliate, updateAffiliatePhoto } from './affiliates.js';
 import { coverResponse } from './cover_proxy.js';
 import { storefrontStats } from './storefront_stats.js';
+import { analyticsLimit,recordCatalogEvent,catalogAnalytics } from './catalog_analytics.js';
+import {recordStoreActivity,storeActivityReport} from './store_activity.js';
+import {enqueueSearch,searchStatus,searchContact,searchBooks} from './search_queue.js';
 const identities = new Map();
 const recoveryAttempts = new Map();
 function limitRecovery(owner) {
@@ -60,6 +63,24 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
         }
         if (request.method === 'GET' && path === '/health') return json({ ok: true, service: 'buena-memoria-pagos', mode: env.MP_MODE, enabled: env.MP_ENABLED === 'true' }, 200, cors);
         const service = serviceFactory(env);
+        if(request.method==='POST'&&path.startsWith('/search/')){
+          const data=await body(request,2048);
+          if(path==='/search/requests'){const owner=await customer(request,env,http);analyticsLimit(owner);return json(await enqueueSearch(service.db,owner,data,env),200,cors);}
+          analyticsLimit('search-'+data?.requestId);
+          if(path==='/search/status')return json(await searchStatus(service.db,data,env.MP_MODE),200,cors);
+          if(path==='/search/contact')return json(await searchContact(service.db,data,env.MP_MODE),200,cors);
+          if(path==='/search/results')return json(await searchBooks(service.db,data,env.MP_MODE),200,cors);
+          throw new PublicError('Ruta no encontrada.',404);
+        }
+        if(request.method==='POST'&&path==='/catalog/events'){
+          const owner=await customer(request,env,http);
+          analyticsLimit(owner);
+          return json(await recordCatalogEvent(service.db,owner,await body(request,2048),new Date(),env.MP_MODE),200,cors);
+        }
+        if(request.method==='POST'&&path==='/catalog/activity'){
+          const owner=await customer(request,env,http);analyticsLimit(owner);
+          return json(await recordStoreActivity(service.db,owner,await body(request,16384),new Date(),env.MP_MODE),200,cors);
+        }
         if (request.method === 'GET' && path === '/storefront/stats') return json(await storefrontStats(service.db, env.MP_MODE, env.FIREBASE_PROJECT_ID), 200, cors);
         if (request.method === 'POST' && path.startsWith('/affiliates/')) {
           const owner = await customer(request, env, http);
@@ -93,6 +114,11 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
         }
         if (path.startsWith('/admin/')) {
           await admin(request, env);
+          if(path==='/admin/catalog/analytics'&&request.method==='GET'){
+            const [catalog,activity]=await Promise.all([catalogAnalytics(service.db,env.MP_MODE),storeActivityReport(service.db,env.MP_MODE)]);
+            return json({...catalog,activity},200,cors);
+          }
+          if(path==='/admin/catalog/activity'&&request.method==='GET')return json(await storeActivityReport(service.db,env.MP_MODE),200,cors);
           if (path === '/admin/sales' && request.method === 'GET') return json(await new Sales(service.db, env.MP_MODE).list(url.searchParams.get('after')), 200, cors);
           const saleMatch = path.match(/^\/admin\/sales\/([a-f0-9-]{36})$/);
           if (saleMatch && request.method === 'GET') return json(await new Sales(service.db, env.MP_MODE).get(saleMatch[1]), 200, cors);

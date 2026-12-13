@@ -13,7 +13,8 @@ from scraper_checkpoint import ScanCheckpoint, atomic_json, read_checkpoint, pro
 
 SOURCES = {'buscalibre':'poblar.py', 'mercadolibre':'scrapperMercadoLibre.py',
            'amazon':'scrapperAmazon.py', 'abebooks':'scrapperAbeBooks.py',
-           'tobeiradeoza':'scrapperTobeiraDeOza.py', 'gandhi':'scrapperGandhi.py', 'libreroenandanzas':'scrapperLibreroEnAndanzas.py'}
+           'tobeiradeoza':'scrapperTobeiraDeOza.py', 'gandhi':'scrapperGandhi.py', 'libreroenandanzas':'scrapperLibreroEnAndanzas.py',
+           'valhalla':'scrapperValhalla.py'}
 ACTIVE = {'queued', 'running', 'stopping'}
 
 
@@ -124,7 +125,7 @@ class CatalogJobs:
             command.extend(['--', job['query']])
         return command
 
-    def start(self, kind, query=None, restart=False):
+    def start(self, kind, query=None, restart=False, environment=None):
         if kind not in SOURCES:
             raise HTTPException(404, 'Fuente no encontrada.')
         existing = next((j for j in self.jobs.values() if j['kind'] == kind and j['status'] in ACTIVE), None)
@@ -148,6 +149,8 @@ class CatalogJobs:
                'exit_code':None, 'log_file':str(self.folder / f'{identifier}.log'),
                'progress_file':str(progress_file), 'attempts':1, 'cancel_requested':False,'resume_on_start':True}
         self.jobs[identifier] = job
+        if environment:
+            job['environment'] = {key: value for key, value in environment.items() if key in ('FIREBASE_CATALOG_COLLECTION','FIREBASE_PUBLIC_INDEX_COLLECTION','CATALOG_CACHE_PATH')}
         self.persist()
         self.tasks[identifier] = asyncio.create_task(self.run(job))
         return self.view(job)
@@ -175,7 +178,7 @@ class CatalogJobs:
         job.update(status='running', started_at=now())
         self.persist()
         try:
-            env = {**os.environ, 'SCRAPER_PROGRESS_FILE': job['progress_file'], 'PYTHONUNBUFFERED':'1', 'PYTHONIOENCODING':'utf-8'}
+            env = {**os.environ, **job.get('environment', {}), 'SCRAPER_PROGRESS_FILE': job['progress_file'], 'PYTHONUNBUFFERED':'1', 'PYTHONIOENCODING':'utf-8'}
             with Path(job['log_file']).open('ab') as output:
                 job['log_offset']=output.tell()
                 process = subprocess.Popen(self.command(job), cwd=self.backend, env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -284,7 +287,7 @@ class CatalogJobs:
 
         @router.post('/all', status_code=202)
         async def all_sources(query: str | None = None, restart: bool=False):
-            """Incluye las siete fuentes, conserva las activas y arranca o reanuda las demás."""
+            """Incluye todas las fuentes, conserva las activas y arranca o reanuda las demás."""
             return self.dispatch_all(query,restart)
 
         def individual(kind):

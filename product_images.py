@@ -19,7 +19,7 @@ def image_key(url):
     parts = urlsplit(url)
     path = parts.path
     if parts.hostname and parts.hostname.endswith('mlstatic.com'):
-        match = re.search(r'(\d+-[A-Z]{2,}\d+_\d+)(?:-[A-Z])?\.', path)
+        match = re.search(r'(\d+-[A-Z]{2,}\d+_\d+)(?=-|\.|$)', path)
         if match:
             return parts.hostname, match[1]
     if parts.hostname == 'pictures.abebooks.com':
@@ -48,6 +48,13 @@ def image_urls(values, base_url=''):
             result.append(url)
             seen.add(key)
     return result
+
+
+def marketplace_images(values, base_url=''):
+    """Exclude payment/brand icons even when ML nests them in its gallery."""
+    return [url for url in image_urls(values, base_url)
+            if not ((urlsplit(url).hostname or '').endswith('mlstatic.com') and
+                    ('/storage/' in urlsplit(url).path or urlsplit(url).path.lower().endswith('.svg')))]
 
 
 def _image_from_node(node, base_url):
@@ -103,5 +110,6 @@ def gallery_from_node(node, url, source, structured=(), primary=''):
         href = link.get('href', '')
         if re.search(r'\.(?:jpe?g|png|webp|avif)(?:\?|$)', href, re.I):
             images.append(href)
-    fallback = list(structured_product_images(node)) if not image_urls(images, url) and not structured else []
-    return image_urls([images, structured, fallback, primary], url)
+    normalize = marketplace_images if source == 'mercadolibre' else image_urls
+    fallback = list(structured_product_images(node)) if not normalize(images, url) and not structured else []
+    return normalize([images, structured, fallback, primary], url)

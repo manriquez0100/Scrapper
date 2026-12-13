@@ -1,11 +1,12 @@
 import { deliveryEstimate, mexicoDate } from './delivery.js';
 export function catalogPrice(b, now=Date.now()) {
-  const regular=Number(b.price??b.precio),price=Number(b.promotionPrice);
+  const sale=Number(b.retailOfferPrice),normal=Number(b.retailRegularPrice),end=Date.parse(b.retailOfferExpiresAt||''),start=Date.parse(b.retailOfferStartedAt||'');
+  const regular=Number.isFinite(end)&&Number.isFinite(start)&&normal>sale&&sale>0?(now>=start&&now<end?sale:normal):Number(b.price??b.precio),price=Number(b.promotionPrice);
   const positive=value=>Number.isFinite(Number(value))&&Number(value)>0?Number(value):0;
   const sourceCost=positive(b.totalCostMXN)||(!['abebooks','tobeiradeoza'].includes(b.source)&&String(b.currency||'MXN').toUpperCase()==='MXN'&&positive(b.priceOriginalValue)?positive(b.priceOriginalValue)+positive(b.shippingCostMXN):0);
   return b.promotionId==='christmas-2026'&&b.promotionExpiresAt==='2026-12-21T00:00:00-06:00'
     &&now>=Date.parse('2026-12-07T00:00:00-06:00')&&now<Date.parse(b.promotionExpiresAt)
-    &&(!sourceCost||price>=sourceCost)&&Number(b.promotionRegularPrice)===regular&&Number.isInteger(price)&&price>0&&price<regular&&price%100===99?price:(b.price??b.precio);
+    &&(!sourceCost||price>=sourceCost)&&Number(b.promotionRegularPrice)===regular&&Number.isInteger(price)&&price>0&&price<regular&&price%100===99?price:regular;
 }
 export class PublicError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }

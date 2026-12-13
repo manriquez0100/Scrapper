@@ -38,12 +38,12 @@ class BuscaLibrePricesTests(unittest.TestCase):
           {"@type":["Product","Book"],"offers":[{"price":"641.00","priceCurrency":"MXN"}]}
           </script>'''), {'source_price': 641, 'supplier_list_price': 0})
 
-    def test_fixed_five_days_survives_repeat_scans_and_expiry(self):
+    def test_fixed_seven_days_survives_repeat_scans_and_expiry(self):
         now = datetime(2026, 12, 10, 18, tzinfo=timezone.utc)
         raw = dict(source='buscalibre', url='https://example.test/book', sourcePrice=500,
                    **offer_fields({'source_price': 500, 'supplier_list_price': 1000}, 699))
         registered = register_offer(raw, {}, now)
-        self.assertEqual(datetime.fromisoformat(registered['supplierOfferExpiresAt']), now+timedelta(days=5))
+        self.assertEqual(datetime.fromisoformat(registered['supplierOfferExpiresAt']), now+timedelta(days=7))
         for offset in (1, 6):
             self.assertEqual(register_offer(raw, registered, now+timedelta(days=offset)), registered)
         changed = register_offer({**raw, 'sourcePrice': 480}, registered, now+timedelta(days=1))

@@ -81,5 +81,6 @@ def register_offer(document, previous, now=None):
             result[key] = previous[key]
     else:
         result['supplierOfferStartedAt'] = now.isoformat()
-        result['supplierOfferExpiresAt'] = (now + timedelta(days=5)).isoformat()
+        from catalog_campaigns import campaign_config
+        result['supplierOfferExpiresAt'] = (now + timedelta(days=campaign_config()['days'])).isoformat()
     return result
