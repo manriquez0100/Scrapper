@@ -114,6 +114,25 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row['status'],'terminado');self.assertEqual(row['outcome'],'found');self.assertEqual(row['resultIds'],['book1'])
         self.assertTrue('test_search_queue_notices/r1_results' in self.db.rows)
 
+    async def test_confirmed_books_finish_even_when_another_source_failed(self):
+        first=next(iter(SOURCES));sources=[kind for kind in SOURCES if kind!=first]
+        self.db.rows['test_search_queue/r1'].update(sources=sources,failures={'mercadolibre':'unavailable'})
+        self.worker.rows['r1'].update(sources=sources,failures={'mercadolibre':'unavailable'})
+        book={'id':'abe1','source':'abebooks','url':'https://www.abebooks.com/example/bd',
+              'price':899,'stock':1,'format':'Paperback','condition':'New',
+              'priceIncludesShipping':True,'shippingPriceUSD':12,
+              'shippingNotes':'Ships from Spain to Mexico | US$ 12 shipping',
+              'updatedAt':utcnow()}
+        failed={**book,'id':'meli1','source':'mercadolibre','shippingDestination':'MX'}
+        self.worker.candidate_books.return_value=[book,failed]
+        await self.worker.run_once()
+        row=self.db.rows['test_search_queue/r1']
+        self.assertEqual(row['status'],'terminado')
+        self.assertEqual(row['outcome'],'found')
+        self.assertTrue(row['reviewRequired'])
+        self.assertEqual(row['resultIds'],['abe1'])
+        self.assertNotIn('fuentes pendientes',row['message'])
+
     def test_late_phone_registration_appears_in_the_seller_reminders(self):
         self.worker.rows.clear()
         notice={'requestId':'r1','whatsapp':'+525555555555','status':'pendiente'}

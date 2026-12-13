@@ -8,6 +8,7 @@ from datetime import datetime, timezone, timedelta
 import logging
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException
 from firebase_admin import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
@@ -77,9 +78,20 @@ def verified(book, row):
         checked = datetime.fromisoformat(checked.replace('Z', '+00:00')) if isinstance(checked, str) else checked
         created = row.get('createdAt')
         created = datetime.fromisoformat(created.replace('Z', '+00:00')) if isinstance(created, str) else created
+        source = str(book.get('source') or '').lower()
+        host = (urlsplit(str(book.get('url') or '')).hostname or '').lower()
+        shipping_to_mexico = (
+            book.get('shippingDestination') == 'MX' or book.get('shipsToMexico') is True
+            # AbeBooks only returns listings whose Mexico shipping was priced.
+            or (source == 'abebooks' and book.get('shippingPriceUSD') is not None
+                and 'mexico' in str(book.get('shippingNotes') or '').lower())
+            # The Amazon scraper prices shipping from the Mexican storefront.
+            or (source == 'amazon' and host in ('amazon.com.mx', 'www.amazon.com.mx')
+                and bool(book.get('delivery')))
+        )
         return (not digital_reason(book) and bool(book.get('format')) and book['format'] != 'No disponible'
             and float(book.get('price', 0)) > 0 and int(book.get('stock', 0)) > 0
-            and book.get('priceIncludesShipping') is True and (book.get('shippingDestination') == 'MX' or book.get('shipsToMexico') is True) and bool(book.get('condition'))
+            and book.get('priceIncludesShipping') is True and shipping_to_mexico and bool(book.get('condition'))
             and book['condition'] != 'No disponible' and bool(checked and created and checked >= created))
     except (ValueError, TypeError): return False
 
@@ -133,13 +145,14 @@ class SearchQueueWorker(DeepSearchWorker):
             job.get('kind') == kind and job.get('status') in JOB_ACTIVE and job['id'] != jobs.get(kind)
             for job in self.jobs.jobs.values())]
 
-    async def publish_live_results(self, identifier, row):
+    async def publish_live_results(self, identifier, row, failures=None):
         try: books = await self.candidate_books(row['query'])
         except RuntimeError:
             if not self.row(identifier).get('resultLookupFailed'): await self.write(identifier, row, resultLookupFailed=True)
             return
         candidates = [book['id'] for book in books][:20]
-        ids = [book['id'] for book in books if verified(book, row)][:20]
+        failed = set(row.get('failures', {}) if failures is None else failures)
+        ids = [book['id'] for book in books if book.get('source') not in failed and verified(book, row)][:20]
         old = self.row(identifier)
         if ids != old.get('resultIds', []) or candidates != old.get('candidateIds', []) or old.get('resultLookupFailed'):
             await self.write(identifier, row, resultIds=ids, candidateIds=candidates, resultLookupFailed=False)
@@ -175,14 +188,17 @@ class SearchQueueWorker(DeepSearchWorker):
             if self.jobs.get(owned)['status'] == 'cancelled': raise RequestCancelled()
             if self.jobs.get(owned)['status'] != 'completed': failures[kind] = 'No se pudo verificar esta fuente.'
             sources.append(kind)
-            await self.publish_live_results(identifier, row)
+            await self.publish_live_results(identifier, row, failures)
             fields = {'leaseUntil':utcnow(), 'sources': sources, 'failures': failures, 'progress': round(len(sources) / len(SOURCES) * 100)}
             if len(sources) == len(SOURCES):
                 latest = self.row(identifier)
                 review = bool(failures or latest.get('resultLookupFailed') or set(latest.get('candidateIds', [])) - set(latest.get('resultIds', [])))
-                fields.update(status='revision' if review else 'terminado', reviewRequired=review,
-                    outcome='review' if review else 'found' if latest.get('resultIds') else 'not_found',
-                    message='Una persona de la librería está revisando las opciones y las fuentes pendientes.' if review else 'Encontramos ejemplares verificados.' if latest.get('resultIds') else 'Concluimos la búsqueda y no encontramos coincidencias en las fuentes consultadas.')
+                found = bool(latest.get('resultIds'))
+                fields.update(status='terminado' if found or not review else 'revision', reviewRequired=review,
+                    outcome='found' if found else 'review' if review else 'not_found',
+                    message='Encontramos ejemplares disponibles para tu búsqueda.' if found else
+                        'Por ahora no encontramos ejemplares con precio y envío confirmados.' if review else
+                        'Concluimos la búsqueda y no encontramos coincidencias en las fuentes consultadas.')
             await self.write(identifier, row, **fields)
         except RequestCancelled:
             if owned and self.jobs.get(owned)['status'] in JOB_ACTIVE: await self.jobs.cancel(owned)
