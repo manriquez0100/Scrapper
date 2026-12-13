@@ -56,9 +56,9 @@ test('optional consent is per request and subscribing to a completed request cre
 });
 test('quota errors do not erase requests; search results expose only the verified IDs and public book fields',async()=>{
   const db=new DB();let row;
-  for(let i=0;i<5;i++)row=await enqueueSearch(db,'owner',{query:'Libro raro '+i,attemptId:id()},env);
-  await assert.rejects(enqueueSearch(db,'owner',{query:'Sexto libro',attemptId:id()},env),e=>e.status===429);
-  assert.equal([...db.rows.keys()].filter(p=>p.startsWith('test_search_queue/')).length,5);
+  for(let i=0;i<50;i++)row=await enqueueSearch(db,'owner',{query:'Libro raro '+i,attemptId:id()},env);
+  await assert.rejects(enqueueSearch(db,'owner',{query:'Libro número 51',attemptId:id()},env),e=>e.status===429&&/50 búsquedas/.test(e.message));
+  assert.equal([...db.rows.keys()].filter(p=>p.startsWith('test_search_queue/')).length,50);
   db.rows.get('test_search_queue/'+row.requestId).resultIds=['b1'];db.rows.set('test_books/b1',{title:'Raro',price:499,costCents:10000,customerPhone:'PRIVATE',condition:'Nuevo'});
   const result=await searchBooks(db,row,'test');assert.equal(result.books[0].id,'b1');assert.equal(result.books[0].price,499);assert.ok(!JSON.stringify(result).includes('PRIVATE'));assert.ok(!('costCents' in result.books[0]));
 });

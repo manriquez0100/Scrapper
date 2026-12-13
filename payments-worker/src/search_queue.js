@@ -1,5 +1,6 @@
 import {PublicError,uuid} from './domain.js';
 const active=['pendiente','iniciando','en_proceso'];
+const DAILY_SEARCH_LIMIT=50;
 export const queuePrefix=mode=>mode==='test'?'test_':'';
 const hex=bytes=>Array.from(new Uint8Array(bytes),v=>v.toString(16).padStart(2,'0')).join('');
 const digest=async value=>hex(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value)));
@@ -30,7 +31,7 @@ export async function enqueueSearch(db,owner,data,env,clock=new Date()){
   if(reuse)return {...publicStatus(reuse),token:await savedToken(env,reuse),reused:true};
   if(ownAttempt)throw new PublicError('Vuelve a intentar la solicitud.',409);
   const limit=await db.get(limitPath),same=limit&&clock.getTime()-Date.parse(limit.quotaAt)<86400000;
-  if(same&&limit.count>=5)throw new PublicError('Agotaste tus 5 búsquedas de esta ventana de 24 horas. Tu catálogo sigue disponible.',429);
+  if(same&&limit.count>=DAILY_SEARCH_LIMIT)throw new PublicError(`Agotaste tus ${DAILY_SEARCH_LIMIT} búsquedas de esta ventana de 24 horas. Tu catálogo sigue disponible.`,429);
   const token=await tokenFor(env,requestId,owner),tokenHash=await digest(token);
   const link=new URL('/mi-busqueda/',env.STORE_URL);link.hash=new URLSearchParams({id:requestId,token}).toString();
   const now=clock.toISOString(),row={schemaVersion:2,requestId,ownerId:owner,query,status:'pendiente',createdAt:clock,updatedAt:clock,cancelRequested:false,progress:0,sources:[],failures:{},resultIds:[],candidateIds:[],statusTokenHash:tokenHash,trackingUrl:link.href,whatsapp:'',whatsappConsent:false,contactRegistered:false,notificationStatus:'no_solicitado'};
