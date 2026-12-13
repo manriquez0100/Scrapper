@@ -25,6 +25,11 @@ function money(value, positive = false) {
   if (!Number.isSafeInteger(cents) || cents < (positive ? 1 : 0) || cents > 100000000) throw new PublicError('Importe fuera de rango.');
   return cents;
 }
+function quantity(value) {
+  const n = Number(value ?? 1);
+  if (!Number.isInteger(n) || n < 1 || n > 100 || !['number', 'string', 'undefined'].includes(typeof value)) throw new PublicError('Indica entre 1 y 100 ejemplares.');
+  return n;
+}
 function date(value, required = false) {
   if (!value && !required) return '';
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value) throw new PublicError('Indica una fecha válida.');
@@ -33,9 +38,10 @@ function date(value, required = false) {
 export function validateSale(body) {
   if (!body || !SALE_STATES.includes(body.status)) throw new PublicError('Selecciona preparando, en envío o entregado.');
   if (body.store !== undefined && !SALE_STORES.includes(body.store)) throw new PublicError('Selecciona una tienda de compra válida.');
-  const costCents = money(body.cost), saleCents = money(body.salePrice, true), expensesCents = money(body.expenses ?? 0);
+  const units = quantity(body.quantity), unitCostCents = money(body.cost), unitSaleCents = money(body.salePrice, true), unitExpensesCents = money(body.expenses ?? 0);
+  const costCents = unitCostCents * units, saleCents = unitSaleCents * units, expensesCents = unitExpensesCents * units;
   return { customerName: text(body.customerName, 'el nombre del cliente'), bookTitle: text(body.bookTitle, 'el título', 300), imageUrl: coverUrl(body.imageUrl, true), store: body.store || '',
-    costCents, saleCents, expensesCents, profitCents: saleCents - costCents - expensesCents,
+    quantity: units, unitCostCents, unitSaleCents, unitExpensesCents, costCents, saleCents, expensesCents, profitCents: saleCents - costCents - expensesCents,
     soldOn: date(body.soldOn, true), estimatedArrival: date(body.estimatedArrival, body.status === 'en_envio'), status: body.status };
 }
 async function keysFor(sale) {
@@ -49,10 +55,10 @@ export function publicSale(sale) {
   const parts = sale.customerName.trim().split(/\s+/);
   const customerLabel = parts.map(p => p[0].toLocaleUpperCase('es-MX') + '.').join(' ');
   return { folio: sale.folio, bookTitle: sale.bookTitle, imageUrl: coverUrl(sale.imageUrl), customerName: sale.customerName.trim(), customerLabel, status: sale.status,
-    estimatedArrival: sale.estimatedArrival, soldOn: sale.soldOn, deliveredAt: sale.deliveredAt || null, updatedAt: sale.updatedAt };
+    quantity: sale.quantity || 1, estimatedArrival: sale.estimatedArrival, soldOn: sale.soldOn, deliveredAt: sale.deliveredAt || null, updatedAt: sale.updatedAt };
 }
 function summaryDelta(stats, old, sale) {
-  const result = { count: Number(stats?.count || 0) + (old ? 0 : 1) };
+  const result = { count: Number(stats?.count || 0) + (old ? 0 : 1), units: Number(stats?.units ?? stats?.count ?? 0) - (old ? Number(old.quantity || 1) : 0) + sale.quantity };
   for (const field of ['costCents', 'saleCents', 'expensesCents', 'profitCents']) result[field] = Number(stats?.[field] || 0) - Number(old?.[field] || 0) + sale[field];
   return { ...result, updatedAt: sale.updatedAt };
 }
@@ -87,7 +93,9 @@ export class Sales {
       const digest = await hash(body.paymentOrderId + ':' + body.paymentItemId);
       const expected = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-${digest.slice(12, 16)}-${digest.slice(16, 20)}-${digest.slice(20, 32)}`;
       if (expected !== id) throw new PublicError('La referencia del registro no coincide.', 409);
-      input.saleCents = item.unitCents; input.bookTitle = item.title; input.customerName = order.customer.name;
+      input.quantity = quantity(item.quantity); input.unitSaleCents = item.unitCents; input.saleCents = item.unitCents * input.quantity;
+      input.costCents = input.unitCostCents * input.quantity; input.expensesCents = input.unitExpensesCents * input.quantity;
+      input.bookTitle = item.title; input.customerName = order.customer.name;
       input.imageUrl = input.imageUrl || coverUrl(item.imageUrl) || await this.catalogCover(item.title, item.id);
       input.profitCents = input.saleCents - input.costCents - input.expensesCents;
       paymentOrderId = body.paymentOrderId; paymentItemId = body.paymentItemId;
@@ -126,7 +134,7 @@ export class Sales {
     }
     const [rows, summary] = await Promise.all([this.db.query(this.privateCollection, null, orderBy, 51, cursor), this.db.get(this.statsPath)]);
     return { sales: rows.slice(0, 50).map(({ _name, _updateTime, ...row }) => ({ ...row, version: _updateTime })),
-      nextCursor: rows.length > 50 ? rows[49].id : '', summary: summary ? (({ _name, _updateTime, ...s }) => s)(summary) : { count: 0, costCents: 0, saleCents: 0, expensesCents: 0, profitCents: 0 } };
+      nextCursor: rows.length > 50 ? rows[49].id : '', summary: summary ? (({ _name, _updateTime, ...s }) => s)(summary) : { count: 0, units: 0, costCents: 0, saleCents: 0, expensesCents: 0, profitCents: 0 } };
   }
   async get(id) {
     if (!uuid(id)) throw new PublicError('Registro de venta inválido.');
@@ -146,7 +154,7 @@ export class Sales {
       const legacy = row.customerName ? null : await this.db.get(this.privateCollection + '/' + row.id);
       return { folio: row.folio, bookTitle: row.bookTitle,
         imageUrl: coverUrl(row.imageUrl) || await this.catalogCover(row.bookTitle),
-        customerName: String(row.customerName || legacy?.customerName || ''), customerLabel: row.customerLabel,
+        customerName: String(row.customerName || legacy?.customerName || ''), customerLabel: row.customerLabel, quantity: row.quantity || legacy?.quantity || 1,
         status: row.status, estimatedArrival: row.estimatedArrival, soldOn: row.soldOn, deliveredAt: row.deliveredAt || null, updatedAt: row.updatedAt };
     })), more: rows.length > 10 };
   }

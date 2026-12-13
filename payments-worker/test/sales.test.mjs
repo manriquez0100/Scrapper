@@ -30,6 +30,26 @@ test('sales validate cent amounts, exact dates and the three delivery states',()
   assert.throws(()=>validateSale({...form,status:'en_envio',estimatedArrival:''}));
   assert.throws(()=>validateSale({...form,estimatedArrival:'2026-02-30'}));
   assert.throws(()=>validateSale({...form,status:'cancelado'}));
+  for(const quantity of [0,-1,1.5,101,'five',null])assert.throws(()=>validateSale({...form,quantity}));
+});
+test('multiple copies use unit prices, maintain aggregate profit and publish only the quantity',async()=>{
+  const db=new Memory(),sales=new Sales(db);
+  await sales.save(id,{...form,quantity:5});
+  const saved=await db.get('sales_ledger/'+id);
+  assert.equal(saved.quantity,5);
+  assert.equal(saved.unitCostCents,70025);
+  assert.equal(saved.costCents,350125);
+  assert.equal(saved.saleCents,574500);
+  assert.equal(saved.expensesCents,25075);
+  assert.equal(saved.profitCents,199300);
+  let summary=await db.get('sales_ledger_stats/all');
+  assert.equal(summary.count,1);assert.equal(summary.units,5);assert.equal(summary.profitCents,199300);
+  const publicResult=await sales.search(form.bookTitle);
+  assert.equal(publicResult.orders[0].quantity,5);
+  for(const key of ['costCents','saleCents','unitCostCents','unitSaleCents','profitCents'])assert.ok(!JSON.stringify(publicResult).includes(key));
+  await sales.save(id,{...form,quantity:3,version:saved._updateTime});
+  summary=await db.get('sales_ledger_stats/all');
+  assert.equal(summary.count,1);assert.equal(summary.units,3);assert.equal(summary.profitCents,119580);
 });
 test('atomic sale edits keep profit totals accurate and reject stale updates',async()=>{
   const db=new Memory(),sales=new Sales(db);db.conflict=true;
@@ -67,10 +87,10 @@ test('payment imports reject unpaid/test purchases and use one deterministic rec
   const digest=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(orderId+':'+itemId)))].map(n=>n.toString(16).padStart(2,'0')).join('');
   const saleId=`${digest.slice(0,8)}-${digest.slice(8,12)}-${digest.slice(12,16)}-${digest.slice(16,20)}-${digest.slice(20,32)}`;
   const body={...form,paymentOrderId:orderId,paymentItemId:itemId,salePrice:'1'};
-  db.rows.set('mp_orders/'+orderId,{mode:'live',paymentStatus:'pending',customer:{name:'Cliente del pago'},items:[{id:itemId,title:'Libro pagado',unitCents:114900,imageUrl:'https://images.example.test/paid.jpg'}]});
+  db.rows.set('mp_orders/'+orderId,{mode:'live',paymentStatus:'pending',customer:{name:'Cliente del pago'},items:[{id:itemId,title:'Libro pagado',unitCents:114900,quantity:2,imageUrl:'https://images.example.test/paid.jpg'}]});
   await assert.rejects(sales.save(saleId,body),e=>e.status===409);
   db.rows.get('mp_orders/'+orderId).paymentStatus='approved';
-  await sales.save(saleId,body);const stored=await db.get('sales_ledger/'+saleId);assert.equal(stored.saleCents,114900);assert.equal(stored.bookTitle,'Libro pagado');assert.equal(stored.imageUrl,'https://images.example.test/paid.jpg');
+  await sales.save(saleId,body);const stored=await db.get('sales_ledger/'+saleId);assert.equal(stored.quantity,2);assert.equal(stored.saleCents,229800);assert.equal(stored.costCents,140050);assert.equal(stored.bookTitle,'Libro pagado');assert.equal(stored.imageUrl,'https://images.example.test/paid.jpg');
   await assert.rejects(sales.save(saleId,body),e=>e.status===409);assert.equal((await db.get('sales_ledger_stats/all')).count,1);
 });
 test('HTTP sales administration requires its private secret; public search discloses only tracking',async()=>{
