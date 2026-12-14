@@ -6,6 +6,7 @@ import { coverResponse } from './cover_proxy.js';
 import { storefrontStats } from './storefront_stats.js';
 import { analyticsLimit,recordCatalogEvent,catalogAnalytics } from './catalog_analytics.js';
 import {recordStoreActivity,storeActivityReport} from './store_activity.js';
+import {testimonialLikes,likeTestimonial} from './testimonial_likes.js';
 import {enqueueSearch,searchStatus,searchContact,searchBooks,searchPush} from './search_queue.js';
 import {deliverSearchPush} from './search_push.js';
 const identities = new Map();
@@ -52,7 +53,7 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
     async fetch(request, env) {
       const origin = request.headers.get('Origin');
       const allowed = (env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim());
-      const cors = origin && allowed.includes(origin) ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Max-Age': '600' } : {};
+      const cors = origin && allowed.includes(origin) ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Max-Age': '600' } : {};
       try {
         if (origin && !allowed.includes(origin)) throw new PublicError('Origen no permitido.', 403);
         if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
@@ -64,6 +65,13 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
         }
         if (request.method === 'GET' && path === '/health') return json({ ok: true, service: 'buena-memoria-pagos', mode: env.MP_MODE, enabled: env.MP_ENABLED === 'true' }, 200, cors);
         const service = serviceFactory(env);
+        if(path==='/testimonials/likes'&&request.method==='GET')
+          return json({counts:await testimonialLikes(service.db,env.MP_MODE)},200,cors);
+        if(path.startsWith('/testimonials/likes/')&&request.method==='POST'){
+          const owner=await customer(request,env,http);
+          analyticsLimit(owner);
+          return json(await likeTestimonial(service.db,owner,path.slice('/testimonials/likes/'.length),env.MP_MODE),200,cors);
+        }
         if(request.method==='POST'&&path.startsWith('/search/')){
           const data=await body(request,2048);
           if(path==='/search/requests'){const owner=await customer(request,env,http);analyticsLimit(owner);return json(await enqueueSearch(service.db,owner,data,env),200,cors);}
