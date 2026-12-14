@@ -48,6 +48,24 @@ class ProductImportsTests(unittest.TestCase):
         self.assertEqual(saved['source'],'mercadolibre')
         self.assertTrue(saved['price_manually_set'])
 
+    def test_old_draft_can_be_confirmed_without_another_extraction(self):
+        def legacy(url,margin,*args):
+            result=preview_product(HTML,url,margin)
+            for field in ('actual_photo','year','edition','isbn'):
+                result['book'].pop(field,None)
+            return result
+        self.reader.read.side_effect=legacy
+        identifier=self.preview()
+        draft=self.client.get('/catalog/import/mercadolibre/preview/'+identifier).json()
+        self.assertIs(draft['book']['actual_photo'],False)
+        body=self.body(identifier)
+        body['book'].update(edition='Primera',actual_photo=True)
+        self.assertEqual(self.client.post('/catalog/import/mercadolibre/confirm',json=body).status_code,200)
+        self.reader.read.assert_called_once()
+        saved=self.persist.call_args.args[0][0]
+        self.assertEqual(saved['edition'],'Primera')
+        self.assertTrue(saved['actual_photo'])
+
     def test_reviewed_edition_and_photo_reach_catalog(self):
         from firestore_catalog import prepare_catalog_book_document
         body=self.body(self.preview())

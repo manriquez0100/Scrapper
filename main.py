@@ -32,6 +32,8 @@ from scrappers.scrapperAmazon import search_amazon
 from scrappers.scrapperTobeiraDeOza import search_tobeiradeoza
 from scrappers.scrapperGandhi import search_gandhi
 from scrappers.scrapperLibreroEnAndanzas import search_libreroenandanzas
+from international_shipping import router as shipping_router
+from scrappers.scrapperPatricks import search_patricks
 from scrappers.scrapperValhalla import search_valhalla
 from sales_router import SalesRouter
 from default_queries import DEFAULT_QUERIES
@@ -1020,6 +1022,7 @@ app.include_router(catalog_jobs.router())
 async def all_catalog_scrapers(query:str|None=None,restart:bool=False):
     return catalog_jobs.dispatch_all(query,restart)
 
+app.include_router(shipping_router)
 app.include_router(catalog_router())
 from catalog_import import import_router
 app.include_router(import_router(persist_catalog_books, margin_provider=lambda:_pricing_config['ganancia_envio']))
@@ -1045,6 +1048,7 @@ sales_router = SalesRouter(llm_provider, {
     "gandhi": search_gandhi,
     "libreroenandanzas": search_libreroenandanzas,
     "valhalla": search_valhalla,
+    "patricksrarebooks": search_patricks,
 }, persist_catalog_books, generate_catalog_images, get_pricing_config, extract_query_fallback, learned_business_context)
 
 

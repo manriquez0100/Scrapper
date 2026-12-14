@@ -25,7 +25,7 @@ def collection_metadata(document):
     if source.startswith(('http://', 'https://')):
         source = urlsplit(source).hostname or ''
     source = re.sub(r'[^a-z]', '', source.lower())
-    source = next((key for key in ('abebooks', 'amazon', 'buscalibre', 'mercadolibre', 'tobeiradeoza', 'gandhi', 'libreroenandanzas', 'valhalla')
+    source = next((key for key in ('abebooks', 'amazon', 'buscalibre', 'mercadolibre', 'tobeiradeoza', 'gandhi', 'libreroenandanzas', 'valhalla', 'patricksrarebooks')
                    if key in source), 'other')
     text = ' '.join(str(document.get(key) or '') for key in ('title', 'titulo', 'edition', 'edicion', 'format'))
     text = ''.join(c for c in unicodedata.normalize('NFD', text.lower()) if not unicodedata.combining(c))

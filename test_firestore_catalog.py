@@ -152,6 +152,21 @@ class FirestoreCatalogTests(unittest.TestCase):
         self.assertEqual(len(document.calls), 3)
         self.assertEqual(document.data['price'], 289)
 
+    def test_manual_price_survives_supplier_rescan(self):
+        database = FakeDatabase()
+        book = {**self.book, 'source':'abebooks', 'price':'$ 649',
+                'total_cost_mxn':457.92, 'source_price':11}
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database, enabled=True)), patch('firebase_admin.firestore.transactional', lambda fn: fn):
+            persist_catalog_books([book], 'fundación')
+            document = next(iter(database.collection('books').documents.values()))
+            document.data.update(price=399, priceText='$ 399', priceManuallySet=True)
+            document.data['priceHistory'][0].update(price=399, priceText='$ 399', priceManuallySet=True)
+            persist_catalog_books([{**book, 'price':'$ 699'}], 'fundación')
+        self.assertEqual(document.data['price'], 399)
+        self.assertEqual(document.data['priceHistory'][0]['price'], 399)
+        self.assertTrue(document.data['priceHistory'][0]['priceManuallySet'])
+        self.assertAlmostEqual(document.data['markupMXN'], -58.92)
+
     def test_unchanged_secondary_supplier_does_not_flip_card_or_write(self):
         from firestore_catalog import _recent_saves
         database = FakeDatabase()

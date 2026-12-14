@@ -23,6 +23,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 import requests
 from bs4 import BeautifulSoup
+from international_shipping import apply_shipping
 from default_queries import DEFAULT_QUERIES
 from catalog_formats import digital_reason, product_format
 from firestore_catalog import catalog_writer, persist_catalog_books
@@ -188,6 +189,7 @@ def search_tobeiradeoza_sync(query, max_results=15, ganancia_envio=200, on_resul
             book = parse_book(client.get(url), url, fx, ganancia_envio)
             if not book:
                 continue
+            book = apply_shipping(book)
             if on_result:
                 on_result(book)
             books.append(book)

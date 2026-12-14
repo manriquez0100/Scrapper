@@ -4,6 +4,7 @@ export function allowedCover(value) {
     const u=new URL(value);
     const allowed=['m.media-amazon.com','images-na.ssl-images-amazon.com','http2.mlstatic.com','pictures.abebooks.com','images.cdn1.buscalibre.com','images.cdn2.buscalibre.com','gandhi.vteximg.com.br','gandhi.vtexassets.com','libreriasgandhi.vtexassets.com','cdn.shopify.com','tobeiradeoza.gal','www.tobeiradeoza.gal','libreroenandanzas.com','www.libreroenandanzas.com','firebasestorage.googleapis.com'];
     if(['libreriavalhalla.com','www.libreriavalhalla.com'].includes(u.hostname)&&u.pathname.startsWith('/wp-content/uploads/'))allowed.push(u.hostname);
+    if(u.hostname==='static.wixstatic.com'&&u.pathname.startsWith('/media/'))allowed.push(u.hostname);
     return u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&allowed.includes(u.hostname)&&value.length<2000?u:null;
   }catch{return null;}
 }

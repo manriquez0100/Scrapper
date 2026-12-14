@@ -248,6 +248,14 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
         catalog_book = register_offer(catalog_book, previous_offer)
         catalog_book = register_retail_offer(catalog_book, previous_offer)
         same_offer = existing.get('url') == catalog_book['url'] and existing.get('source') == catalog_book['source']
+        if previous_offer.get('priceManuallySet') or (same_offer and existing.get('priceManuallySet')):
+            manual_price = _money_value(previous_offer.get('price') if previous_offer.get('priceManuallySet') else existing.get('price'))
+            if manual_price > 0:
+                cost = _money_value(catalog_book.get('totalCostMXN'))
+                catalog_book.update(price=manual_price, priceText=_format_price(manual_price),
+                                    priceBeforeMarketing=manual_price, priceManuallySet=True)
+                if cost > 0:
+                    catalog_book['markupMXN'] = round(manual_price - cost, 2)
         if same_offer:
             for field in ('edition', 'publicationYear', 'isbn'):
                 if not catalog_book.get(field) and existing.get(field):
@@ -263,6 +271,7 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
             "format": catalog_book["format"],
             "price": catalog_book["price"],
             "priceText": catalog_book["priceText"],
+            "priceManuallySet": bool(catalog_book.get("priceManuallySet", False)),
             "source": catalog_book["source"],
             "url": catalog_book["url"],
             "date": datetime.now(timezone.utc).isoformat(),

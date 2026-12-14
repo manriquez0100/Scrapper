@@ -193,6 +193,9 @@ def import_router(persist, folder=None, margin_provider=lambda:150, reader=None)
             if not job:raise HTTPException(404,'Revisión no encontrada.')
             if job.get('status')=='draft' and job.get('book'):
                 book=job['book']
+                # Drafts created before edition and photo verification remain editable.
+                for field in ('actual_photo','year','edition','isbn'):
+                    book.setdefault(field,ImportBook.model_fields[field].default)
                 images=marketplace_images([book.get('image_url',''),book.get('image_urls',[])])[:20]
                 if images!=book.get('image_urls'):
                     job['book']={**book,'image_urls':images,'image_url':images[0] if images else ''}

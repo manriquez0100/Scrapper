@@ -14,7 +14,7 @@ from scraper_checkpoint import ScanCheckpoint, atomic_json, read_checkpoint, pro
 SOURCES = {'buscalibre':'poblar.py', 'mercadolibre':'scrapperMercadoLibre.py',
            'amazon':'scrapperAmazon.py', 'abebooks':'scrapperAbeBooks.py',
            'tobeiradeoza':'scrapperTobeiraDeOza.py', 'gandhi':'scrapperGandhi.py', 'libreroenandanzas':'scrapperLibreroEnAndanzas.py',
-           'valhalla':'scrapperValhalla.py'}
+           'valhalla':'scrapperValhalla.py', 'patricksrarebooks':'scrapperPatricks.py'}
 ACTIVE = {'queued', 'running', 'stopping'}
 
 
@@ -136,7 +136,7 @@ class CatalogJobs:
         query = query.strip() if query and query.strip() else None
         if query and len(query) > 2000:
             raise HTTPException(422, 'La búsqueda es demasiado larga.')
-        previous=next((j for j in reversed(list(self.jobs.values())) if j['kind']==kind and j['query']==query),None)
+        previous=next((j for j in reversed(list(self.jobs.values())) if j['kind']==kind and j['query']==query and not j.get('deep_request_id')),None)
         if previous and not restart:
             return self.resume(previous['id'])
         identifier = str(uuid4())
