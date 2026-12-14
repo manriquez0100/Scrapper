@@ -48,6 +48,17 @@ class ProductImportsTests(unittest.TestCase):
         self.assertEqual(saved['source'],'mercadolibre')
         self.assertTrue(saved['price_manually_set'])
 
+    def test_reviewed_edition_and_photo_reach_catalog(self):
+        from firestore_catalog import prepare_catalog_book_document
+        body=self.body(self.preview())
+        body['book'].update(edition='Segunda edición', year='1987', isbn='9781234567897', actual_photo=True)
+        self.assertEqual(self.client.post('/catalog/import/mercadolibre/confirm',json=body).status_code,200)
+        payload=self.persist.call_args.args[0][0]
+        doc=prepare_catalog_book_document(payload,'Ejemplo')
+        self.assertEqual((doc['edition'],doc['publicationYear'],doc['isbn']),('Segunda edición','1987','9781234567897'))
+        self.assertEqual(doc['actualPhotoUrl'],body['book']['image_url'])
+        self.assertFalse(prepare_catalog_book_document(dict(payload,actual_photo=False),'Ejemplo')['actualPhotoUrl'])
+
     def test_requires_physical_stock_and_positive_profit(self):
         identifier=self.preview()
         for field in ['physical_confirmed','availability_confirmed']:

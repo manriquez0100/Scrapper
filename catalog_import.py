@@ -55,7 +55,7 @@ def preview_product(html, url, margin):
                 if value:cost=float(value)+(float(re.sub(r'[^0-9]','',cents.get_text()) or '0')/100 if cents else 0)
     if not data.get('nombre') or not cost or data.get('moneda','MXN')!='MXN':return None
     images=marketplace_images([data.get('url_imagen',''),data.get('image_urls',[])],url)[:20]
-    book={'url':url,'title':data.get('nombre','')[:500],
+    book={'actual_photo':False,'url':url,'title':data.get('nombre','')[:500],
           'author':details.get('autor',data.get('autor',''))[:250],
           'editorial':details.get('editorial del libro',details.get('editorial',data.get('editorial','')))[:250],
           'format':fmt or 'Libro físico','description':data.get('descripcion','')[:15000],
@@ -75,6 +75,10 @@ class ImportBook(BaseModel):
     editorial:str=Field(default='',max_length=250)
     format:str=Field(default='Libro físico',min_length=2,max_length=100)
     description:str=Field(default='',max_length=15000)
+    edition:str=Field(default='',max_length=150)
+    year:str=Field(default='',pattern=r'^(?:[0-9]{4})?$')
+    isbn:str=Field(default='',max_length=30)
+    actual_photo:bool=False
     delivery_estimate:str=Field(min_length=3,max_length=500)
     cost:FiniteFloat=Field(gt=0,le=1000000)
     shipping:FiniteFloat=Field(default=0,ge=0,le=100000)
@@ -248,6 +252,8 @@ def import_router(persist, folder=None, margin_provider=lambda:150, reader=None)
             images=[u.strip() for u in images if u.strip()]
             if any(urlsplit(u).scheme!='https' or not urlsplit(u).hostname or urlsplit(u).username for u in images):
                 raise HTTPException(422,'Las imágenes deben tener enlaces HTTPS válidos.')
+            if book['actual_photo'] and not book['image_url'].strip():
+                raise HTTPException(422,'Agrega el enlace de la fotografía del ejemplar.')
             payload={**book,'source':'mercadolibre','url':product_url(preview['book']['url']),
                 'currency':'MXN','availability':True,'stock':1,'source_price':book['cost'],'source_currency':'MXN',
                 'total_cost_mxn':cost,'shipping_cost_mxn':book['shipping'],'markup_mxn':book['margin'],
@@ -260,7 +266,7 @@ def import_router(persist, folder=None, margin_provider=lambda:150, reader=None)
             except Exception as error:raise HTTPException(503,'No se pudo guardar o publicar la ficha. Reintenta esta misma revisión para completar el proceso sin duplicarla.') from error
             if not count:raise HTTPException(422,'La ficha no se guardó; revisa el formato y los datos.')
             result={'status':'saved','id':identifier,'title':book['title'],'price':book['price']}
-            atomic_json(path,{**preview,'status':'saved','result':result})
+            atomic_json(path,{**preview,'book':{**preview['book'],**book},'status':'saved','result':result})
             return result
 
     @router.post('/confirm')

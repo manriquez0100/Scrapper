@@ -118,6 +118,12 @@ class ShipmentTests(unittest.TestCase):
         self.monitor.sync('mercadolibre')
         self.assertEqual(len(self.ledger.writes), 1, 'unchanged scans must not write again')
 
+    def test_five_copies_retain_unit_amounts_on_shipping(self):
+        sale = dict(SALE, quantity=5, costCents=350125, saleCents=574500, expensesCents=25075)
+        body, _ = sale_update(sale, self.snapshot(step='En camino'))
+        self.assertEqual((body['quantity'], body['cost'], body['salePrice'], body['expenses']),
+                         (5, '700.25', '1149.00', '50.15'))
+
     def test_regressions_refunds_and_delivery_without_an_eta_are_safe(self):
         row = self.snapshot()
         advanced = {**SALE, 'status':'en_envio', 'estimatedArrival':'2026-12-17'}

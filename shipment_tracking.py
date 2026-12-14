@@ -124,8 +124,10 @@ def sale_update(sale, shipment):
     if status == current and eta == sale.get('estimatedArrival', ''):
         return None, 'Al día; sin escrituras nuevas en Firebase.'
     body = {key: sale[key] for key in ('customerName', 'bookTitle', 'soldOn', 'version')}
-    body.update(cost=f"{sale['costCents'] / 100:.2f}", salePrice=f"{sale['saleCents'] / 100:.2f}",
-        expenses=f"{sale['expensesCents'] / 100:.2f}", status=status, estimatedArrival=eta)
+    quantity = sale.get('quantity') or 1
+    body.update(quantity=quantity, cost=f"{sale['costCents'] / quantity / 100:.2f}",
+        salePrice=f"{sale['saleCents'] / quantity / 100:.2f}",
+        expenses=f"{sale['expensesCents'] / quantity / 100:.2f}", status=status, estimatedArrival=eta)
     for key in ('imageUrl', 'store', 'paymentOrderId', 'paymentItemId'):
         if sale.get(key):
             body[key] = sale[key]

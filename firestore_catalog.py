@@ -130,6 +130,9 @@ def prepare_catalog_book_document(book: Dict[str, Any], search_query: str) -> Di
         "category": _clean_text(book.get("category"), "Catálogo"),
         "format": _clean_text(book.get("format") or book.get("formato"), "No disponible"),
         "isbn": _clean_text(book.get("isbn")),
+        "edition": _clean_text(book.get("edition") or book.get("edicion")),
+        "publicationYear": _clean_text(book.get("publicationYear") or book.get("year") or book.get("anio")),
+        "actualPhotoUrl": images[0] if images and book.get("actual_photo") is True and images[0] == book.get("image_url", "").strip() else "",
         "stock": _positive_int(book.get("stock"), 1),
         "badge": _clean_text(book.get("badge")),
         "pricingStrategy": _clean_text(book.get("pricing_strategy")),
@@ -235,7 +238,7 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
     saved_count = written_count = unchanged_count = cached_count = 0
     
     @firestore.transactional
-    def upsert(transaction, doc_ref, catalog_book):
+    def upsert(transaction, doc_ref, catalog_book, photo_reviewed):
         snapshot = doc_ref.get(transaction=transaction)
         existing = snapshot.to_dict() if snapshot.exists else {}
         prices = list(existing.get("priceHistory") or [])
@@ -244,11 +247,19 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
             previous_offer = existing
         catalog_book = register_offer(catalog_book, previous_offer)
         catalog_book = register_retail_offer(catalog_book, previous_offer)
+        same_offer = existing.get('url') == catalog_book['url'] and existing.get('source') == catalog_book['source']
+        if same_offer:
+            for field in ('edition', 'publicationYear', 'isbn'):
+                if not catalog_book.get(field) and existing.get(field):
+                    catalog_book[field] = existing[field]
+            if not photo_reviewed and existing.get('actualPhotoUrl') in catalog_book['imageUrls']:
+                catalog_book['actualPhotoUrl'] = existing['actualPhotoUrl']
         images = image_urls([catalog_book['imageUrls'], previous_offer.get('imageUrls', []), previous_offer.get('imageUrl')])
         catalog_book = {**catalog_book, 'imageUrls': images, 'imageUrl': images[0] if images else ''}
         entry = {
             **{key: catalog_book[key] for key in OFFER_FIELDS},
             **{key:catalog_book[key] for key in RETAIL_FIELDS if key in catalog_book},
+            **{key: catalog_book[key] for key in ("edition", "publicationYear", "actualPhotoUrl") if catalog_book.get(key) and catalog_book[key] != "No disponible"},
             "format": catalog_book["format"],
             "price": catalog_book["price"],
             "priceText": catalog_book["priceText"],
@@ -307,7 +318,7 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
         catalog_book["id"] = book_id
         
         fingerprint = json.dumps(_stable(catalog_book), sort_keys=True, default=str)
-        cache_key = (db, collection_name, book_id, fingerprint)
+        cache_key = (db, collection_name, book_id, fingerprint, 'actual_photo' in book)
         # Short-lived process cache also removes the second read when main.py
         # receives a result via callback and again in the final result batch.
         with _recent_saves_lock:
@@ -318,7 +329,7 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
                 saved_count += 1
                 continue
             doc_ref = db.collection(collection_name).document(book_id)
-            document, written = upsert(db.transaction(), doc_ref, catalog_book)
+            document, written = upsert(db.transaction(), doc_ref, catalog_book, 'actual_photo' in book)
             get_catalog_cache().record(book_id, document)
             # Invalidate other fingerprints of this title after any transaction:
             # A -> B -> A must not mistake the last A for an already saved value.
