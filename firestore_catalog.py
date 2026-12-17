@@ -154,6 +154,7 @@ def prepare_catalog_book_document(book: Dict[str, Any], search_query: str) -> Di
         "exchangeRateDate": _clean_text(book.get("exchange_rate_date")),
         "exchangeRateSource": _clean_text(book.get("exchange_rate_source")),
         "priceIncludesShipping": book.get("price_includes_shipping"),
+        **({"supplierAvailability": bool(book["supplier_availability"])} if "supplier_availability" in book else {}),
         "shippingNotes": _clean_text(book.get("shipping_notes")),
         "shippingPriceUSD": book.get("shipping_price_usd"),
         **({'shippingCostMXN': _money_value(book['shipping_cost_mxn'])} if book.get('shipping_cost_mxn') is not None else {}),
@@ -200,15 +201,17 @@ def catalog_document_id(book: Dict[str, Any]) -> str:
     - Compatible with poblar.py usage
     """
     title = _clean_text(book.get("title") or book.get("nombre"), "Libro sin título")
+    if book.get("source") == "barnesandnoble":
+        isbn = str(book.get("isbn") or "").strip()
+        if re.fullmatch(r"97[89]\d{10}", isbn):
+            return hashlib.sha256(f"barnesandnoble:{isbn}".encode()).hexdigest()[:24]
     # Create hash from title only (not source) for price comparison
     return hashlib.sha256(title.encode("utf-8")).hexdigest()[:24]
 
 
 def _book_id_from_book(book: Dict[str, Any]) -> str:
     """Internal function for persist_catalog_books upsert logic."""
-    title = _clean_text(book.get("title") or book.get("nombre"), "Libro sin título")
-    # Create hash from title only (not source) for price comparison
-    return hashlib.sha256(title.encode("utf-8")).hexdigest()[:24]
+    return catalog_document_id(book)
 
 
 _recent_saves = OrderedDict()

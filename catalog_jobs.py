@@ -15,6 +15,7 @@ SOURCES = {'buscalibre':'poblar.py', 'mercadolibre':'scrapperMercadoLibre.py',
            'amazon':'scrapperAmazon.py', 'abebooks':'scrapperAbeBooks.py',
            'tobeiradeoza':'scrapperTobeiraDeOza.py', 'gandhi':'scrapperGandhi.py', 'libreroenandanzas':'scrapperLibreroEnAndanzas.py',
            'valhalla':'scrapperValhalla.py', 'patricksrarebooks':'scrapperPatricks.py'}
+SELLER_ONLY = {'barnesandnoble': 'scrapperBarnesNoble.py'}
 ACTIVE = {'queued', 'running', 'stopping'}
 
 
@@ -61,11 +62,13 @@ class CatalogJobs:
                     self.resume(job['id'])
 
     def view(self, job):
-        progress = progress_view(read_checkpoint(job['progress_file']))
+        checkpoint = read_checkpoint(job['progress_file'])
+        progress = progress_view(checkpoint)
+        candidates = checkpoint.get('seller_candidates', []) if job['kind'] in SELLER_ONLY else None
         error=job.get('error','')
         if job['status']=='failed' and (not error or error.startswith('Quedan consultas pendientes')):
             error=self.failure_reason(job)
-        return {key: value for key,value in {**job, 'error':error,'progress': progress,
+        return {key: value for key,value in {**job, 'error':error,'progress': progress, **({'candidates': candidates} if candidates is not None else {}),
                 'resumable': job['status'] not in ACTIVE and progress['pending'] > 0}.items()
                 if key not in ('progress_file', 'cancel_requested', 'pid', 'queries','log_offset')}
 
@@ -94,7 +97,8 @@ class CatalogJobs:
         requested=query.strip() if query and query.strip() else None
         if requested and len(requested)>2000:
             raise HTTPException(422,'La búsqueda es demasiado larga.')
-        for kind in SOURCES:
+        requested_sources = [*SOURCES, *(SELLER_ONLY if requested else ())]
+        for kind in requested_sources:
             active=next((j for j in self.jobs.values() if j['kind']==kind and j['status'] in ACTIVE),None)
             if active:
                 jobs.append({**self.view(active),'dispatch':'already_running'})
@@ -105,7 +109,7 @@ class CatalogJobs:
                 jobs.append(self.start(kind,requested,restart))
             except Exception as error:
                 errors.append({'kind':kind,'detail':str(error.detail) if isinstance(error,HTTPException) else str(error)})
-        return {'jobs':jobs,'errors':errors,'requested_sources':list(SOURCES),'status':'partial' if errors else 'accepted'}
+        return {'jobs':jobs,'errors':errors,'requested_sources':requested_sources,'status':'partial' if errors else 'accepted'}
 
     def get(self, identifier):
         if identifier not in self.jobs:
@@ -113,10 +117,10 @@ class CatalogJobs:
         return self.jobs[identifier]
 
     def command(self, job):
-        command = [sys.executable, '-u', str(self.backend / 'scrappers' / SOURCES[job['kind']])]
+        command = [sys.executable, '-u', str(self.backend / 'scrappers' / (SOURCES | SELLER_ONLY)[job['kind']])]
         if not job['query']:
             command.extend(['--limit', str(len(job['queries']))])
-        command.extend(['--max-results', '15'])
+        command.extend(['--max-results', '3' if job['kind'] in SELLER_ONLY else '15'])
         if job['kind'] == 'mercadolibre':
             command.extend(['--browser', 'edge'])
         if job['kind'] == 'amazon' and os.getenv('AMAZON_USE_EDGE_PROFILE', '').lower() in ('1', 'true'):
@@ -126,7 +130,7 @@ class CatalogJobs:
         return command
 
     def start(self, kind, query=None, restart=False, environment=None):
-        if kind not in SOURCES:
+        if kind not in (SOURCES | SELLER_ONLY):
             raise HTTPException(404, 'Fuente no encontrada.')
         existing = next((j for j in self.jobs.values() if j['kind'] == kind and j['status'] in ACTIVE), None)
         if existing:
@@ -138,8 +142,12 @@ class CatalogJobs:
             raise HTTPException(422, 'La búsqueda es demasiado larga.')
         previous=next((j for j in reversed(list(self.jobs.values())) if j['kind']==kind and j['query']==query and not j.get('deep_request_id')),None)
         if previous and not restart:
-            return self.resume(previous['id'])
+            imported = kind not in SELLER_ONLY or read_checkpoint(previous['progress_file']).get('firebase_persisted')
+            if imported or previous['status'] != 'completed':
+                return self.resume(previous['id'])
         identifier = str(uuid4())
+        if kind in SELLER_ONLY and not query:
+            raise HTTPException(422, 'Barnes & Noble requiere un título, autor o ISBN.')
         queries = [query] if query else list(DEFAULT_QUERIES)
         progress_file = self.folder / f'{identifier}.progress.json'
         checkpoint = ScanCheckpoint(queries, progress_file)
@@ -295,7 +303,7 @@ class CatalogJobs:
                 return self.start(kind,query,restart)
             return execute
 
-        for kind in SOURCES:
+        for kind in (SOURCES | SELLER_ONLY):
             router.add_api_route('/'+kind,individual(kind),methods=['POST'],status_code=202,
                                  operation_id='scrape_'+kind,summary='Ejecutar o reanudar '+kind,
                                  description='Sin query recorre la lista completa. Conserva el checkpoint; restart=true reinicia explícitamente la cuenta.')
