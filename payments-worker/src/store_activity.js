@@ -1,6 +1,6 @@
 import {PublicError,uuid} from './domain.js';
 
-export const ACTIONS=['page_view','ui_click','book_open','catalog_search','search_results','search_empty','deep_search_open','deep_search_requested','deep_search_blocked','deep_search_results','deep_search_cancel','cart_add','cart_remove','cart_view','checkout_open','checkout_requested','checkout_ready','checkout_error','mp_continue','oxxo_ticket_open','ticket_copy','ticket_download','book_card_copy','book_card_download','whatsapp_open','order_tracking_open','affiliate_open','gallery_next','gallery_previous','sort_change','pagination','shelf_change','scroll_depth'];
+export const ACTIONS=['page_view','layout_exposure','ui_click','book_open','catalog_search','search_results','search_empty','deep_search_open','deep_search_requested','deep_search_blocked','deep_search_results','deep_search_cancel','cart_add','cart_remove','cart_view','checkout_open','checkout_requested','checkout_ready','checkout_error','mp_continue','oxxo_ticket_open','ticket_copy','ticket_download','book_card_copy','book_card_download','whatsapp_open','order_tracking_open','affiliate_open','gallery_next','gallery_previous','sort_change','pagination','shelf_change','scroll_depth'];
 const PAGES=['home','search','book','cart','offers'];
 const AREAS=['header','catalog','book','cart','deep_search','payment','ticket','affiliate','tracking','footer','other'];
 const CONTROLS=[...ACTIONS,'other_button','other_link','theme_toggle','address_detect','close_dialog','continue_shopping'];
@@ -14,7 +14,7 @@ function cleanEvent(raw,clock){
   if(AREAS.includes(raw.area))event.area=raw.area;
   if(CONTROLS.includes(raw.control))event.control=raw.control;
   if(bookId(raw.bookId)){event.bookId=raw.bookId;const title=text(raw.bookTitle,200);if(title)event.bookTitle=title;}
-  if(['catalog_search','deep_search_requested','deep_search_blocked'].includes(raw.action)){
+  if(['catalog_search','deep_search_requested','deep_search_blocked','book_open','cart_add'].includes(raw.action)){
     const query=text(raw.query,200);if(query&&!/[\u0000-\u001f\u007f]/.test(query))event.query=query;
   }
   if(['checkout_requested','checkout_ready','mp_continue'].includes(raw.action)&&uuid(raw.orderId))event.orderId=raw.orderId;
@@ -32,7 +32,7 @@ export async function recordStoreActivity(db,owner,data,clock=new Date(),mode='l
   const path=p+'store_activity_batches/'+owner+'_'+data.batchId;
   const start=Date.parse(data.startedAt),now=clock.getTime();
   const session={ownerId:owner,sessionId:data.sessionId,startedAt:Number.isFinite(start)&&start<=now+300000&&start>=now-86400000?new Date(start).toISOString():clock.toISOString(),lastAt:clock.toISOString(),lastPage:events.at(-1).page,
-    device:['mobile','tablet','desktop'].includes(data.device)?data.device:'desktop',referral:['facebook','instagram','google','direct','other'].includes(data.referral)?data.referral:'other'};
+    device:['mobile','tablet','desktop'].includes(data.device)?data.device:'desktop',referral:['facebook','instagram','google','direct','other'].includes(data.referral)?data.referral:'other',variant:['dense','editorial'].includes(data.variant)?data.variant:'unknown'};
   const increment={};
   for(const event of events){increment['counts.'+event.action]=(increment['counts.'+event.action]||0)+1;if(event.action==='ui_click'&&event.control)increment['controls.'+event.control]=(increment['controls.'+event.control]||0)+1;}
   const summary=db.write(p+'store_activity_sessions/'+owner+'_'+data.sessionId,session,undefined,true);
@@ -55,7 +55,7 @@ export async function storeActivityReport(db,mode='live'){
     const matched=orders.filter(order=>order.ownerId===row.ownerId&&order.mode===mode&&(row.orderIds||[]).includes(order.id)&&Date.parse(order.createdAt)>=Date.parse(row.startedAt)-120000);
     const paid=matched.some(order=>order.paymentStatus==='approved'&&!order.paymentReview);
     const counts=Object.fromEntries(ACTIONS.map(action=>[action,Number.isSafeInteger(row.counts?.[action])?Math.max(0,row.counts[action]):0]));
-    return {id:row.sessionId,startedAt:row.startedAt,lastAt:row.lastAt,lastPage:row.lastPage,device:row.device,referral:row.referral,clicks:counts.ui_click,counts,
+    return {id:row.sessionId,startedAt:row.startedAt,lastAt:row.lastAt,lastPage:row.lastPage,device:row.device,referral:row.referral,variant:row.variant||'unknown',clicks:counts.ui_click,counts,
       paid,paymentStatus:paid?'approved':matched.length?'not_approved':row.orderIds?.length?'not_in_sample':'none'};
   });
   const known=new Set(sessions.map(session=>session.id));
@@ -66,5 +66,18 @@ export async function storeActivityReport(db,mode='live'){
   const reached=(session,action)=>session.counts[action]>0;
   const funnel=[['sessions',sessions.length],['book',sessions.filter(s=>reached(s,'book_open')).length],['cart',sessions.filter(s=>reached(s,'cart_add')).length],['checkout',sessions.filter(s=>reached(s,'checkout_open')).length],['oxxo',sessions.filter(s=>reached(s,'oxxo_ticket_open')).length],['mp_ready',sessions.filter(s=>reached(s,'checkout_ready')).length],['mp_continue',sessions.filter(s=>reached(s,'mp_continue')).length],['paid',sessions.filter(s=>s.paid).length]].map(([stage,count])=>({stage,count,percent:sessions.length?Math.round(count/sessions.length*1000)/10:0}));
   const clicks={};for(const row of rows)for(const [control,count] of Object.entries(row.controls||{}))if(CONTROLS.includes(control)&&Number.isSafeInteger(count))clicks[control]=(clicks[control]||0)+Math.max(0,count);
-  return {sessions,events,funnel,clicks:Object.entries(clicks).map(([control,count])=>({control,count})).sort((a,b)=>b.count-a.count),limits:{sessions:100,batches:30,events:200,orders:100},generatedAt:new Date().toISOString()};
+  const variants=['dense','editorial'].map(variant=>{
+    const cohort=sessions.filter(session=>session.variant===variant);
+    const rate=action=>cohort.length?Math.round(cohort.filter(session=>reached(session,action)).length/cohort.length*1000)/10:0;
+    return {variant,sessions:cohort.length,bookOpenRate:rate('book_open'),cartRate:rate('cart_add'),paidRate:cohort.length?Math.round(cohort.filter(session=>session.paid).length/cohort.length*1000)/10:0};
+  });
+  const demand=new Map();
+  for(const event of events.filter(event=>event.query)){
+    const key=event.query.toLocaleLowerCase('es-MX');const row=demand.get(key)||{query:event.query,searches:0,bookOpens:0,cartAdds:0};
+    if(event.action==='catalog_search')row.searches++;
+    if(event.action==='book_open')row.bookOpens++;
+    if(event.action==='cart_add')row.cartAdds++;
+    demand.set(key,row);
+  }
+  return {sessions,events,funnel,variants,searchJourneys:[...demand.values()].sort((a,b)=>b.searches-a.searches).slice(0,30),clicks:Object.entries(clicks).map(([control,count])=>({control,count})).sort((a,b)=>b.count-a.count),limits:{sessions:100,batches:30,events:200,orders:100},generatedAt:new Date().toISOString()};
 }

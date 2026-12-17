@@ -49,6 +49,26 @@ def public_price(document):
     return 0
 
 
+def public_bibliography(document):
+    """Only explicit, short bibliographic fields; never infer a language or condition."""
+    aliases = {'author': ('author', 'autor'), 'publisher': ('editorial', 'publisher'),
+               'edition': ('edition', 'edicion'), 'condition': ('condition', 'estado'),
+               'language': ('language', 'idioma'), 'isbn': ('isbn',)}
+    result = {}
+    for key, names in aliases.items():
+        value = next((str(document[name]).strip() for name in names
+                      if document.get(name) and str(document[name]).strip()), '')
+        if value and value.lower() not in ('no disponible', 'por confirmar', 'n/a'):
+            result[key] = value[:160]
+    if 'language' not in result:
+        evidence = ' '.join(str(document.get(name) or '') for name in ('title', 'format', 'edition'))
+        if re.search(r'\b(?:en espa[nñ]ol|edici[oó]n espa[nñ]ola|spanish edition)\b', evidence, re.I):
+            result['language'] = 'Español'
+        elif re.search(r'\b(?:en ingl[eé]s|english edition|in english)\b', evidence, re.I):
+            result['language'] = 'Inglés'
+    return result
+
+
 def refresh_and_publish(client):
     """Writer-side maintenance; visitors never need to contact this Python app."""
     cache = get_catalog_cache()
@@ -96,6 +116,7 @@ def publish_public_index(client, cache=None, force=False):
             document = json.loads(row[4])
             entries[row[0]] = {'title': row[1], 'text': row[2], 'category': row[3],
                               'price': public_price(document), **collection_metadata(document),
+                              **public_bibliography(document),
                               **{k:document[k] for k in ('retailRegularPrice','retailOfferPrice','retailOfferStartedAt','retailOfferExpiresAt') if k in document}}
         groups = {}
         for identifier, entry in entries.items():

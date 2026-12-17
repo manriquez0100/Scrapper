@@ -49,3 +49,18 @@ test('deep search attempts retain origin and accepted/rejected counts without be
   const report=await catalogAnalytics({query:async(collection,_,orderBy)=>orderBy[0].field.fieldPath==='lastDeepSearchedAt'?[{query:'Diccionario infernal',deepCount:2,deepAcceptedCount:1,deepRejectedCount:1}]:[]});
   assert.deepEqual(report.deepSearches.map(v=>[v.count,v.accepted,v.rejected]),[[2,1,1]]);
 });
+test('layout cohort and searched-title path are retained without extra writes',async()=>{
+  let writes;
+  const db={write:(path,values,condition,merge)=>({path,values,condition,merge}),call:async(_,body)=>{writes=body.writes;}};
+  await recordStoreActivity(db,'owner',{batchId:id,sessionId:id,variant:'editorial',events:[
+    {action:'layout_exposure',page:'home'},
+    {action:'book_open',page:'book',bookId:'book-1',query:'Pájaro espino',bookTitle:'El pájaro espino'},
+    {action:'cart_add',page:'book',bookId:'book-1',query:'Pájaro espino'},
+  ]},clock);
+  assert.equal(writes.length,2);
+  assert.equal(writes[1].values.variant,'editorial');
+  assert.equal(writes[0].values.events[1].query,'Pájaro espino');
+  const report=await storeActivityReport({query:async collection=>collection==='store_activity_sessions'?[{sessionId:id,variant:'editorial',counts:{book_open:1,cart_add:1}}]:collection==='store_activity_batches'?[{id,sessionId:id,events:writes[0].values.events}]:[]});
+  assert.equal(report.variants.find(row=>row.variant==='editorial').cartRate,100);
+  assert.equal(report.searchJourneys[0].bookOpens,1);
+});

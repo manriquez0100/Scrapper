@@ -65,9 +65,18 @@ class PublicIndexTests(unittest.TestCase):
         self.assertTrue(all(bucket in self.writes for bucket in old_buckets))
         entry = next(self.writes[bucket]['entries']['new'] for bucket in manifest['buckets']
                      if 'new' in self.writes[bucket]['entries'])
-        self.assertEqual(set(entry), {'title', 'text', 'category', 'price', 'source', 'firstEdition'})
+        self.assertEqual(set(entry), {'title', 'text', 'category', 'price', 'source', 'firstEdition', 'author'})
         self.assertEqual(entry['price'], 350)
         self.assertIn('educacion en mexico', entry['text'])
+
+    def test_bibliography_exposes_only_explicit_fields(self):
+        from public_catalog_index import public_bibliography
+        self.assertEqual(public_bibliography({'author':'Autora','editorial':'Casa',
+                         'edition':'Primera edición','condition':'Usado','idioma':'Español',
+                         'isbn':'9781234567890','totalCostMXN':50}),
+                         {'author':'Autora','publisher':'Casa','edition':'Primera edición',
+                          'condition':'Usado','language':'Español','isbn':'9781234567890'})
+        self.assertEqual(public_bibliography({'condition':'No disponible','format':'En español'}), {'language':'Español'})
 
     def test_first_editions_require_explicit_bibliographic_evidence(self):
         from public_catalog_index import collection_metadata
