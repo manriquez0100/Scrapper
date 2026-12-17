@@ -326,7 +326,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                     state.update(status='history', response='', results=[], catalog_images=[], progress={})
             elif changed:
                 state.update(status="queued", response="", catalog_images=[], error="",
-                             progress={}, results=[], latest_message=incoming[-1]["content"], last_customer_message_id=incoming[-1]["id"])
+                             progress={}, results=[], latest_message=incoming[-1]["content"], last_customer_message_id=incoming[-1]["id"],
+                             last_customer_observed_at=now())
             elif state.get("status") == "processing" and key not in tasks:
                 state["status"] = "queued"
             profile["meta"] = state
@@ -447,7 +448,9 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
         data = await load()
         return [{"key": key, "name": p["name"], **p["meta"], 'message_count': len(p['meta'].get('messages', [])),
                  'messages': p['meta'].get('messages', []) if include_messages else [],
-                 "subscription": subscription(p), 'lifecycle': p.get('lifecycle')}
+                 "subscription": subscription(p), 'lifecycle': p.get('lifecycle'),
+                 'customer_context': {'last_book_request': p.get('last_book_request'),
+                                      'searches': p.get('searches', [])[-5:]}}
                 for key,p in data["clients"].items() if "meta" in p]
 
     @router.get('/threads/{thread_id}')
@@ -457,7 +460,9 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
         if item is None:
             raise HTTPException(404, 'Conversación no encontrada.')
         return {'name': item['name'], **item['meta'], 'message_count': len(item['meta'].get('messages', [])),
-                'subscription': subscription(item), 'lifecycle': item.get('lifecycle')}
+                'subscription': subscription(item), 'lifecycle': item.get('lifecycle'),
+                'customer_context': {'last_book_request': item.get('last_book_request'),
+                                     'searches': item.get('searches', [])[-5:]}}
 
     @router.get('/insights')
     async def insights():

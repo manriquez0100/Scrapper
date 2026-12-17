@@ -61,13 +61,24 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.ingest(self.snapshot)
         state=await self.completed()
         self.assertEqual(state['status'],'history')
+        self.assertNotIn('last_customer_observed_at',state)
         self.generate.assert_not_awaited()
         fresh=deepcopy(self.snapshot)
         fresh.pop('historical_import', None)
         fresh['messages'].append({'id':'mid.new','role':'user','content':'Busco otro libro'})
         await self.ingest(fresh)
-        await self.completed()
+        state=await self.completed()
+        self.assertTrue(state['last_customer_observed_at'])
         self.generate.assert_awaited_once()
+
+    async def test_thread_summary_exposes_local_search_context_without_full_messages(self):
+        await self.ingest({**self.snapshot,'historical_import':True,'history_complete':True})
+        profile=next(iter(self.data['clients'].values()))
+        profile['last_book_request']={'query':'Casa de hojas'}
+        profile['searches']=[{'request':'Casa de hojas','status':'SEARCHING_BOOK'}]
+        rows=await self.endpoint('/threads')(False)
+        self.assertEqual(rows[0]['customer_context']['last_book_request']['query'],'Casa de hojas')
+        self.assertEqual(rows[0]['messages'],[])
 
     async def test_discovery_adds_contact_before_loading_history(self):
         snapshot={**self.snapshot,'messages':[],'discovered_only':True}
