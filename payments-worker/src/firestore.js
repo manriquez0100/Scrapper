@@ -75,16 +75,31 @@ export class Firestore {
     return new Map((data || []).filter(v => v.found).map(v => [v.found.name.split('/').at(-1), document(v.found)]));
   }
   async shippedBookUnits(collection) {
-    const result = await this.call(':runAggregationQuery', { structuredAggregationQuery: {
-      structuredQuery: { from: [{ collectionId: collection }], where: { fieldFilter: {
-        field: { fieldPath: 'status' }, op: 'IN',
-        value: { arrayValue: { values: ['en_envio', 'entregado'].map(stringValue => ({ stringValue })) } },
-      } } },
-      aggregations: [{ alias: 'units', sum: { field: { fieldPath: 'quantity' } } }],
+    const filter = { from: [{ collectionId: collection }], where: { fieldFilter: {
+      field: { fieldPath: 'status' }, op: 'IN',
+      value: { arrayValue: { values: ['en_envio', 'entregado'].map(stringValue => ({ stringValue })) } },
+    } } };
+    try {
+      const result = await this.call(':runAggregationQuery', { structuredAggregationQuery: {
+        structuredQuery: filter, aggregations: [{ alias: 'units', sum: { field: { fieldPath: 'quantity' } } }],
+      } });
+      const units = result?.find(row => row.result)?.result?.aggregateFields?.units?.integerValue;
+      if (typeof units === 'string' && /^\d+$/.test(units) && Number.isSafeInteger(Number(units))) return Number(units);
+    } catch { /* Legacy databases may not have the composite index. */ }
+    // Only request quantities, never order documents with customer data.
+    // Do not display a partial count if the safety cap is reached.
+    const limit = 501;
+    const result = await this.call(':runQuery', { structuredQuery: { ...filter, limit,
+      select: { fields: [{ fieldPath: 'quantity' }] },
     } });
-    const units = result?.find(row => row.result)?.result?.aggregateFields?.units;
-    if (!units || typeof units.integerValue !== 'string' || !/^\d+$/.test(units.integerValue)) return null;
-    return Number(units.integerValue);
+    const rows = (result || []).filter(row => row.document);
+    if (rows.length === limit) return null;
+    return rows.reduce((sum, row) => {
+      const value = row.document.fields?.quantity?.integerValue;
+      if (value === undefined) return row.document.fields?.quantity ? NaN : sum + 1;
+      const quantity = Number(value);
+      return Number.isSafeInteger(quantity) && quantity > 0 ? sum + quantity : NaN;
+    },0);
   }
   async query(collection, filter, orderBy, limit = 20, startAt) {
     const data = await this.call(':runQuery', { structuredQuery: { from: [{ collectionId: collection }], ...(filter ? { where: filter } : {}), ...(orderBy ? { orderBy } : {}), ...(startAt ? { startAt } : {}), limit } });

@@ -46,3 +46,18 @@ test('a failed shipped read does not hide stock or seller totals',async()=>{
  const stats=await storefrontStats(db,'live','partial-stock-v3');
  assert.equal(stats.availableTitles,77);assert.equal(stats.sellersConsulted,493);assert.equal(stats.booksShipped,null);
 });
+test('without a composite index, only shipment quantities are read; no partial totals',async()=>{
+ const db=new Firestore({FIREBASE_PROJECT_ID:'test'});
+ let full=false;
+ db.call=async(path,body)=>{
+  if(path===':runAggregationQuery') throw Error('index missing');
+  assert.equal(path,':runQuery');
+  assert.deepEqual(body.structuredQuery.select,{fields:[{fieldPath:'quantity'}]});
+  assert.equal(body.structuredQuery.where.fieldFilter.field.fieldPath,'status');
+  const rows=[{document:{fields:{quantity:{integerValue:'3'}}}},{document:{}}];
+  return full?Array(501).fill(rows[0]):rows;
+ };
+ assert.equal(await db.shippedBookUnits('sales_ledger'),4);
+ full=true;
+ assert.equal(await db.shippedBookUnits('sales_ledger'),null);
+});
