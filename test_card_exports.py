@@ -7,7 +7,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
-from card_exports import card_exports_router, save_card, MAX_BYTES
+from card_exports import card_exports_router, save_card, export_recent_cards, MAX_BYTES
 
 
 class CardExportTests(unittest.TestCase):
@@ -55,6 +55,31 @@ class CardExportTests(unittest.TestCase):
     def test_nonlocal_client_cannot_write_files(self):
         self.client = TestClient(self.client.app, client=('192.0.2.1', 50000))
         response = self.client.post('/catalog/cards', content=self.png, headers={'content-type': 'image/png'})
+        self.assertEqual(response.status_code, 403)
+
+    def test_recent_cards_use_catalog_and_do_not_duplicate_files(self):
+        class Cache:
+            def page(self, *, query, rank_titles):
+                self_query = query.lower()
+                return {'books': [] if self_query == 'sin libro' else [{
+                    'id': 'book-1', 'title': 'El libro encontrado', 'author': 'Autora',
+                    'price': 499, 'imageUrl': 'https://http2.mlstatic.com/cover.jpg',
+                }]}
+
+        def cover(_url):
+            return Image.new('RGB', (600, 900), 'green')
+
+        first = export_recent_cards(['El libro', 'sin libro'], Cache(), cover)
+        second = export_recent_cards(['El libro'], Cache(), cover)
+        self.assertEqual(len(first['saved']), 1)
+        self.assertEqual(first['skipped'], ['sin libro'])
+        self.assertEqual(len(second['existing']), 1)
+        with Image.open(self.target / first['saved'][0]) as card:
+            self.assertEqual(card.size, (1080, 1500))
+
+    def test_recent_cards_reject_untrusted_origin(self):
+        response = self.client.post('/catalog/cards/recent', json={'queries': ['libro']},
+                                    headers={'origin': 'https://untrusted.test'})
         self.assertEqual(response.status_code, 403)
 
 

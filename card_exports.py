@@ -1,19 +1,168 @@
 """Write generated book-card PNGs to the operator's local cards directory."""
 import io
+import asyncio
+import hashlib
 import os
 import re
 import sys
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
-from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field
+from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+import requests
 
 MAX_BYTES = 5 * 1024 * 1024
 LOCAL_ORIGINS = {'http://localhost:5174', 'http://127.0.0.1:5174',
                  'http://localhost:5173', 'http://127.0.0.1:5173'}
+
+
+class RecentCardsRequest(BaseModel):
+    queries: list[str] = Field(min_length=1, max_length=12)
+
+
+def _slug(value):
+    plain = unicodedata.normalize('NFKD', str(value)).encode('ascii', 'ignore').decode().lower()
+    return re.sub(r'[^a-z0-9]+', '-', plain).strip('-')[:65] or 'libro'
+
+
+def _font(size, bold=False):
+    family = 'arialbd.ttf' if bold else 'arial.ttf'
+    try:
+        return ImageFont.truetype(family, size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+def _lines(draw, text, font, width, max_lines):
+    words = str(text or '').split()
+    lines, current = [], ''
+    for word in words:
+        candidate = f'{current} {word}'.strip()
+        if current and draw.textbbox((0, 0), candidate, font=font)[2] > width:
+            lines.append(current)
+            current = word
+            if len(lines) >= max_lines:
+                break
+        else:
+            current = candidate
+    if current and len(lines) < max_lines:
+        lines.append(current)
+    if len(lines) == max_lines and len(words) > sum(len(line.split()) for line in lines):
+        lines[-1] = lines[-1].rstrip(' .') + '…'
+    return lines
+
+
+def _cover(url):
+    parsed = urlparse(str(url or ''))
+    host = (parsed.hostname or '').lower()
+    if parsed.scheme != 'https' or not host or not any(
+        host == domain or host.endswith('.' + domain)
+        for domain in ('mlstatic.com', 'buscalibre.com', 'amazon.com', 'media-amazon.com',
+                       'ssl-images-amazon.com', 'abebooks.com', 'shopify.com',
+                       'gandhi.com.mx', 'libreriavalhalla.com', 'libreroenandanzas.com',
+                       'tobeiradeoza.gal', 'patricksrarebooks.com')
+    ):
+        return None
+    try:
+        response = requests.get(url, timeout=12, allow_redirects=False,
+                                headers={'User-Agent': 'Mozilla/5.0'}, stream=True)
+        if response.status_code != 200 or not response.headers.get('content-type', '').startswith('image/'):
+            return None
+        content = bytearray()
+        for chunk in response.iter_content(65536):
+            content.extend(chunk)
+            if len(content) > MAX_BYTES:
+                return None
+        with Image.open(io.BytesIO(content)) as image:
+            if min(image.size) < 120 or image.width * image.height > 20_000_000:
+                return None
+            return image.convert('RGB')
+    except (requests.RequestException, OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+
+def render_recent_card(book, cover, price):
+    canvas = Image.new('RGB', (1080, 1500), '#f4f8f5')
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((0, 0, 1080, 185), fill='#143927')
+    draw.text((62, 49), 'LOS LIBROS DE LA BUENA MEMORIA', font=_font(39, True), fill='white')
+    draw.text((62, 111), 'El libro que buscas, hasta tu hogar', font=_font(28), fill='#d0e7d1')
+    frame = (140, 220, 940, 1040)
+    draw.rounded_rectangle(frame, radius=28, fill='white')
+    fitted = ImageOps.contain(cover, (750, 770), Image.Resampling.LANCZOS)
+    canvas.paste(fitted, ((1080-fitted.width)//2, 245+(770-fitted.height)//2))
+    title_font = _font(48, True)
+    y = 1070
+    for line in _lines(draw, book.get('title', ''), title_font, 950, 2):
+        draw.text((62, y), line, font=title_font, fill='#143927')
+        y += 59
+    author = str(book.get('author') or '').strip()
+    if author:
+        draw.text((62, min(y+8, 1205)), ' · '.join(_lines(draw, author, _font(30), 950, 1)),
+                  font=_font(30), fill='#526b5a')
+    draw.text((62, 1280), f'${price:,.0f} MXN', font=_font(70, True), fill='#143927')
+    draw.rectangle((0, 1410, 1080, 1500), fill='#143927')
+    draw.text((62, 1434), 'Encuéntralo en nuestra librería', font=_font(30), fill='white')
+    output = io.BytesIO()
+    canvas.save(output, format='PNG', optimize=True)
+    return output.getvalue()
+
+
+def export_recent_cards(queries, cache=None, cover_loader=None):
+    from catalog_cache import get_catalog_cache, normalize
+    from promotions import promotional_price
+    cache = cache or get_catalog_cache()
+    cover_loader = cover_loader or _cover
+    folder = card_directory()
+    saved, existing, skipped, seen = [], [], [], set()
+    for raw in queries[:12]:
+        query = str(raw or '').strip()[:200]
+        if not query or normalize(query) in seen:
+            continue
+        seen.add(normalize(query))
+        try:
+            candidates = cache.page(query=query, rank_titles=True)['books']
+        except RuntimeError as error:
+            raise HTTPException(503, str(error)) from error
+        found = False
+        for book in candidates:
+            if book.get('availability') is False or book.get('stock') == 0:
+                continue
+            try:
+                price = float(promotional_price(book))
+            except (TypeError, ValueError):
+                continue
+            if price <= 0:
+                continue
+            identifier = str(book.get('id') or '')
+            signature = hashlib.sha256(f'{identifier}|{price}|{book.get("imageUrl")}'.encode()).hexdigest()[:10]
+            filename = f'tarjeta-{_slug(book.get("title"))}-{_slug(identifier)}-{signature}.png'
+            target = folder / filename
+            if target.is_file():
+                existing.append(filename)
+                found = True
+                break
+            cover = cover_loader(book.get('imageUrl'))
+            if cover is None:
+                continue
+            folder.mkdir(parents=True, exist_ok=True)
+            content = render_recent_card(book, cover, price)
+            try:
+                with target.open('xb') as output:
+                    output.write(content)
+                saved.append(filename)
+            except FileExistsError:
+                existing.append(filename)
+            found = True
+            break
+        if not found:
+            skipped.append(query)
+    return {'saved': saved, 'existing': existing, 'skipped': skipped, 'directory': str(folder)}
 
 
 def card_directory():
@@ -67,5 +216,14 @@ def card_exports_router():
             if len(content) > MAX_BYTES:
                 raise HTTPException(413, 'La tarjeta debe medir menos de 5 MB.')
         return save_card(bytes(content), title[:300])
+
+    @router.post('/recent')
+    async def download_recent(request: Request, payload: RecentCardsRequest):
+        if not request.client or request.client.host not in ('127.0.0.1', '::1'):
+            raise HTTPException(403, 'La exportación solo está disponible en esta PC.')
+        origin = request.headers.get('origin')
+        if origin and origin not in LOCAL_ORIGINS:
+            raise HTTPException(403, 'Origen no autorizado para guardar tarjetas.')
+        return await asyncio.to_thread(export_recent_cards, payload.queries)
 
     return router
