@@ -20,9 +20,13 @@ export async function storefrontStats(db,mode,project,clock=Date.now()){
     const reviewed=index&&nonnegative(index.total)?index.total*103:null;
     const sellers=index&&nonnegative(index.sellerCount)?index.sellerCount:null;
     const available=index&&nonnegative(index.availableTitleCount)?index.availableTitleCount:null;
-    const sent=shipped.status==='fulfilled'&&nonnegative(shipped.value)?shipped.value:null;
+    const base=config?.historicalBooksShipped;
+    const shipmentUnits=shipped.status==='fulfilled'?shipped.value:null;
+    const sent=nonnegative(shipmentUnits)
+      ? shipmentUnits+(nonnegative(base)?base:0)
+      : null;
     const value={titlesFound:nonnegative(found)?found:null,booksReviewed:nonnegative(reviewed)?reviewed:null,
-      sellersConsulted:sellers,availableTitles:available,booksShipped:sent};
+      sellersConsulted:sellers,availableTitles:available,booksShipped:nonnegative(sent)?sent:null};
     if(summaries.size>=16&&!summaries.has(key))summaries.delete(summaries.keys().next().value);
     summaries.set(key,{value,until:clock+60000});return value;
   })().finally(()=>readsInProgress.delete(key));readsInProgress.set(key,reading);return reading;

@@ -61,3 +61,11 @@ test('without a composite index, only shipment quantities are read; no partial t
  full=true;
  assert.equal(await db.shippedBookUnits('sales_ledger'),null);
 });
+test('the historical shipment baseline adds to the dispatched copies, never to other metrics',async()=>{
+ const db={get:async()=>({historicalBooksShipped:739}),shippedBookUnits:async()=>13};
+ assert.equal((await storefrontStats(db,'live','historical-shipment')).booksShipped,752);
+ db.shippedBookUnits=async()=>0;
+ assert.equal((await storefrontStats(db,'live','historical-no-sales')).booksShipped,739);
+ db.shippedBookUnits=async()=>{throw Error('offline')};
+ assert.equal((await storefrontStats(db,'live','historical-offline')).booksShipped,null);
+});
