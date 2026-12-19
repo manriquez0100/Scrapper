@@ -14,7 +14,8 @@ from scraper_checkpoint import ScanCheckpoint, atomic_json, read_checkpoint, pro
 SOURCES = {'buscalibre':'poblar.py', 'mercadolibre':'scrapperMercadoLibre.py',
            'amazon':'scrapperAmazon.py', 'abebooks':'scrapperAbeBooks.py',
            'tobeiradeoza':'scrapperTobeiraDeOza.py', 'gandhi':'scrapperGandhi.py', 'libreroenandanzas':'scrapperLibreroEnAndanzas.py',
-           'valhalla':'scrapperValhalla.py', 'patricksrarebooks':'scrapperPatricks.py'}
+           'valhalla':'scrapperValhalla.py', 'patricksrarebooks':'scrapperPatricks.py',
+           'porrua':'scrapperPorrua.py'}
 SELLER_ONLY = {'barnesandnoble': 'scrapperBarnesNoble.py'}
 ACTIVE = {'queued', 'running', 'stopping'}
 

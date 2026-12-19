@@ -72,8 +72,15 @@ Los fallos de cuota conservan checkpoints/copia y aplican una espera de una hora
 
 Disponibles en los botones del panel vendedor, `POST /scrapers/gandhi`,
 `POST /scrapers/libreroenandanzas` y la ejecución colectiva `POST /scrapers/all`.
+
 Ambos admiten `?query=...`, cancelación y reanudación con los checkpoints comunes.
 Consultan hasta 15 fichas por búsqueda, sin navegador ni modelo de lenguaje.
+
+Porrúa está disponible con `POST /scrapers/porrua?query=Don%20Quijote` y también
+participa en `POST /scrapers/all`. Consulta el catálogo público de Porrúa,
+verifica que cada ficha sea un libro físico en existencia y suma $100 MXN de
+envío al costo de origen antes de aplicar el margen. El panel vendedor permite
+iniciarlo individualmente y ver su avance.
 
 Gandhi usa el catálogo público VTEX y revalida cada candidato en su ficha individual.
 Exige SKU físico `FI`, ISBN de libro y oferta de Gandhi disponible con cantidad

@@ -32,6 +32,16 @@ class PublicIndexTests(unittest.TestCase):
         self.assertEqual(publish_public_index(self.client, self.cache, force=True), 0)
         self.assertEqual(self.calls, initial)
         self.assertEqual(self.writes['manifest']['total'], 45)
+        self.assertEqual(self.writes['manifest']['sellerCount'], 0)
+
+    def test_unique_named_sellers_update_only_manifest(self):
+        publish_public_index(self.client, self.cache, force=True)
+        for identifier, seller in [('1', 'Librería Uno'), ('2', 'LIBRERIA UNO'),
+                                   ('3', 'No disponible'), ('4', 'Vendedor Dos')]:
+            self.cache.record(identifier, {'title': f'Libro {identifier}', 'author': 'Autora',
+                                           'price': 200, 'category': 'Literatura', 'sellerName': seller})
+        self.assertEqual(publish_public_index(self.client, self.cache, force=True), 1)
+        self.assertEqual(self.writes['manifest']['sellerCount'], 2)
 
     def test_price_update_changes_one_sort_bucket_and_manifest(self):
         publish_public_index(self.client, self.cache, force=True)

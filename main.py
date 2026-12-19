@@ -35,6 +35,7 @@ from scrappers.scrapperLibreroEnAndanzas import search_libreroenandanzas
 from international_shipping import router as shipping_router
 from scrappers.scrapperPatricks import search_patricks
 from scrappers.scrapperValhalla import search_valhalla
+from scrappers.scrapperPorrua import search_porrua
 from sales_router import SalesRouter
 from default_queries import DEFAULT_QUERIES
 from catalog_jobs import CatalogJobs
@@ -1049,6 +1050,7 @@ sales_router = SalesRouter(llm_provider, {
     "libreroenandanzas": search_libreroenandanzas,
     "valhalla": search_valhalla,
     "patricksrarebooks": search_patricks,
+    "porrua": search_porrua,
 }, persist_catalog_books, generate_catalog_images, get_pricing_config, extract_query_fallback, learned_business_context)
 
 

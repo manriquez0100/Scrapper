@@ -25,13 +25,24 @@ def collection_metadata(document):
     if source.startswith(('http://', 'https://')):
         source = urlsplit(source).hostname or ''
     source = re.sub(r'[^a-z]', '', source.lower())
-    source = next((key for key in ('abebooks', 'amazon', 'buscalibre', 'mercadolibre', 'tobeiradeoza', 'gandhi', 'libreroenandanzas', 'valhalla', 'patricksrarebooks', 'barnesandnoble')
+    source = next((key for key in ('abebooks', 'amazon', 'buscalibre', 'mercadolibre', 'tobeiradeoza', 'gandhi', 'porrua', 'libreroenandanzas', 'valhalla', 'patricksrarebooks', 'barnesandnoble')
                    if key in source), 'other')
     text = ' '.join(str(document.get(key) or '') for key in ('title', 'titulo', 'edition', 'edicion', 'format'))
     text = ''.join(c for c in unicodedata.normalize('NFD', text.lower()) if not unicodedata.combining(c))
     first = bool(re.search(r'\b(?:primera\s+edicion|first\s+edition|1[.ªaº°\s]*\s*edicion)\b', text))
     reprint = bool(re.search(r'\b(?:facsimil\w*|reprint\w*|reimpresion\w*|reproduccion\w*|not\s+(?:a\s+)?first\s+edition|no\s+(?:es\s+)?(?:una\s+)?primera\s+edicion|first\s+edition\s+library)\b', text))
     return {'source': source, 'firstEdition': first and not reprint}
+
+
+def seller_key(document):
+    """Stable identity for a named seller; unknown sellers are never invented."""
+    name = str(document.get('sellerName') or document.get('seller_name') or '').strip()
+    normalized = ''.join(c for c in unicodedata.normalize('NFKD', name.casefold())
+                         if not unicodedata.combining(c))
+    normalized = ' '.join(normalized.split())
+    if normalized in ('', 'no disponible', 'por confirmar', 'sin datos', 'desconocido', 'n/a'):
+        return ''
+    return normalized
 
 
 def public_price(document):
@@ -112,8 +123,12 @@ def publish_public_index(client, cache=None, force=False):
         with cache.connect() as local:
             rows = local.execute('SELECT id,title,search,category,document FROM books ORDER BY id').fetchall()
         entries = {}
+        sellers = set()
         for row in rows:
             document = json.loads(row[4])
+            seller = seller_key(document)
+            if seller:
+                sellers.add(seller)
             entries[row[0]] = {'title': row[1], 'text': row[2], 'category': row[3],
                               'price': public_price(document), **collection_metadata(document),
                               **public_bibliography(document),
@@ -140,7 +155,7 @@ def publish_public_index(client, cache=None, force=False):
                 revision = hashlib.sha256(content.encode()).hexdigest()[:24]
                 buckets.append((f'{prefix}_{revision}', group))
         buckets.sort(key=lambda item: item[0])
-        manifest = {'schemaVersion': 1, 'total': len(entries), 'buckets': [b[0] for b in buckets],
+        manifest = {'schemaVersion': 1, 'total': len(entries), 'sellerCount': len(sellers), 'buckets': [b[0] for b in buckets],
                     'categories': sorted({row[3] for row in rows})}
         revision = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
         collection = client.collection(os.getenv('FIREBASE_PUBLIC_INDEX_COLLECTION', 'catalog_public_index'))

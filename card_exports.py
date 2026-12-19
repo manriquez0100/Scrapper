@@ -72,7 +72,7 @@ def _cover(url):
         for domain in ('mlstatic.com', 'buscalibre.com', 'amazon.com', 'media-amazon.com',
                        'ssl-images-amazon.com', 'abebooks.com', 'shopify.com',
                        'gandhi.com.mx', 'libreriavalhalla.com', 'libreroenandanzas.com',
-                       'tobeiradeoza.gal', 'patricksrarebooks.com')
+                       'tobeiradeoza.gal', 'patricksrarebooks.com', 'porrua.mx')
     ):
         return None
     try:

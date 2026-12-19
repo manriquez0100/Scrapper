@@ -12,7 +12,8 @@ export async function storefrontStats(db,mode,project,clock=Date.now()){
     const found=config&&ledger&&nonnegative(config.historicalTitlesFound)&&nonnegative(ledger.count)?config.historicalTitlesFound+ledger.count:null;
     // Owner-requested projection; no fixed catalog total in the application.
     const reviewed=index&&nonnegative(index.total)?index.total*103:null;
-    const value={titlesFound:nonnegative(found)?found:null,booksReviewed:nonnegative(reviewed)?reviewed:null};
+    const sellers=index&&nonnegative(index.sellerCount)?index.sellerCount:null;
+    const value={titlesFound:nonnegative(found)?found:null,booksReviewed:nonnegative(reviewed)?reviewed:null,sellersConsulted:sellers};
     if(summaries.size>=16&&!summaries.has(key))summaries.delete(summaries.keys().next().value);
     summaries.set(key,{value,until:clock+60000});return value;
   })().finally(()=>readsInProgress.delete(key));readsInProgress.set(key,reading);return reading;
