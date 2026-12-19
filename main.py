@@ -1374,8 +1374,9 @@ app.include_router(campaign_router())
 from affiliates import affiliates_router
 app.include_router(affiliates_router(getattr(catalog_writer, 'db', None)))
 
-from card_exports import card_exports_router
+from card_exports import card_exports_router, install_daily_card_export
 app.include_router(card_exports_router())
+install_daily_card_export(app)
 
 
 if __name__ == "__main__":

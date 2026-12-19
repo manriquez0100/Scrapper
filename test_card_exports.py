@@ -1,13 +1,15 @@
 import io
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
-from card_exports import card_exports_router, save_card, export_recent_cards, MAX_BYTES
+from card_exports import card_exports_router, save_card, export_recent_cards, recent_queries, run_daily_export, MAX_BYTES
 
 
 class CardExportTests(unittest.TestCase):
@@ -81,6 +83,32 @@ class CardExportTests(unittest.TestCase):
         response = self.client.post('/catalog/cards/recent', json={'queries': ['libro']},
                                     headers={'origin': 'https://untrusted.test'})
         self.assertEqual(response.status_code, 403)
+
+    def test_daily_export_prefers_recent_events_and_runs_once_per_day(self):
+        report = {'activity': {'events': [
+            {'action': 'catalog_search', 'query': 'Libro reciente', 'at': '2026-12-18T12:00:00Z'},
+            {'action': 'catalog_search', 'query': 'Libro previo', 'at': '2026-12-17T12:00:00Z'},
+        ]}, 'searches': [
+            {'query': 'Libro frecuente', 'lastSearchedAt': '2026-12-16T12:00:00Z'},
+            {'query': 'LIBRO RECIENTE', 'lastSearchedAt': '2026-12-18T12:00:00Z'},
+        ]}
+        self.assertEqual(recent_queries(report), ['Libro reciente', 'Libro previo', 'Libro frecuente'])
+
+        async def fetcher():
+            return report
+
+        calls = []
+        def exporter(queries):
+            calls.append(queries)
+            return {'saved': ['card.png'], 'existing': [], 'skipped': [], 'directory': str(self.target)}
+
+        payment = SimpleNamespace(cloud_url='https://example.test', cloud_token='private')
+        first = asyncio.run(run_daily_export(payment, today='2026-12-18', fetcher=fetcher, exporter=exporter))
+        again = asyncio.run(run_daily_export(payment, today='2026-12-18', fetcher=fetcher, exporter=exporter))
+        self.assertEqual(first['saved'], 1)
+        self.assertIsNone(again)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.client.get('/catalog/cards/recent/status').json()['date'], '2026-12-18')
 
 
 if __name__ == '__main__':

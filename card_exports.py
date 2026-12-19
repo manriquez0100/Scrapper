@@ -2,6 +2,8 @@
 import io
 import asyncio
 import hashlib
+import json
+import logging
 import os
 import re
 import sys
@@ -10,11 +12,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 import requests
+
+logger = logging.getLogger(__name__)
+MEXICO_CITY = ZoneInfo('America/Mexico_City')
 
 MAX_BYTES = 5 * 1024 * 1024
 LOCAL_ORIGINS = {'http://localhost:5174', 'http://127.0.0.1:5174',
@@ -165,6 +172,97 @@ def export_recent_cards(queries, cache=None, cover_loader=None):
     return {'saved': saved, 'existing': existing, 'skipped': skipped, 'directory': str(folder)}
 
 
+def recent_queries(report):
+    """Prefer the newest customer events; aggregated searches fill gaps in the sample."""
+    events = sorted((row for row in (report.get('activity') or {}).get('events', [])
+                     if row.get('action') in ('catalog_search', 'deep_search_requested')),
+                    key=lambda row: row.get('at') or '', reverse=True)
+    aggregates = sorted(report.get('searches') or [],
+                        key=lambda row: row.get('lastSearchedAt') or '', reverse=True)
+    from catalog_cache import normalize
+    seen, queries = set(), []
+    for row in [*events, *aggregates]:
+        query = str(row.get('query') or '').strip()[:200]
+        key = normalize(query)
+        if key and key not in seen:
+            seen.add(key)
+            queries.append(query)
+            if len(queries) == 12:
+                break
+    return queries
+
+
+def daily_state_path():
+    return card_directory() / '.daily-export.json'
+
+
+def read_daily_state():
+    try:
+        return json.loads(daily_state_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_daily_state(data):
+    path = daily_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+    os.replace(temporary, path)
+
+
+async def run_daily_export(payments, *, today=None, fetcher=None, exporter=None):
+    today = today or datetime.now(MEXICO_CITY).date().isoformat()
+    if read_daily_state().get('date') == today:
+        return None
+    if not payments.cloud_url or not payments.cloud_token:
+        return None
+    if fetcher is None:
+        async def fetcher():
+            async with httpx.AsyncClient(timeout=35) as client:
+                response = await client.get(payments.cloud_url + '/admin/catalog/analytics',
+                    headers={'Authorization': 'Bearer ' + payments.cloud_token})
+                response.raise_for_status()
+                return response.json()
+    report = await fetcher()
+    queries = recent_queries(report)
+    if not queries:
+        return None
+    result = await asyncio.to_thread(exporter or export_recent_cards, queries)
+    status = {'date': today, 'completedAt': datetime.now(timezone.utc).isoformat(),
+              'queries': len(queries), 'saved': len(result['saved']),
+              'existing': len(result['existing']), 'skipped': len(result['skipped']),
+              'directory': result['directory']}
+    await asyncio.to_thread(write_daily_state, status)
+    return status
+
+
+def install_daily_card_export(app):
+    from contextlib import asynccontextmanager
+    previous = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(application):
+        async with previous(application):
+            async def loop():
+                while True:
+                    try:
+                        await run_daily_export(application.state.payments)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception('No se pudo completar la exportación diaria de tarjetas; se reintentará.')
+                    await asyncio.sleep(3600)
+            task = asyncio.create_task(loop())
+            try:
+                yield
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    app.router.lifespan_context = lifespan
+
+
 def card_directory():
     downloads = Path.home() / 'Downloads'
     if sys.platform == 'win32':
@@ -225,5 +323,11 @@ def card_exports_router():
         if origin and origin not in LOCAL_ORIGINS:
             raise HTTPException(403, 'Origen no autorizado para guardar tarjetas.')
         return await asyncio.to_thread(export_recent_cards, payload.queries)
+
+    @router.get('/recent/status')
+    async def recent_status(request: Request):
+        if not request.client or request.client.host not in ('127.0.0.1', '::1'):
+            raise HTTPException(403, 'El estado de tarjetas solo está disponible en esta PC.')
+        return await asyncio.to_thread(read_daily_state)
 
     return router
