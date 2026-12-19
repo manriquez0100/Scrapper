@@ -6,6 +6,14 @@ class DB{
   async get(path){return structuredClone(this.rows.get(path)||null);}
   write(path,data,condition,merge=false){return {path,data,condition,merge};}
   async call(_,body){
+    if(body.structuredAggregationQuery){
+      const query=body.structuredAggregationQuery.structuredQuery;
+      const filters=query.where.compositeFilter.filters;
+      const statuses=filters[0].fieldFilter.value.arrayValue.values.map(value=>value.stringValue);
+      const before=Date.parse(filters[1].fieldFilter.value.timestampValue);
+      const count=[...this.rows].filter(([path,row])=>path.startsWith(query.from[0].collectionId+'/')&&statuses.includes(row.status)&&Date.parse(row.createdAt)<before).length;
+      return [{result:{aggregateFields:{ahead:{integerValue:String(count)}}}}];
+    }
     for(const w of body.writes){const old=this.rows.get(w.path);if(w.condition?.exists===false&&old||w.condition?.updateTime&&old?._updateTime!==w.condition.updateTime)throw Object.assign(new Error('conflict'),{status:409});}
     for(const w of body.writes)this.rows.set(w.path,{...(w.merge?this.rows.get(w.path):{}),...structuredClone(w.data),_updateTime:String(++this.version)});
     this.commits++;
@@ -13,6 +21,25 @@ class DB{
 }
 const env={MP_MODE:'test',ADMIN_TOKEN:'search-fixture-secret'.repeat(3),STORE_URL:'https://shop.example.test',FIREBASE_PROJECT_ID:'fixture',ALLOWED_ORIGINS:'https://shop.example.test'};
 const id=()=>crypto.randomUUID();
+test('private queue status counts only earlier active requests',async()=>{
+  const db=new DB(),start=new Date('2026-12-19T12:00:00Z');
+  const first=await enqueueSearch(db,'a',{query:'Primer libro',attemptId:id()},env,start);
+  const second=await enqueueSearch(db,'b',{query:'Segundo libro',attemptId:id()},env,new Date(start.getTime()+1000));
+  const third=await enqueueSearch(db,'c',{query:'Tercer libro',attemptId:id()},env,new Date(start.getTime()+2000));
+  assert.equal((await searchStatus(db,third,'test')).queueAhead,2);
+  db.rows.get('test_search_queue/'+first.requestId).status='terminado';
+  assert.equal((await searchStatus(db,third,'test')).queueAhead,1);
+  db.rows.get('test_search_queue/'+second.requestId).status='en_proceso';
+  assert.equal((await searchStatus(db,third,'test')).queueAhead,1);
+  db.rows.get('test_search_queue/'+third.requestId).status='en_proceso';
+  assert.equal((await searchStatus(db,third,'test')).queueAhead,undefined);
+  const fourth=await enqueueSearch(db,'d',{query:'Cuarto libro',attemptId:id()},env,new Date(start.getTime()+3000));
+  const original=db.call.bind(db);
+  db.call=(path,body)=>body.structuredAggregationQuery?Promise.reject(new Error('Index building')):original(path,body);
+  const waiting=await searchStatus(db,fourth,'test');
+  assert.equal(waiting.status,'pendiente');
+  assert.equal(waiting.queueAhead,undefined);
+});
 test('push consent is tied to the private request and creates one completed-search notice',async()=>{
   const db=new DB(),requestId=id();
   const row=await enqueueSearch(db,'owner',{query:'Libro raro',attemptId:requestId},env);

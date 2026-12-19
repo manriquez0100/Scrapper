@@ -18,6 +18,19 @@ async function savedToken(env,row){
 function publicStatus(row){
   return Object.fromEntries(['requestId','query','status','progress','message','resultIds','reviewRequired','outcome','createdAt','updatedAt','contactRegistered','notificationStatus'].filter(key=>row[key]!==undefined).map(key=>[key,row[key]]));
 }
+async function requestsAhead(db,row,mode){
+  if(!['pendiente','iniciando'].includes(row.status))return null;
+  const createdAt=row.createdAt instanceof Date?row.createdAt.toISOString():String(row.createdAt||'');
+  if(!createdAt)return null;
+  const result=await db.call(':runAggregationQuery',{structuredAggregationQuery:{
+    structuredQuery:{from:[{collectionId:queuePrefix(mode)+'search_queue'}],where:{compositeFilter:{op:'AND',filters:[
+      {fieldFilter:{field:{fieldPath:'status'},op:'IN',value:{arrayValue:{values:active.map(stringValue=>({stringValue}))}}}},
+      {fieldFilter:{field:{fieldPath:'createdAt'},op:'LESS_THAN',value:{timestampValue:createdAt}}},
+    ]}}},aggregations:[{alias:'ahead',count:{}}],
+  }});
+  const count=Number(result?.find(item=>item.result)?.result?.aggregateFields?.ahead?.integerValue);
+  return Number.isSafeInteger(count)&&count>=0?count:null;
+}
 export async function enqueueSearch(db,owner,data,env,clock=new Date()){
   const query=typeof data?.query==='string'?data.query.trim().replace(/\s+/g,' '):'';
   if(query.length<3||query.length>200||/[\u0000-\u001f\u007f]/.test(query)||!uuid(data?.attemptId))throw new PublicError('Escribe un título de entre 3 y 200 caracteres.');
@@ -46,7 +59,13 @@ async function authorize(db,data,mode){
   if(!row||await digest(data.token)!==row.statusTokenHash)throw new PublicError('El enlace de seguimiento no es válido.',404);
   return row;
 }
-export async function searchStatus(db,data,mode){return publicStatus(await authorize(db,data,mode));}
+export async function searchStatus(db,data,mode){
+  const row=await authorize(db,data,mode),status=publicStatus(row);
+  if(['pendiente','iniciando'].includes(row.status)){
+    try{status.queueAhead=await requestsAhead(db,row,mode);}catch{/* If the index is building, keep the request readable. */}
+  }
+  return status;
+}
 export async function searchPush(db,data,mode,clock=new Date()){
   const row=await authorize(db,data,mode);
   const token=typeof data.pushToken==='string'?data.pushToken:'';
