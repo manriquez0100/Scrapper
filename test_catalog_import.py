@@ -44,6 +44,7 @@ class ProductImportsTests(unittest.TestCase):
         self.persist.assert_called_once()
         saved=self.persist.call_args.args[0][0]
         self.assertEqual(saved['total_cost_mxn'],550.50)
+        self.assertTrue(saved['price_includes_shipping'])
         self.assertEqual(saved['price_original'],'$ 500.50')
         self.assertEqual(saved['source'],'mercadolibre')
         self.assertTrue(saved['price_manually_set'])
@@ -98,9 +99,16 @@ class ProductImportsTests(unittest.TestCase):
         result=preview_product(HTML+'<table><tr><th>Tapa del libro</th><td>Blanda</td></tr></table>',URL,150)
         self.assertEqual(result['mode'],'automatic')
         self.assertEqual(result['book']['cost'],500.50)
-        self.assertEqual(result['book']['price'],649)
+        self.assertEqual(result['book']['shipping'],100)
+        self.assertEqual(result['book']['price'],749)
         self.assertEqual(result['book']['format'],'Blanda')
         self.assertIsNone(preview_product('<h1>Cargando</h1>',URL,150))
+
+    def test_free_shipping_on_this_product_keeps_the_original_price(self):
+        html=HTML+'<div class="ui-pdp-shipping__container">Envío gratis. Llega mañana.</div>'
+        result=preview_product(html,URL,150)
+        self.assertEqual(result['book']['shipping'],0)
+        self.assertEqual(result['book']['price'],649)
 
     def test_waiting_verification_is_pending_and_can_be_cancelled(self):
         def wait(url,margin,cancelled,progress):

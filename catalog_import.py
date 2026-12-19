@@ -17,6 +17,7 @@ from product_images import marketplace_images
 from catalog_formats import digital_reason, product_format
 from catalog_pricing import marketing_price, RULE_VERSION
 from mercadolibre import extraer_desde_html
+from mercadolibre_shipping import delivery_from_product, shipping_allowance
 from scraper_checkpoint import atomic_json, read_checkpoint
 
 HOSTS = {'www.mercadolibre.com.mx', 'mercadolibre.com.mx', 'articulo.mercadolibre.com.mx'}
@@ -54,15 +55,17 @@ def preview_product(html, url, margin):
                 value=re.sub(r'[^0-9]','',fraction.get_text())
                 if value:cost=float(value)+(float(re.sub(r'[^0-9]','',cents.get_text()) or '0')/100 if cents else 0)
     if not data.get('nombre') or not cost or data.get('moneda','MXN')!='MXN':return None
+    delivery, free_shipping = delivery_from_product(html, data.get('envio',''))
+    shipping = shipping_allowance(free_shipping)
     images=marketplace_images([data.get('url_imagen',''),data.get('image_urls',[])],url)[:20]
     book={'actual_photo':False,'url':url,'title':data.get('nombre','')[:500],
           'author':details.get('autor',data.get('autor',''))[:250],
           'editorial':details.get('editorial del libro',details.get('editorial',data.get('editorial','')))[:250],
           'format':fmt or 'Libro físico','description':data.get('descripcion','')[:15000],
-          'delivery_estimate':data.get('envio',''),'condition':data.get('condicion',''),
-          'cost':cost,'shipping':0,'margin':margin,'price':marketing_price(cost+margin,cost),
+          'delivery_estimate':delivery,'condition':data.get('condicion',''),
+          'cost':cost,'shipping':shipping,'margin':margin,'price':marketing_price(cost+shipping+margin,cost+shipping),
           'image_url':images[0] if images else '', 'image_urls':images}
-    return {'mode':'automatic','book':book,'warnings':['Revisa el costo total del proveedor, envío y disponibilidad antes de guardar.']}
+    return {'mode':'automatic','book':book,'warnings':['El precio propuesto incluye $100 de envío si la ficha no indica envío gratis. Revisa el costo real y la disponibilidad antes de guardar.']}
 
 
 class PreviewInput(BaseModel):
@@ -260,6 +263,7 @@ def import_router(persist, folder=None, margin_provider=lambda:150, reader=None)
             payload={**book,'source':'mercadolibre','url':product_url(preview['book']['url']),
                 'currency':'MXN','availability':True,'stock':1,'source_price':book['cost'],'source_currency':'MXN',
                 'total_cost_mxn':cost,'shipping_cost_mxn':book['shipping'],'markup_mxn':book['margin'],
+                'price_includes_shipping':True,'shipping_notes':'Envío a domicilio incluido en el precio publicado.',
                 'price_original':f"$ {book['cost']:,.2f}",'image_url':images[0] if images else '',
                 'image_urls':images,'pricingRuleVersion':RULE_VERSION,'priceBeforeMarketing':book['price'],
                 'price_manually_set':True}

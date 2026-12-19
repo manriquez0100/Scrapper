@@ -38,6 +38,7 @@ from scraper_checkpoint import ScanCheckpoint, pending_book_urls, skip_book_url
 from catalog_formats import digital_reason, product_format
 from firestore_catalog import catalog_writer, persist_catalog_books
 from mercadolibre_pacing import MercadoLibrePacing, MercadoLibreVerificationRequired
+from mercadolibre_shipping import delivery_from_product, shipping_allowance
 
 
 MERCADOLIBRE_HOME = "https://www.mercadolibre.com.mx/"
@@ -184,28 +185,9 @@ def _pages_from_text(text: str) -> str:
     return "No disponible"
 
 
-def _delivery_from_page(driver, fallback: str) -> str:
-    """Lee el bloque de envío de la ficha, evitando texto de recomendaciones."""
-    selectors = (
-        ".ui-pdp-shipping__container",
-        ".ui-pdp-shipping",
-        "[data-testid*='shipping']",
-        "[class*='shipping']",
-    )
-    for selector in selectors:
-        try:
-            for element in driver.find_elements(By.CSS_SELECTOR, selector):
-                text = " ".join(element.text.split())
-                if 5 <= len(text) <= 180 and any(word in text.lower() for word in ("llega", "envío", "envio", "entrega")):
-                    return text
-        except Exception:
-            continue
-    fallback = " ".join(fallback.split())
-    # The generic HTML parser can merge the shipping copy with suggested
-    # products; an absent value is safer than showing another book's shipping.
-    if len(fallback) > 180 or fallback.count("$") > 1:
-        return "No disponible"
-    return fallback or "No disponible"
+def _delivery_from_page(html: str, fallback: str) -> tuple[str, bool]:
+    """Read only this product's delivery block; unrelated offers cannot imply free shipping."""
+    return delivery_from_product(html, fallback)
 
 
 def _seller_from_page(driver) -> Dict[str, str]:
@@ -279,28 +261,33 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
         if _detectar_captcha_o_login(driver):
             raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA al abrir una publicación.')
 
-        data = extraer_desde_html(driver.page_source, driver.current_url)
+        page_html = driver.page_source
+        data = extraer_desde_html(page_html, driver.current_url)
         title = " ".join(data.get("nombre", "").split())
         if not title:
             return None
-        offered_format = product_format(driver.page_source, "mercadolibre")
+        offered_format = product_format(page_html, "mercadolibre")
         if digital_reason({"url": driver.current_url, "title": title, "format": offered_format}):
             skip_book_url(url, "Libro digital excluido del catálogo.")
             return None
         cost = _parse_price(data.get("precio"))
-        final_price = _sale_price(cost, margin) if cost else 0.0
+        delivery, free_shipping = _delivery_from_page(page_html, data.get("envio", ""))
+        shipping = shipping_allowance(free_shipping)
+        total_cost = cost + shipping if cost else 0.0
+        final_price = _sale_price(total_cost, margin) if cost else 0.0
         body_text = driver.find_element(By.TAG_NAME, "body").text
         pages = _pages_from_text(body_text)
         if pages == "No disponible":
             pages = _pages_from_text(data.get("descripcion", ""))
-        delivery = _delivery_from_page(driver, data.get("envio", ""))
         seller = _seller_from_page(driver)
         return {
             "title": title, "format": offered_format or "No disponible",
             "author": data.get("autor", "No disponible"),
             "price": final_price if final_price else "No disponible",
             "source_price": cost, "source_currency": "MXN",
-            "total_cost_mxn": cost, "markup_mxn": max(margin, 0),
+            "total_cost_mxn": total_cost, "shipping_cost_mxn": shipping,
+            "price_includes_shipping": True, "markup_mxn": max(margin, 0),
+            "shipping_notes": "Envío a domicilio incluido en el precio publicado.",
             "price_original": f"$ {cost:,.0f}" if cost else "No disponible",
             "currency": data.get("moneda", "MXN") or "MXN",
             "availability": bool(cost),
