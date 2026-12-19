@@ -43,6 +43,20 @@ class PublicIndexTests(unittest.TestCase):
         self.assertEqual(publish_public_index(self.client, self.cache, force=True), 1)
         self.assertEqual(self.writes['manifest']['sellerCount'], 2)
 
+    def test_available_titles_dedupe_while_excluding_unconfirmed_stock(self):
+        for key, title, extra in [
+            ('a', 'La memoria', {'stock': 3}),
+            ('b', 'LA MEMORIA!', {'stock': '1'}),
+            ('c', 'Sin stock', {'stock': 0}),
+            ('d', 'Sin dato', {}),
+            ('e', 'No comprable', {'stock': 5, 'availability': False}),
+            ('f', 'Solo cotizar', {'stock': 5, 'quoteOnly': True}),
+            ('g', 'Otro libro', {'stock': 1}),
+        ]:
+            self.cache.record(key, {'title': title, 'price': 200, **extra})
+        publish_public_index(self.client, self.cache, force=True)
+        self.assertEqual(self.writes['manifest']['availableTitleCount'], 2)
+        self.assertEqual(self.writes['manifest']['total'], 52)
     def test_price_update_changes_one_sort_bucket_and_manifest(self):
         publish_public_index(self.client, self.cache, force=True)
         self.cache.record('1', {'title': 'Libro 1', 'author': 'Autora', 'price': 350, 'category': 'Literatura'})

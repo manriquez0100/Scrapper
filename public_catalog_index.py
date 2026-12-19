@@ -45,6 +45,24 @@ def seller_key(document):
     return normalized
 
 
+def available_title_key(title, document):
+    """Only titles with explicitly confirmed stock; do not count quote-only placeholders."""
+    if document.get('availability') is False or document.get('quoteOnly'):
+        return ''
+    stock = document.get('stock')
+    if isinstance(stock, bool):
+        return ''
+    try:
+        quantity = float(stock)
+    except (ValueError, TypeError):
+        return ''
+    if not math.isfinite(quantity) or quantity <= 0:
+        return ''
+    text = unicodedata.normalize('NFKD', title.casefold())
+    text = ''.join(c for c in text if not unicodedata.combining(c))
+    return ' '.join(re.findall(r'\w+', text))
+
+
 def public_price(document):
     """Match legacy numeric/string prices in the storefront; never publish costs."""
     for field in ('price', 'precio'):
@@ -124,8 +142,12 @@ def publish_public_index(client, cache=None, force=False):
             rows = local.execute('SELECT id,title,search,category,document FROM books ORDER BY id').fetchall()
         entries = {}
         sellers = set()
+        available_titles = set()
         for row in rows:
             document = json.loads(row[4])
+            available = available_title_key(row[1], document)
+            if available:
+                available_titles.add(available)
             seller = seller_key(document)
             if seller:
                 sellers.add(seller)
@@ -155,7 +177,7 @@ def publish_public_index(client, cache=None, force=False):
                 revision = hashlib.sha256(content.encode()).hexdigest()[:24]
                 buckets.append((f'{prefix}_{revision}', group))
         buckets.sort(key=lambda item: item[0])
-        manifest = {'schemaVersion': 1, 'total': len(entries), 'sellerCount': len(sellers), 'buckets': [b[0] for b in buckets],
+        manifest = {'schemaVersion': 1, 'total': len(entries), 'sellerCount': len(sellers), 'availableTitleCount': len(available_titles), 'buckets': [b[0] for b in buckets],
                     'categories': sorted({row[3] for row in rows})}
         revision = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
         collection = client.collection(os.getenv('FIREBASE_PUBLIC_INDEX_COLLECTION', 'catalog_public_index'))
