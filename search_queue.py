@@ -1,9 +1,10 @@
-"""Version 2 queue: independent requests, FIFO among runnable work and durable notices.
+"""Version 2 queue: independent requests, LIFO among runnable work and durable notices.
 
 The test namespace is the default on this feature branch. No WhatsApp is sent here:
 the outbox is reviewed in the seller panel and acknowledged after manual sending.
 """
 import asyncio
+import unicodedata
 from datetime import datetime, timezone, timedelta
 import logging
 import os
@@ -18,6 +19,17 @@ from catalog_formats import digital_reason
 
 logger = logging.getLogger(__name__)
 FINAL = ('terminado', 'revision', 'error', 'cancelado')
+
+def normalized_query(value):
+    plain = unicodedata.normalize('NFD', str(value or ''))
+    return ' '.join(''.join(char for char in plain if not unicodedata.combining(char)).casefold().split())
+
+def created_at(row):
+    value = row.get('createdAt')
+    if isinstance(value, str):
+        try: value = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError: return None
+    return value.astimezone(timezone.utc) if isinstance(value, datetime) and value.tzinfo else value.replace(tzinfo=timezone.utc) if isinstance(value, datetime) else None
 
 def prefix():
     return '' if os.getenv('SEARCH_QUEUE_MODE', 'test') == 'live' else 'test_'
@@ -209,12 +221,55 @@ class SearchQueueWorker(DeepSearchWorker):
             await self.write(identifier, row, status='revision', reviewRequired=True, outcome='review', message='La librería revisará esta búsqueda antes de confirmar el resultado.')
         finally: self.current = None
 
+    def shared_search(self, row, rows):
+        """Reuse one recent search for identical titles, including its live progress."""
+        when = created_at(row)
+        if when is None: return None
+        matches = [other for other in rows if other.get('requestId') != row.get('requestId')
+            and normalized_query(other.get('query')) == normalized_query(row.get('query'))
+            and other.get('status') in (*ACTIVE, 'terminado')
+            and (other_when := created_at(other)) is not None
+            and abs((when - other_when).total_seconds()) <= 86400]
+        if not matches: return None
+        # A completed search wins. Otherwise the request already furthest along
+        # does the work; ties keep the earliest request as the shared worker.
+        candidates = [row, *matches]
+        donor = max(candidates, key=lambda other: (
+            other.get('status') == 'terminado',
+            len(other.get('sources') or []),
+            -created_at(other).timestamp()))
+        return donor if donor.get('requestId') != row.get('requestId') else None
+
+    async def copy_shared_progress(self, row, donor):
+        status = donor.get('status')
+        terminal = status == 'terminado'
+        fields = {key: donor[key] for key in (
+            'progress', 'sources', 'failures', 'resultIds', 'candidateIds',
+            'reviewRequired', 'resultLookupFailed', 'outcome', 'message') if key in donor}
+        fields['status'] = status if terminal else 'en_proceso' if status == 'en_proceso' else 'pendiente'
+        if not terminal and all(row.get(key) == value for key, value in fields.items()): return False
+        claimed = await asyncio.to_thread(self.store.claim, row['id'], self.worker_id)
+        if not claimed: return False
+        with self.lock: self.rows[row['id']] = {**row, **claimed}
+        await self.write(row['id'], self.row(row['id']), **fields)
+        return True
+
     async def run_once(self):
-        with self.lock: rows = list(self.rows.values())
-        rows.sort(key=lambda r: str(r.get('createdAt', '')))
+        with self.lock: rows = list(self.rows.values()); history = list(self.history.values())
+        rows.sort(key=lambda r: (str(r.get('createdAt', '')), str(r.get('requestId', r.get('id', '')))), reverse=True)
         if self.event: self.event.clear()
+        # Reconcile completed and running copies before starting another title.
+        # Otherwise a newer, unrelated job can leave an already answered copy
+        # displaying "En espera" for hours.
         for row in rows:
-            if row.get('status') not in ACTIVE or not (row.get('cancelRequested') or self.ready(row)): continue
+            if row.get('status') not in ACTIVE or row.get('cancelRequested'): continue
+            donor = self.shared_search(row, [*rows, *history])
+            if donor and await self.copy_shared_progress(row, donor): return True
+        for row in rows:
+            if row.get('status') not in ACTIVE: continue
+            if not row.get('cancelRequested'):
+                if self.shared_search(row, [*rows, *history]): continue
+            if not (row.get('cancelRequested') or self.ready(row)): continue
             claimed = await asyncio.to_thread(self.store.claim, row['id'], self.worker_id)
             if claimed:
                 with self.lock: self.rows[row['id']] = {**row, **claimed}

@@ -75,15 +75,48 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.rows[notices[0]]['status'],'avisado')
         self.assertTrue(all(env['FIREBASE_CATALOG_COLLECTION']=='test_books' for _,_,env in self.jobs.started))
 
-    async def test_fifo_skips_only_the_oldest_request_that_cannot_advance(self):
-        self.worker.rows['r1']['sources']=[kind for kind in SOURCES if kind!='amazon']
-        self.db.rows['test_search_queue/r1']['sources']=self.worker.rows['r1']['sources']
-        self.jobs.jobs['manual']={'id':'manual','kind':'amazon','status':'running'}
+    async def test_lifo_starts_the_newest_runnable_request(self):
         row={**self.row,'id':'r2','requestId':'r2','query':'Otro libro','createdAt':utcnow()}
         self.worker.rows['r2']=row;self.db.rows['test_search_queue/r2']=row.copy()
         await self.worker.run_once()
         self.assertEqual(self.jobs.started[0][1],'Otro libro')
+
+    async def test_lifo_skips_newest_request_when_its_remaining_source_is_busy(self):
+        self.worker.rows['r1']['sources']=[kind for kind in SOURCES if kind!='buscalibre']
+        self.db.rows['test_search_queue/r1']['sources']=self.worker.rows['r1']['sources']
+        self.jobs.jobs['manual']={'id':'manual','kind':'amazon','status':'running'}
+        row={**self.row,'id':'r2','requestId':'r2','query':'Otro libro','createdAt':utcnow(),
+             'sources':[kind for kind in SOURCES if kind!='amazon']}
+        self.worker.rows['r2']=row;self.db.rows['test_search_queue/r2']=row.copy()
+        await self.worker.run_once()
+        self.assertEqual(self.jobs.started[0][1],'Libro raro')
         self.assertEqual(self.jobs.jobs['manual']['status'],'running')
+
+    async def test_identical_request_reuses_completed_result_without_new_scraper(self):
+        donor={**self.row,'id':'older','requestId':'older','ownerId':'other-owner',
+               'createdAt':self.created-timedelta(minutes=1),'status':'terminado',
+               'progress':100,'sources':list(SOURCES),'resultIds':['book1'],
+               'candidateIds':['book1'],'outcome':'found','message':'Encontramos el libro.'}
+        self.worker.history['older']=donor
+        newer={**self.row,'id':'newer','requestId':'newer','query':'Otro título','createdAt':utcnow()}
+        self.worker.rows['newer']=newer;self.db.rows['test_search_queue/newer']=newer.copy()
+        self.assertTrue(await self.worker.run_once())
+        saved=self.db.rows['test_search_queue/r1']
+        self.assertEqual((saved['status'],saved['progress'],saved['resultIds']),('terminado',100,['book1']))
+        self.assertEqual(self.jobs.started,[])
+        self.assertIn('test_search_queue_notices/r1_results',self.db.rows)
+
+    async def test_identical_request_shows_running_progress_and_only_one_scrapes(self):
+        donor={**self.row,'id':'older','requestId':'older','ownerId':'other-owner',
+               'createdAt':self.created-timedelta(minutes=1),'status':'en_proceso',
+               'progress':20,'sources':list(SOURCES)[:2],'resultIds':['book1']}
+        self.worker.rows['older']=donor;self.db.rows['test_search_queue/older']=donor.copy()
+        self.assertTrue(await self.worker.run_once())
+        saved=self.db.rows['test_search_queue/r1']
+        self.assertEqual((saved['status'],saved['progress'],saved['resultIds']),('en_proceso',20,['book1']))
+        self.assertEqual(self.jobs.started,[])
+        self.assertTrue(await self.worker.run_once())
+        self.assertEqual(self.jobs.started[0][1],'Libro raro')
 
     async def test_failures_and_uncertain_books_require_review_and_do_not_notify_as_not_found(self):
         first=next(iter(SOURCES));self.worker.rows['r1']['sources']=[kind for kind in SOURCES if kind!=first]
