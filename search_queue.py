@@ -1,4 +1,4 @@
-"""Version 2 queue: independent requests, LIFO among runnable work and durable notices.
+"""Version 2 queue: independent requests, FIFO among runnable work and durable notices.
 
 The test namespace is the default on this feature branch. No WhatsApp is sent here:
 the outbox is reviewed in the seller panel and acknowledged after manual sending.
@@ -256,7 +256,8 @@ class SearchQueueWorker(DeepSearchWorker):
 
     async def run_once(self):
         with self.lock: rows = list(self.rows.values()); history = list(self.history.values())
-        rows.sort(key=lambda r: (str(r.get('createdAt', '')), str(r.get('requestId', r.get('id', '')))), reverse=True)
+        rows.sort(key=lambda r: (created_at(r) or datetime.max.replace(tzinfo=timezone.utc),
+                                 str(r.get('requestId', r.get('id', '')))))
         if self.event: self.event.clear()
         # Reconcile completed and running copies before starting another title.
         # Otherwise a newer, unrelated job can leave an already answered copy

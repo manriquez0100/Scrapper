@@ -8,7 +8,7 @@ def configure(mode='test', apply=False):
     collection = namespace + 'search_queue'
     settings = namespace + 'storefront_metrics/public'
     seed = json.loads(Path(__file__).with_name('storefront-metrics.seed.example.json').read_text(encoding='utf-8'))
-    print(f'Modo: {mode}; configuración: {settings}; cola LIFO: {collection}.')
+    print(f'Modo: {mode}; configuración: {settings}; cola FIFO: {collection}.')
     if not apply:
         print('Sin cambios en Firebase. Usa --apply después de revisar el modo elegido.')
         return
@@ -17,7 +17,7 @@ def configure(mode='test', apply=False):
     if not writer.enabled: raise RuntimeError('Firestore no está disponible.')
     ref = writer.db.document(settings)
     if not ref.get(timeout=20).exists: ref.create(seed)
-    print('La cola procesa primero las solicitudes más recientes (LIFO). La posición pública usa un índice compuesto de status y createdAt.')
+    print('La cola procesa primero las solicitudes más antiguas (FIFO). La posición pública cuenta las solicitudes activas anteriores.')
     print('Configuración preparada. No se modificaron reglas, credenciales ni documentos de pedidos.')
 
 if __name__ == '__main__':

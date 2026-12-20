@@ -22,20 +22,21 @@ class DB{
 }
 const env={MP_MODE:'test',ADMIN_TOKEN:'search-fixture-secret'.repeat(3),STORE_URL:'https://shop.example.test',FIREBASE_PROJECT_ID:'fixture',ALLOWED_ORIGINS:'https://shop.example.test'};
 const id=()=>crypto.randomUUID();
-test('private LIFO status counts only newer active requests',async()=>{
+test('private FIFO status counts only older active requests',async()=>{
   const db=new DB(),start=new Date('2026-12-19T12:00:00Z');
   const first=await enqueueSearch(db,'a',{query:'Primer libro',attemptId:id()},env,start);
   const second=await enqueueSearch(db,'b',{query:'Segundo libro',attemptId:id()},env,new Date(start.getTime()+1000));
   const third=await enqueueSearch(db,'c',{query:'Tercer libro',attemptId:id()},env,new Date(start.getTime()+2000));
-  assert.equal((await searchStatus(db,first,'test')).queueAhead,2);
-  assert.equal((await searchStatus(db,third,'test')).queueAhead,0);
-  db.rows.get('test_search_queue/'+third.requestId).status='terminado';
-  assert.equal((await searchStatus(db,first,'test')).queueAhead,1);
+  assert.equal((await searchStatus(db,first,'test')).queueAhead,0);
+  assert.equal((await searchStatus(db,third,'test')).queueAhead,2);
+  db.rows.get('test_search_queue/'+first.requestId).status='terminado';
+  assert.equal((await searchStatus(db,third,'test')).queueAhead,1);
   db.rows.get('test_search_queue/'+second.requestId).status='en_proceso';
-  assert.equal((await searchStatus(db,first,'test')).queueAhead,1);
-  db.rows.get('test_search_queue/'+first.requestId).status='en_proceso';
-  assert.equal((await searchStatus(db,first,'test')).queueAhead,undefined);
+  assert.equal((await searchStatus(db,third,'test')).queueAhead,1);
   const fourth=await enqueueSearch(db,'d',{query:'Cuarto libro',attemptId:id()},env,new Date(start.getTime()+3000));
+  assert.equal((await searchStatus(db,third,'test')).queueAhead,1,'una solicitud nueva no retrasa a las anteriores');
+  db.rows.get('test_search_queue/'+third.requestId).status='en_proceso';
+  assert.equal((await searchStatus(db,third,'test')).queueAhead,undefined);
   const original=db.call.bind(db);
   db.call=(path,body)=>body.structuredAggregationQuery?Promise.reject(new Error('Index building')):original(path,body);
   const waiting=await searchStatus(db,fourth,'test');

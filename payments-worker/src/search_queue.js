@@ -25,7 +25,7 @@ async function requestsAhead(db,row,mode){
   const result=await db.call(':runAggregationQuery',{structuredAggregationQuery:{
     structuredQuery:{from:[{collectionId:queuePrefix(mode)+'search_queue'}],where:{compositeFilter:{op:'AND',filters:[
       {fieldFilter:{field:{fieldPath:'status'},op:'IN',value:{arrayValue:{values:active.map(stringValue=>({stringValue}))}}}},
-      {fieldFilter:{field:{fieldPath:'createdAt'},op:'GREATER_THAN',value:{timestampValue:createdAt}}},
+      {fieldFilter:{field:{fieldPath:'createdAt'},op:'LESS_THAN',value:{timestampValue:createdAt}}},
     ]}}},aggregations:[{alias:'ahead',count:{}}],
   }});
   const count=Number(result?.find(item=>item.result)?.result?.aggregateFields?.ahead?.integerValue);

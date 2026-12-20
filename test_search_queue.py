@@ -75,22 +75,30 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.rows[notices[0]]['status'],'avisado')
         self.assertTrue(all(env['FIREBASE_CATALOG_COLLECTION']=='test_books' for _,_,env in self.jobs.started))
 
-    async def test_lifo_starts_the_newest_runnable_request(self):
+    async def test_fifo_starts_the_oldest_runnable_request(self):
         row={**self.row,'id':'r2','requestId':'r2','query':'Otro libro','createdAt':utcnow()}
         self.worker.rows['r2']=row;self.db.rows['test_search_queue/r2']=row.copy()
         await self.worker.run_once()
-        self.assertEqual(self.jobs.started[0][1],'Otro libro')
+        self.assertEqual(self.jobs.started[0][1],'Libro raro')
 
-    async def test_lifo_skips_newest_request_when_its_remaining_source_is_busy(self):
+    async def test_fifo_skips_oldest_request_when_its_remaining_source_is_busy(self):
         self.worker.rows['r1']['sources']=[kind for kind in SOURCES if kind!='buscalibre']
         self.db.rows['test_search_queue/r1']['sources']=self.worker.rows['r1']['sources']
-        self.jobs.jobs['manual']={'id':'manual','kind':'amazon','status':'running'}
+        self.jobs.jobs['manual']={'id':'manual','kind':'buscalibre','status':'running'}
         row={**self.row,'id':'r2','requestId':'r2','query':'Otro libro','createdAt':utcnow(),
              'sources':[kind for kind in SOURCES if kind!='amazon']}
         self.worker.rows['r2']=row;self.db.rows['test_search_queue/r2']=row.copy()
         await self.worker.run_once()
-        self.assertEqual(self.jobs.started[0][1],'Libro raro')
+        self.assertEqual(self.jobs.started[0][1],'Otro libro')
         self.assertEqual(self.jobs.jobs['manual']['status'],'running')
+
+    async def test_fifo_order_survives_worker_restart(self):
+        row={**self.row,'id':'r2','requestId':'r2','query':'Otro libro','createdAt':utcnow()}
+        self.db.rows['test_search_queue/r2']=row.copy()
+        restarted=self.make_worker()
+        restarted.rows={'r2':row.copy(),'r1':self.row.copy()}
+        await restarted.run_once()
+        self.assertEqual(self.jobs.started[0][1],'Libro raro')
 
     async def test_identical_request_reuses_completed_result_without_new_scraper(self):
         donor={**self.row,'id':'older','requestId':'older','ownerId':'other-owner',
