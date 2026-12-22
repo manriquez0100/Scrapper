@@ -214,6 +214,20 @@ def _book_id_from_book(book: Dict[str, Any]) -> str:
     return catalog_document_id(book)
 
 
+def listing_id_for_title(existing, incoming):
+    """Keep legacy shared links stable when Gandhi and another provider have the same title."""
+    root_id = catalog_document_id(incoming)
+    if not existing or 'gandhi' not in (existing.get('source'), incoming.get('source')):
+        return root_id
+    if existing.get('source') == incoming.get('source'):
+        if existing.get('url') == incoming.get('url') or (
+            existing.get('isbn') and existing.get('isbn') == incoming.get('isbn')
+        ):
+            return root_id
+    identity = (incoming.get('url') or incoming.get('isbn') or root_id).split('#')[0].split('?')[0].rstrip('/')
+    return hashlib.sha256(f"listing:{incoming['source']}:{identity}".encode()).hexdigest()[:24]
+
+
 _recent_saves = OrderedDict()
 _recent_saves_lock = threading.RLock()
 
@@ -223,7 +237,7 @@ def _stable(document):
             if key not in ('updatedAt', 'date', 'exchangeRateDate')}
 
 
-def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) -> int:
+def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str, *, saved_ids=None) -> int:
     """Save all found books supporting price comparison.
     
     Same title from different sources/prices will be stored in the same 
@@ -244,6 +258,12 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
     def upsert(transaction, doc_ref, catalog_book, photo_reviewed):
         snapshot = doc_ref.get(transaction=transaction)
         existing = snapshot.to_dict() if snapshot.exists else {}
+        resolved_id = listing_id_for_title(existing, catalog_book)
+        if resolved_id != catalog_book['id']:
+            doc_ref = db.collection(collection_name).document(resolved_id)
+            catalog_book = {**catalog_book, 'id': resolved_id}
+            snapshot = doc_ref.get(transaction=transaction)
+            existing = snapshot.to_dict() if snapshot.exists else {}
         prices = list(existing.get("priceHistory") or [])
         previous_offer = next((p for p in prices if p.get('url') == catalog_book['url'] and p.get('source') == catalog_book['source']), {})
         if not previous_offer and existing.get('url') == catalog_book['url'] and existing.get('source') == catalog_book['source']:
@@ -336,13 +356,17 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str) ->
         with _recent_saves_lock:
             recent = _recent_saves.get(cache_key)
             if recent and time.monotonic() - recent[0] < 300:
-                get_catalog_cache().record(book_id, recent[1])
+                resolved_id = recent[1].get('id') or book_id
+                get_catalog_cache().record(resolved_id, recent[1])
+                if saved_ids is not None: saved_ids.append(resolved_id)
                 cached_count += 1
                 saved_count += 1
                 continue
             doc_ref = db.collection(collection_name).document(book_id)
             document, written = upsert(db.transaction(), doc_ref, catalog_book, 'actual_photo' in book)
-            get_catalog_cache().record(book_id, document)
+            resolved_id = document.get('id') or book_id
+            get_catalog_cache().record(resolved_id, document)
+            if saved_ids is not None: saved_ids.append(resolved_id)
             # Invalidate other fingerprints of this title after any transaction:
             # A -> B -> A must not mistake the last A for an already saved value.
             for key in [k for k in _recent_saves if k[:3] == cache_key[:3]]:

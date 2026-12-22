@@ -269,10 +269,11 @@ def import_router(persist, folder=None, margin_provider=lambda:150, reader=None)
                 'price_manually_set':True}
             from firestore_catalog import catalog_document_id
             identifier=catalog_document_id(payload)
-            try:count=persist([payload],book['title'])
+            saved_ids = []
+            try:count=persist([payload],book['title'],saved_ids=saved_ids)
             except Exception as error:raise HTTPException(503,'No se pudo guardar o publicar la ficha. Reintenta esta misma revisión para completar el proceso sin duplicarla.') from error
             if not count:raise HTTPException(422,'La ficha no se guardó; revisa el formato y los datos.')
-            result={'status':'saved','id':identifier,'title':book['title'],'price':book['price']}
+            result={'status':'saved','id':saved_ids[0] if saved_ids else identifier,'title':book['title'],'price':book['price']}
             atomic_json(path,{**preview,'book':{**preview['book'],**book},'status':'saved','result':result})
             return result
 

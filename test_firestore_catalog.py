@@ -180,6 +180,27 @@ class FirestoreCatalogTests(unittest.TestCase):
         self.assertEqual(len(document.calls), 2)
         self.assertEqual(document.data['source'], 'mercadolibre')
 
+    def test_gandhi_and_abebooks_preserve_distinct_payment_links_in_either_order(self):
+        gandhi = dict(self.book, title='LA DIVINA COMEDIA', source='gandhi', price=289,
+                      isbn='9786078538348', url='https://www.gandhi.com.mx/la-divina-comedia-9786078538348/p')
+        abe = dict(gandhi, source='abebooks', price=589, isbn='9788497945882',
+                   url='https://www.abebooks.com/DIVINA-COMEDIA/32222815321/bd')
+        for first, second in ((gandhi, abe), (abe, gandhi)):
+            db = FakeDatabase()
+            ids = []
+            with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=db, enabled=True)), patch('firebase_admin.firestore.transactional',lambda fn:fn):
+                for item in [first,second,second,dict(second,price=699)]:
+                    persist_catalog_books([item], 'divina comedia', saved_ids=ids)
+            docs=db.collection('books').documents
+            self.assertEqual(len(docs),2)
+            self.assertEqual(ids[0],'cc830529730d303a73148626')
+            self.assertNotEqual(ids[0],ids[1])
+            self.assertEqual(ids[1:],[ids[1]]*3)
+            self.assertEqual(docs[ids[0]].data['source'],first['source'])
+            self.assertEqual(docs[ids[0]].data['price'],first['price'])
+            self.assertEqual(docs[ids[1]].data['price'],699)
+            self.assertEqual(docs[ids[1]].data['source'],second['source'])
+
     def test_galleries_stay_with_their_offer_and_survive_partial_updates(self):
         database=FakeDatabase()
         first={**self.book,'image_urls':['https://example.test/cover.jpg','https://example.test/back.jpg']}
