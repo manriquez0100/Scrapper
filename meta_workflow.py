@@ -23,6 +23,7 @@ from sales_router import welcome_message
 from business_insights import lifecycle, write_report
 from customer_lifecycle import normalized, route, subscription
 from arepo_email_trigger import configured as email_configured, send_trigger
+from meta_firestore import MetaFirestoreMirror, env_int
 
 logger = logging.getLogger(__name__)
 
@@ -106,9 +107,11 @@ class SendInput(BaseModel):
 HISTORY_READER_VERSION = 3
 
 
-def create_meta_workflow(load, save, generate, monitor_path=None):
+def create_meta_workflow(load, save, generate, monitor_path=None, firestore_db=None):
     settings_path = Path(monitor_path) if monitor_path else Path(__file__).with_name("meta_monitor.json")
     reports_dir = settings_path.parent / 'reports'
+    mirror = MetaFirestoreMirror.from_env(settings_path.parent / 'data' / 'meta_firestore_outbox.sqlite3')
+    mirror_recovery_needed = bool(mirror)
 
     def log_attempt(receipt, event, **details):
         write_delivery_log(settings_path.parent, receipt, event, **details)
@@ -149,12 +152,15 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
             await queue_recent_pending()
         delivery_task = asyncio.create_task(delivery_loop())
         email_task = asyncio.create_task(email_loop())
+        mirror_task = asyncio.create_task(mirror_loop()) if mirror else None
         try:
             yield
         finally:
             delivery_task.cancel()
             email_task.cancel()
-            await asyncio.gather(delivery_task, email_task, return_exceptions=True)
+            if mirror_task:
+                mirror_task.cancel()
+            await asyncio.gather(delivery_task, email_task, *([mirror_task] if mirror_task else []), return_exceptions=True)
             reader.stop()
             if reader.thread:
                 await asyncio.to_thread(reader.thread.join, 50)
@@ -169,6 +175,57 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
     sending = set()
     analysis_task = None
     analysis_dirty = False
+
+    async def stage_profile(profile, event_ids=()):
+        """Local staging only. If SQLite fails, persist IDs in the existing JSON.
+        Recovery reuses local message content, not a second plaintext copy.
+        """
+        nonlocal mirror_recovery_needed
+        if not mirror:
+            return
+        ids = set(event_ids) | set(profile.get('meta_firestore_pending_ids', []))
+        events = [m for m in profile.get('meta', {}).get('messages', []) if m.get('id') in ids]
+        try:
+            await asyncio.to_thread(mirror.stage, profile, events)
+        except Exception as error:
+            profile['meta_firestore_pending_ids'] = sorted(ids)
+            profile['meta_firestore_summary_pending'] = True
+            mirror_recovery_needed = True
+            logger.warning('Meta local mirror staging failed (%s); local recovery retained', type(error).__name__)
+        else:
+            profile.pop('meta_firestore_pending_ids', None)
+            profile.pop('meta_firestore_summary_pending', None)
+
+    async def save_profile(data, key, event_ids=(), *, sync=True):
+        # Stage before saving the changed local profile. If staging fails, the
+        # same atomic conversation save carries retry IDs for the next worker run.
+        if sync and mirror:
+            await stage_profile(data['clients'][key], event_ids)
+        await save(data)
+
+    async def mirror_loop():
+        nonlocal mirror_recovery_needed
+        interval = env_int('META_FIRESTORE_FLUSH_SECONDS', 30, 5, 600)
+        while True:
+            try:
+                if mirror_recovery_needed:
+                    async with lock:
+                        data = await load()
+                        pending = [p for p in data['clients'].values() if p.get('meta_firestore_summary_pending')]
+                        mirror_recovery_needed = False
+                        for profile in pending:
+                            await stage_profile(profile)
+                        if pending:
+                            await save(data)
+                db = firestore_db() if firestore_db else None
+                if db is not None:
+                    await asyncio.to_thread(mirror.flush_once, db)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                mirror_recovery_needed = True
+                logger.warning('Meta mirror worker unavailable (%s); will retry', type(error).__name__)
+            await asyncio.sleep(interval)
 
     def schedule_analysis():
         nonlocal analysis_task, analysis_dirty
@@ -478,7 +535,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                 state.update(status="processing", draft_kind='reply', error="", progress={"stage": "extracting", "message": "Interpretando la solicitud"})
                 snapshot = dict(state)
                 intent, response = route(profile, state["latest_message"], now())
-                await save(data)
+                await save_profile(data, key)
             images, results = [], []
             async def report(**updates):
                 async with lock:
@@ -493,7 +550,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                                 request = target['progress']['request']
                                 target.update(status='ready', draft_kind='welcome', response=welcome_message(profile['name'], request['query']), results=[], catalog_images=[])
                                 target['progress'].update(stage='searching', message='Saludo listo; búsqueda en curso')
-                        await save(current)
+                        await save_profile(current, key)
             if intent in ("atencion", "busqueda", "seguimiento"):
                 response, images, results = await generate(profile["name"], snapshot["messages"], snapshot["latest_message"], report)
             async with lock:
@@ -517,7 +574,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                     state['search_in_progress'] = False
                     if closed_conversation(profile, state) or state.get('status') == 'closed':
                         state.update(status='closed', needs_reply=False, response='', auto_send_eligible=False)
-                        await save(data)
+                        await save_profile(data, key)
                         return
                     if request.get('action') == 'search' and state.get('draft_kind') == 'welcome' and not profile.get('service_intro_sent_at'):
                         if not results:
@@ -536,14 +593,14 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                     })
                     if not request and intent == "busqueda" and profile.get("searches"):
                         profile["searches"][-1]["status"] = "RESULTS_FOUND" if results else "SEARCHING_BOOK"
-                    await save(data)
+                    await save_profile(data, key)
         except Exception as error:
             async with lock:
                 data = await load()
                 state = data["clients"][key]["meta"]
                 if state["status"] == "processing":
                     state.update(status="error", error=str(error))
-                    await save(data)
+                    await save_profile(data, key)
         finally:
             tasks.pop(key, None)
             data = await load()
@@ -569,6 +626,11 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
         historical_import = snapshot.pop('historical_import', False)
         live_new_thread = snapshot.pop('live_new_thread', False)
         recent_inbox = snapshot.pop('recent_inbox', False)
+        # When mirroring is enabled, preserve attachment/outbound-only windows
+        # without treating them as a fresh inbound request or invoking the LLM.
+        observed_only = bool(mirror and snapshot['messages'] and not incoming and not (discovered_only or historical_import))
+        if observed_only:
+            discovered_only = True
         if not incoming and not (discovered_only or historical_import):
             return
         fingerprint = hashlib.sha256(incoming[-1]["id"].encode()).hexdigest() if incoming else ''
@@ -645,7 +707,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                         state.update(delivery=receipt, error='')
                         finish_delivery(profile, receipt['fingerprint'], receipt['kind'])
             last_is_user = bool(state['messages'] and state['messages'][-1]['role'] == 'user')
-            if recent_inbox and last_is_user and not historical_import:
+            if recent_inbox and incoming and last_is_user and not historical_import:
                 if state['status'] == 'history':
                     state.update(status='queued', latest_message=incoming[-1]['content'],
                                  last_customer_message_id=incoming[-1]['id'], response='', progress={}, results=[])
@@ -655,6 +717,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                     state['auto_send_eligible'] = True
             state['needs_reply'] = last_is_user or bool(state.get('awaiting_results')) or (
                 state.get('status') in ('ready', 'reviewed') and state.get('draft_kind') in ('followup','results','reply'))
+            if observed_only:
+                state['needs_reply'] = bool(previous.get('needs_reply'))
             profile['lifecycle'] = lifecycle(state['messages'])
             if closed_conversation(profile, state) and state.get('status') in ('queued', 'ready', 'reviewed'):
                 state.update(status='closed', needs_reply=False, response='', auto_send_eligible=False,
@@ -696,12 +760,17 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
             conv.update(customer_id=key, client_name=profile["name"], updated_at=now(), channel="Messenger importado",
                         messages=[{"role": m["role"], "content": m["content"], "source_message_id": m["id"]} for m in state["messages"]])
             subscription(profile)
-            await save(data)
+            # The reader can return historical windows on any scan. Only new
+            # stable IDs in a live observation are eligible for cloud persistence.
+            previous_ids = {m['id'] for m in previous.get('messages', [])}
+            live_ids = {m['id'] for m in snapshot['messages'] if m['id'] not in previous_ids}
+            await save_profile(data, key, live_ids,
+                               sync=not historical_import and (not discovered_only or observed_only))
         if history_changed or discovered_only:
             schedule_analysis()
-        if not historical_import and state["status"] == "queued" and key not in tasks:
+        if not historical_import and not observed_only and state["status"] == "queued" and key not in tasks:
             enqueue_process(key)
-        elif not historical_import and recent_inbox and state['status'] == 'ready':
+        elif not historical_import and not observed_only and recent_inbox and state['status'] == 'ready':
             # The reader calls ingest synchronously. Sending here would wait
             # for that same reader and deadlock the current conversation.
             asyncio.create_task(send_ready_automatically(key))
@@ -761,7 +830,15 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
         profiles = [p['meta'] for p in data['clients'].values() if p.get('meta')]
         complete = sum(bool(p.get('history_complete')) for p in profiles)
         folders = reader.state.get('folder_coverage', load_settings().get('scan_checkpoint', {}).get('folder_coverage', {}))
-        return {**view(), 'scan_progress': {'folders_total':3, 'folders_complete':sum(v.get('status') == 'complete' for v in folders.values()),
+        mirror_stats = {'enabled': bool(mirror)}
+        if mirror:
+            try:
+                mirror_stats.update(await asyncio.to_thread(mirror.stats))
+                mirror_stats.update(batch_size=mirror.batch_size, write_budget_24h=mirror.daily_budget,
+                                    database_configured=bool(firestore_db and firestore_db()))
+            except Exception:
+                mirror_stats['available'] = False
+        return {**view(), 'firestore_mirror': mirror_stats, 'scan_progress': {'folders_total':3, 'folders_complete':sum(v.get('status') == 'complete' for v in folders.values()),
                                            'histories_percent':round(complete / len(profiles) * 100, 1) if profiles else 0},
                 'stats': {'contacts': len(profiles), 'messages': sum(len(p.get('messages', [])) for p in profiles),
                                   'complete': complete, 'pending': len(profiles) - complete,
@@ -820,7 +897,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
             state = profile['meta']
             if body.closed and state.get('status') in ('queued', 'ready', 'reviewed'):
                 state.update(status='closed', needs_reply=False, response='', auto_send_eligible=False)
-            await save(data)
+            await save_profile(data, key)
         return {'closed': body.closed}
 
     @router.get('/insights')
@@ -836,15 +913,16 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
     async def edit(thread_id: str, body: DraftInput):
         async with lock:
             data = await load()
-            profile = next((p for p in data["clients"].values() if p.get("meta",{}).get("thread_id") == thread_id), None)
-            if not profile:
+            key = next((k for k,p in data["clients"].items() if p.get("meta",{}).get("thread_id") == thread_id), None)
+            if not key:
                 raise HTTPException(404, "Conversación no encontrada.")
+            profile = data['clients'][key]
             if profile["meta"]["status"] not in ("ready", "reviewed"):
                 raise HTTPException(409, "Espera a que termine el procesamiento.")
             if profile["meta"]["fingerprint"] != body.fingerprint:
                 raise HTTPException(409, "Llegó otro mensaje del cliente. Revisa el nuevo borrador antes de editarlo.")
             profile["meta"].update(response=body.response, status="reviewed")
-            await save(data)
+            await save_profile(data, key)
         return {"status": "reviewed"}
 
     @router.put('/quote/{thread_id}')
@@ -856,9 +934,10 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
             raise HTTPException(422, 'Indica un enlace HTTPS válido para revisar el ejemplar.')
         async with lock:
             data = await load()
-            profile = next((p for p in data['clients'].values() if p.get('meta', {}).get('thread_id') == thread_id), None)
-            if not profile:
+            key = next((k for k,p in data['clients'].items() if p.get('meta', {}).get('thread_id') == thread_id), None)
+            if not key:
                 raise HTTPException(404, 'Conversación no encontrada.')
+            profile = data['clients'][key]
             state = profile['meta']
             if state.get('fingerprint') != body.fingerprint or state.get('status') not in ('ready', 'reviewed') or state.get('draft_kind') != 'results':
                 raise HTTPException(409, 'El mensaje o los resultados cambiaron. Revisa la ficha actual.')
@@ -870,7 +949,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                 'edition': body.edition.strip(), 'delivery_estimate': body.delivery_estimate.strip(),
                 'url': body.url, 'seller_verified_at': now()}
             state['results'] = results
-            await save(data)
+            await save_profile(data, key)
         return {'status': 'verified', 'result': results[body.index]}
 
     @router.post("/retry/{thread_id}")
@@ -885,7 +964,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
             if not data['clients'][key]['meta'].get('last_customer_message_id'):
                 raise HTTPException(409, 'Espera a que se importe el historial antes de preparar una respuesta.')
             data["clients"][key]["meta"].update(status="queued", response="", results=[], catalog_images=[], progress={})
-            await save(data)
+            await save_profile(data, key)
         tasks[key] = asyncio.create_task(process(key))
         return {"status": "queued"}
 
@@ -914,7 +993,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                 raise HTTPException(409, 'Verifica el intento de envío correspondiente.')
             kind = receipt['kind'] if receipt else body.kind or state.get('draft_kind', 'results')
             finish_delivery(profile, body.fingerprint, kind)
-            await save(data)
+            await save_profile(data, key)
         if profile['meta']['status'] == 'queued':
             enqueue_process(key)
         return {"status": "sent", 'kind': kind}
@@ -978,7 +1057,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                        'customer_message_id': state['last_customer_message_id']}
             outbound[identifier] = receipt
             state.update(status='sending', response=text, delivery=receipt, error='')
-            await save(data)
+            await save_profile(data, key)
             sending.add(key)
             url, customer_id, name = state['url'], state['last_customer_message_id'], profile['name']
         error = None
@@ -1015,7 +1094,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                 if not any(m['id'] == result['message_id'] for m in state['messages']):
                     state['messages'].append({'id': result['message_id'], 'role': 'assistant', 'content': text})
                 finish_delivery(profile, body.fingerprint, body.kind)
-            await save(data)
+            await save_profile(data, key, [result['message_id']] if outcome == 'sent' else [])
         if profile['meta']['status'] == 'queued':
             enqueue_process(key)
         if error:
