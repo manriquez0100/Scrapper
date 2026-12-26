@@ -1122,7 +1122,8 @@ async def llm_queue_status():
 
 
 meta_router, meta_reader, ingest_meta_conversation = create_meta_workflow(
-    load_conversations, save_conversations, generate_meta_draft
+    load_conversations, save_conversations, generate_meta_draft,
+    firestore_db=lambda: catalog_writer.db if getattr(catalog_writer, 'enabled', False) else None,
 )
 app.include_router(meta_router)
 app.include_router(messenger_router(load_conversations, save_conversations))
