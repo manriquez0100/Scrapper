@@ -169,13 +169,13 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.jobs.max_concurrent = 3
         with patch('scraper_capacity.browser_slots', return_value=1):
             await self.worker.run_once()
-            self.assertEqual(len(self.jobs.started),3)
-            self.assertIn(('porrua','Dos'),[(k,q) for k,q,_ in self.jobs.started])
+            self.assertEqual(len(self.jobs.started),2)
+            self.assertEqual(len({q for _,q,_ in self.jobs.started}),2)
             self.assertFalse(await self.worker.run_once())
-            first = next(job for job in self.jobs.jobs.values() if job['kind']=='gandhi')
+            first = next(job for job in self.jobs.jobs.values() if job['deep_request_id']=='r1')
             first['status'] = 'completed'
             await self.worker.run_once()
-            self.assertEqual(self.jobs.started[-1][:2],('gandhi','Dos'))
+            self.assertEqual(self.jobs.started[-1][1],'Dos')
             self.assertEqual(self.worker.row('r1')['progress'],80)
             await self.worker.cancel_request('r1','r1')
             self.assertTrue(all(j['status']=='running' for j in self.jobs.jobs.values() if j['deep_request_id']=='r2'))
@@ -240,11 +240,11 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_identical_request_shows_running_progress_and_only_one_scrapes(self):
         donor={**self.row,'id':'older','requestId':'older','ownerId':'other-owner',
                'createdAt':self.created-timedelta(minutes=1),'status':'en_proceso',
-               'progress':20,'sources':list(SOURCES)[:2],'resultIds':['book1']}
+               'progress':20,'sources':list(SOURCES)[:2]}
         self.worker.rows['older']=donor;self.db.rows['test_search_queue/older']=donor.copy()
         self.assertTrue(await self.worker.run_once())
         saved=self.db.rows['test_search_queue/r1']
-        self.assertEqual((saved['status'],saved['progress'],saved['resultIds']),('en_proceso',20,['book1']))
+        self.assertEqual((saved['status'],saved['progress'],saved.get('resultIds',[])),('en_proceso',20,[]))
         self.assertEqual(self.jobs.started,[])
         self.assertTrue(await self.worker.run_once())
         self.assertEqual(self.jobs.started[0][1],'Libro raro')
@@ -268,9 +268,26 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any('notices/' in path for path in self.db.rows))
 
     def test_confirmation_requires_current_physical_stock_and_explicit_mexico_shipping(self):
-        book={'price':499,'stock':1,'format':'Tapa blanda','condition':'Nuevo','priceIncludesShipping':True,'shipsToMexico':True,'updatedAt':utcnow()}
+        book={'price':499,'stock':1,'format':'Tapa blanda','condition':'Nuevo','priceIncludesShipping':True,'shipsToMexico':True,'delivery':'10 días hábiles','updatedAt':utcnow()}
         self.assertTrue(verified(book,self.row))
-        for change in ({'format':'Kindle'},{'stock':0},{'shipsToMexico':False},{'updatedAt':self.created-timedelta(days=1)},{'condition':'No disponible'}):self.assertFalse(verified({**book,**change},self.row))
+        for change in ({'format':'Kindle'},{'stock':0},{'shipsToMexico':False},{'updatedAt':self.created-timedelta(days=1)},{'condition':'No disponible'},{'delivery':'No disponible'}):self.assertFalse(verified({**book,**change},self.row))
+        self.assertFalse(verified({**book,'delivery':'Fecha de llegada por confirmar'},self.row))
+        specific={**self.row,'query':'Libro raro edición 2'}
+        self.assertFalse(verified({**book,'title':'Libro raro edición 1'},specific))
+        self.assertTrue(verified({**book,'title':'Libro raro edición 2'},specific))
+
+    async def test_first_verified_quote_stops_remaining_sources(self):
+        active={'id':'slow','kind':'mercadolibre','status':'running','deep_request_id':'r1'}
+        self.jobs.jobs['slow']=active
+        book={'id':'quoted','title':'Libro raro','price':499,'stock':1,'format':'Tapa blanda',
+              'condition':'Nuevo','priceIncludesShipping':True,'shippingDestination':'MX',
+              'delivery':'10 días hábiles','updatedAt':utcnow()}
+        self.worker.candidate_books.return_value=[book]
+        await self.worker.run_once()
+        saved=self.db.rows['test_search_queue/r1']
+        self.assertEqual((saved['status'],saved['resultIds'],saved['progress']),('terminado',['quoted'],100))
+        self.assertEqual(active['status'],'cancelled')
+        self.assertFalse(self.jobs.started)
 
     async def test_catalog_lookup_failure_is_review_not_a_negative_result(self):
         first=next(iter(SOURCES));sources=[kind for kind in SOURCES if kind!=first]
@@ -283,7 +300,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_verified_result_is_published_with_one_final_notice(self):
         first=next(iter(SOURCES));sources=[kind for kind in SOURCES if kind!=first]
         self.db.rows['test_search_queue/r1']['sources']=sources;self.worker.rows['r1']['sources']=sources
-        self.worker.candidate_books.return_value=[{'id':'book1','price':499,'stock':1,'format':'Tapa blanda','condition':'Nuevo','priceIncludesShipping':True,'shippingDestination':'MX','updatedAt':utcnow()}]
+        self.worker.candidate_books.return_value=[{'id':'book1','price':499,'stock':1,'format':'Tapa blanda','condition':'Nuevo','priceIncludesShipping':True,'shippingDestination':'MX','delivery':'10 días hábiles','updatedAt':utcnow()}]
         await self.worker.run_once();row=self.db.rows['test_search_queue/r1']
         self.assertEqual(row['status'],'terminado');self.assertEqual(row['outcome'],'found');self.assertEqual(row['resultIds'],['book1'])
         self.assertTrue('test_search_queue_notices/r1_results' in self.db.rows)
@@ -294,7 +311,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.worker.rows['r1'].update(sources=sources,failures={'mercadolibre':'unavailable'})
         book={'id':'abe1','source':'abebooks','url':'https://www.abebooks.com/example/bd',
               'price':899,'stock':1,'format':'Paperback','condition':'New',
-              'priceIncludesShipping':True,'shippingPriceUSD':12,
+              'priceIncludesShipping':True,'shippingPriceUSD':12,'delivery':'15 días hábiles',
               'shippingNotes':'Ships from Spain to Mexico | US$ 12 shipping',
               'updatedAt':utcnow()}
         failed={**book,'id':'meli1','source':'mercadolibre','shippingDestination':'MX'}
@@ -303,7 +320,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         row=self.db.rows['test_search_queue/r1']
         self.assertEqual(row['status'],'terminado')
         self.assertEqual(row['outcome'],'found')
-        self.assertTrue(row['reviewRequired'])
+        self.assertFalse(row['reviewRequired'])
         self.assertEqual(row['resultIds'],['abe1'])
         self.assertNotIn('fuentes pendientes',row['message'])
 

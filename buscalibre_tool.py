@@ -293,6 +293,7 @@ def search_buscalibre_sync(
     max_results: int=15,
     ganancia_envio: float = 200,
     on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
+    first_valid: bool = False,
 ) -> Dict[str, Any]:
     """Search BuscaLibre and optionally publish each completed product immediately."""
     from scraper_session import acquire, release
@@ -362,6 +363,10 @@ def search_buscalibre_sync(
                         on_result(book)
                     except Exception as callback_error:
                         print(f"Error publishing product {i}: {callback_error}")
+                if (first_valid(book) if callable(first_valid) else first_valid) and (book.get('availability') and book.get('price_includes_shipping')
+                                    and book.get('delivery_estimate') not in (None, '', 'No disponible')
+                                    and book.get('format') not in (None, '', 'No disponible')):
+                    break
             except Exception as e:
                 print(f"Error extracting product {i}: {e}")
                 continue
@@ -377,12 +382,13 @@ async def search_buscalibre(
     max_results: int=15,
     ganancia_envio: float = 200,
     on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
+    first_valid: bool = False,
 ) -> Dict[str, Any]:
     async with _search_semaphore:
         try:
             # Add 120 second timeout to prevent hanging
             return await asyncio.wait_for(
-                asyncio.to_thread(search_buscalibre_sync, query, max_results, ganancia_envio, on_result),
+                asyncio.to_thread(search_buscalibre_sync, query, max_results, ganancia_envio, on_result, first_valid),
                 timeout=None if os.getenv("SCRAPER_PROGRESS_FILE") else 120.0
             )
         except asyncio.TimeoutError:

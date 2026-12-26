@@ -882,26 +882,39 @@ class Agent:
                 saved,
             )
 
-        # Buscar en paralelo en BuscaLibre y MercadoLibre
+        def ready_quote(book):
+            text = f"{book.get('title', '')} {book.get('author', '')}".casefold()
+            words = [word for word in re.findall(r'\w+', search_query.casefold()) if len(word) > 2]
+            return (book.get('availability') and book.get('price_includes_shipping') is True
+                    and book.get('delivery_estimate') not in (None, '', 'No disponible')
+                    and 'por confirmar' not in str(book.get('delivery_estimate')).casefold()
+                    and book.get('format') not in (None, '', 'No disponible')
+                    and book.get('price') not in (None, '', 'No disponible')
+                    and all(word in text for word in words))
+
+        # Start with the source that can provide a complete quote quickly.
         buscalibre_task = search_buscalibre(
             search_query,
             max_results=15,
             ganancia_envio=ganancia_envio,
             on_result=save_buscalibre_result,
+            first_valid=ready_quote,
         )
         debugger_address = os.getenv("MELI_CHROME_DEBUGGER_ADDRESS")
         mercadolibre_task = search_mercadolibre(
             search_query,
-            max_results=15,
+            max_results=3,
             ganancia_envio=ganancia_envio,
-            on_result=save_mercadolibre_result,
             debugger_address=debugger_address,
-        browser=os.getenv("MELI_BROWSER", "edge"),
         )
         
-        buscalibre_results, mercadolibre_results = await asyncio.gather(
-            buscalibre_task, mercadolibre_task, return_exceptions=True
-        )
+        buscalibre_results = await buscalibre_task
+        buscalibre_books = buscalibre_results.get('results', []) if isinstance(buscalibre_results, dict) else []
+        if any(ready_quote(book) for book in buscalibre_books):
+            mercadolibre_results = {'results': []}
+            buscalibre_results = {'results': [next(book for book in buscalibre_books if ready_quote(book))]}
+        else:
+            mercadolibre_results = await mercadolibre_task
         
         # Procesar resultados de BuscaLibre
         results = []
@@ -922,9 +935,12 @@ class Agent:
         elif isinstance(mercadolibre_results, Exception) or (isinstance(mercadolibre_results, dict) and mercadolibre_results.get("error")):
             logger.warning("MercadoLibre search failed: %s", mercadolibre_results.get("error") if isinstance(mercadolibre_results, dict) else mercadolibre_results)
         
+        results = [book for book in results if ready_quote(book)]
         if not results:
-            logger.warning("Both searches returned no results")
-            return self.behavior["no_results_response_template"].format(query=query, name=name), [], name, []
+            logger.info("No source returned a quote with edition, price, stock, shipping and delivery confirmed")
+            return (f"Encontré posibles opciones para «{query}», pero aún no tengo una cotización "
+                    "con edición, disponibilidad, precio total y llegada confirmados. "
+                    "Nuestro equipo revisará los detalles antes de enviarte una oferta.", [], name, [])
 
         # Store every real result in the shared Firebase catalog.  Persistence
         # is deliberately non-blocking for the customer response: unavailable

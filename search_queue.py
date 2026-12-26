@@ -10,6 +10,7 @@ import unicodedata
 from datetime import datetime, timezone, timedelta
 import logging
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException
@@ -103,10 +104,18 @@ def verified(book, row):
             or (source == 'amazon' and host in ('amazon.com.mx', 'www.amazon.com.mx')
                 and bool(book.get('delivery')))
         )
+        requested = normalized_query(row.get('query'))
+        edition = re.findall(r'\b(?:isbn\s*[-:]?\s*\d[\d -]{8,16}|(?:tomo|volumen|vol\.?|edicion)\s*\d+|(?:18|19|20)\d{2})\b', requested)
+        details = normalized_query(' '.join(str(book.get(key) or '') for key in
+            ('title', 'isbn', 'edition', 'volume', 'year', 'editorial', 'description')))
+        delivery = book.get('delivery') or book.get('deliveryEstimate') or book.get('delivery_estimate') or book.get('deliveryDates')
         return (not digital_reason(book) and bool(book.get('format')) and book['format'] != 'No disponible'
             and float(book.get('price', 0)) > 0 and int(book.get('stock', 0)) > 0
             and book.get('priceIncludesShipping') is True and shipping_to_mexico and bool(book.get('condition'))
-            and book['condition'] != 'No disponible' and bool(checked and created and checked >= created))
+            and book['condition'] != 'No disponible' and bool(delivery)
+            and not any(term in str(delivery).casefold() for term in ('no disponible', 'por confirmar', 'pendiente'))
+            and all(term in details for term in edition)
+            and bool(checked and created and checked >= created))
     except (ValueError, TypeError): return False
 
 class SearchQueueWorker(DeepSearchWorker):
@@ -168,6 +177,11 @@ class SearchQueueWorker(DeepSearchWorker):
         for row in rows:
             owner = row['requestId']
             owned = capacity.owned[owner]
+            if row.get('resultIds') or any(job['status'] in JOB_ACTIVE or job['status'] == 'completed'
+                                            and kind not in row.get('sources', []) for kind, job in owned.items()):
+                continue
+            if any(job['status'] in JOB_ACTIVE for job in owned.values()):
+                continue
             for rank, kind in enumerate(preferred(normalized_query(row['query']), SOURCES)):
                 if kind in row.get('sources', []):
                     continue
@@ -185,6 +199,8 @@ class SearchQueueWorker(DeepSearchWorker):
                 return assigned
             kind = min(heads)[-1]
             owner, _ = queues[kind].popleft()
+            if assigned[owner]:
+                continue
             assigned[owner].append(kind)
             running[owner] += 1
             capacity.busy[kind] += 1
@@ -268,16 +284,22 @@ class SearchQueueWorker(DeepSearchWorker):
             preview = await self.live_result_changes(identifier, row, failures)
             self.last_progress[owner] = stamps
             self.next_preview[owner] = now + 20
-        if not preview and not changed and not complete and now < self.renew_at.get(owner, 0):
+        if not preview and not changed and not complete and not row.get('resultIds') and now < self.renew_at.get(owner, 0):
             return False
         fields = dict(sources=sources, failures=failures, jobs=jobs,
                       progress=round(len(set(sources) & set(SOURCES)) / len(SOURCES) * 100),
                       status='en_proceso', message='Buscando en librerías de México y otros países.')
         fields.update(preview)
-        if complete:
-            latest = {**self.row(identifier), **preview}
+        latest = {**self.row(identifier), **preview}
+        found = bool(latest.get('resultIds'))
+        if found:
+            for job in active:
+                await self.jobs.cancel(job['id'])
+            complete = True
+            fields.update(status='terminado', progress=100, reviewRequired=False,
+                          outcome='found', message='Encontramos un ejemplar con precio y entrega confirmados.')
+        elif complete:
             review = bool(failures or latest.get('resultLookupFailed') or set(latest.get('candidateIds', [])) - set(latest.get('resultIds', [])))
-            found = bool(latest.get('resultIds'))
             fields.update(status='terminado' if found or not review else 'revision', reviewRequired=review,
                 outcome='found' if found else 'review' if review else 'not_found',
                 message='Encontramos ejemplares disponibles para tu búsqueda.' if found else
