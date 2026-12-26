@@ -22,6 +22,7 @@ from scraper_checkpoint import atomic_json
 from sales_router import welcome_message
 from business_insights import lifecycle, write_report
 from customer_lifecycle import normalized, route, subscription
+from arepo_email_trigger import configured as email_configured, send_trigger
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,11 @@ class AutomationInput(BaseModel):
     auto_send_enabled: bool | None = None
 
 
+class ScanSettingsInput(BaseModel):
+    batch_clients: int = Field(ge=1, le=30)
+    interval_minutes: int = Field(ge=1, le=60)
+
+
 class ThreadAutomationInput(BaseModel):
     closed: bool
 
@@ -114,6 +120,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
             settings = {"urls": [], "enabled": False, 'auto_discover': True, 'history_loaded': []}
         settings.setdefault('assistant_enabled', True)
         settings.setdefault('auto_send_enabled', False)
+        settings.setdefault('batch_clients', max(1, min(30, int(os.getenv('META_MONITOR_RECENT_THREADS', '12')))))
+        settings.setdefault('interval_minutes', max(1, min(60, int(os.getenv('META_MONITOR_POLL_MINUTES', '5')))))
         return settings
 
     def save_settings(settings):
@@ -140,11 +148,13 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
             run_reader(settings["urls"])
             await queue_recent_pending()
         delivery_task = asyncio.create_task(delivery_loop())
+        email_task = asyncio.create_task(email_loop())
         try:
             yield
         finally:
             delivery_task.cancel()
-            await asyncio.gather(delivery_task, return_exceptions=True)
+            email_task.cancel()
+            await asyncio.gather(delivery_task, email_task, return_exceptions=True)
             reader.stop()
             if reader.thread:
                 await asyncio.to_thread(reader.thread.join, 50)
@@ -223,6 +233,26 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
             except Exception:
                 logger.exception('No se pudo revisar la agenda de envíos de Meta')
             await asyncio.sleep(30)
+
+    async def email_loop():
+        while True:
+            try:
+                settings = load_settings()
+                pending = settings.get('arepo_email_pending', [])
+                if pending and email_configured():
+                    event = pending[0]
+                    if await asyncio.to_thread(send_trigger, event):
+                        async with lock:
+                            settings = load_settings()
+                            settings['arepo_email_pending'] = [item for item in settings.get('arepo_email_pending', [])
+                                                               if item['id'] != event['id']]
+                            settings['arepo_email_sent'] = (settings.get('arepo_email_sent', []) + [event['id']])[-2000:]
+                            save_settings(settings)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception('No se pudo enviar el disparador de correo a AREPO; se reintentará')
+            await asyncio.sleep(60)
 
     async def queue_recent_pending():
         """Recheck recent unsent drafts in Meta before automatic delivery."""
@@ -335,6 +365,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
     def run_reader(urls):
         loop = asyncio.get_running_loop()
         settings = load_settings()
+        reader.recent_limit = settings['batch_clients']
+        reader.poll_seconds = settings['interval_minutes'] * 60
         reader.auto_discover = settings.get('auto_discover', True)
         reader.full_history = True
         reader.history_loaded = set(settings.get('history_loaded', []))
@@ -352,7 +384,10 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
 
     def view():
         settings = load_settings()
-        return {**reader.state, **settings, 'urls': list(dict.fromkeys(settings['urls'] + reader.get_urls())),
+        visible = {key:value for key,value in settings.items() if key not in ('arepo_email_pending', 'arepo_email_sent')}
+        return {**reader.state, **visible, 'arepo_email_configured':email_configured(),
+                'arepo_email_pending_count':len(settings.get('arepo_email_pending', [])),
+                'urls': list(dict.fromkeys(settings['urls'] + reader.get_urls())),
                 'discovered_names': dict(reader.discovered_names),
                 'auto_send_enabled': settings['auto_send_enabled'],
                 'assistant_enabled': settings['assistant_enabled']}
@@ -371,6 +406,18 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                 for key, profile in data['clients'].items():
                     if profile.get('meta', {}).get('status') == 'queued':
                         enqueue_process(key)
+        return view()
+
+    @router.put('/scan-settings')
+    async def scan_settings(body: ScanSettingsInput):
+        async with lock:
+            settings = load_settings()
+            settings['batch_clients'] = body.batch_clients
+            settings['interval_minutes'] = body.interval_minutes
+            save_settings(settings)
+            reader.recent_limit = body.batch_clients
+            reader.poll_seconds = body.interval_minutes * 60
+            reader.wake_event.set()
         return view()
 
     async def activate(urls, mode='resume'):
@@ -623,6 +670,14 @@ def create_meta_workflow(load, save, generate, monitor_path=None):
                     subscription(profile)['historical_review'] = True
                 profile['historical_consent_checked'] = True
             settings = load_settings()
+            if (changed and not historical_import and not discovered_only and incoming
+                    and (baseline or live_new_thread or recent_inbox) and state['messages'][-1]['role'] == 'user'):
+                event_id = f"{snapshot['page_id']}:{snapshot['thread_id']}:{incoming[-1]['id']}"
+                if event_id not in settings.get('arepo_email_sent', []) and not any(
+                        item['id'] == event_id for item in settings.get('arepo_email_pending', [])):
+                    settings.setdefault('arepo_email_pending', []).append({
+                        'id':event_id, 'thread_id':snapshot['thread_id'], 'name':snapshot['name'],
+                        'url':snapshot['url'], 'messages':state['messages'][-10:]})
             if not any(validate_url(url) == snapshot['thread_id'] for url in settings['urls']):
                 settings['urls'].append(snapshot['url'])
             if snapshot.get('history_complete'):
