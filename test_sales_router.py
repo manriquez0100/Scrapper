@@ -34,6 +34,42 @@ class SelectionTests(unittest.TestCase):
 
 
 class RouterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_clean_author_reaches_every_source(self):
+        for response in ('{"action":"search","query":"busco el libro de wilian atkinson"}', 'sin JSON'):
+            sources = {key: AsyncMock(return_value={'results': []}) for key in ('buscalibre', 'amazon', 'abebooks')}
+            model = Mock(generate=AsyncMock(return_value=response))
+            router = SalesRouter(model, sources, Mock(), Mock(), AsyncMock(return_value={'ganancia_envio':200}), str)
+            await router.run('Prueba', [], 'busco el libro de wilian atkinson', AsyncMock())
+            model.generate.assert_awaited_once()
+            for source in sources.values():
+                self.assertEqual(source.await_args.args[0], 'william atkinson')
+            self.assertEqual(sources['abebooks'].await_args.kwargs['author'], 'william atkinson')
+
+    async def test_missing_or_ambiguous_reference_never_runs_scrapers(self):
+        source, store = AsyncMock(), Mock()
+        model = Mock(generate=AsyncMock(return_value='{"action":"search","query":"Rayuela"}'))
+        router = SalesRouter(model, {'amazon':source}, Mock(), Mock(), AsyncMock(), str, catalog_lookup=store)
+        for history in ([], [('assistant','Rayuela')], [('user','Rayuela'),('user','Pedro Páramo')],
+                        [('user','Rayuela'),('user','Gracias')]):
+            messages = [dict(role=r,content=c) for r,c in history]
+            draft, _, _ = await router.run('Prueba', messages, 'Busco este libro', AsyncMock())
+            self.assertIn('ISBN', draft)
+        source.assert_not_awaited()
+        store.assert_not_called()
+
+    async def test_last_customer_title_resolves_reference(self):
+        router = SalesRouter(Mock(generate=AsyncMock(return_value='{"action":"search","query":"Pedro Páramo"}')),
+                             {}, Mock(), Mock(), AsyncMock(), str)
+        history = [dict(role='user',content=m) for m in ('Pedro Páramo','Busco este libro')]
+        self.assertEqual((await router.interpret(history, history[-1]['content']))['query'], 'Pedro Páramo')
+
+    async def test_no_fallback_for_reply_and_preserve_title(self):
+        router = SalesRouter(Mock(generate=AsyncMock(side_effect=['{"action":"reply"}','{"action":"search","query":"El libro de la selva"}'])),
+                             {}, Mock(), Mock(), AsyncMock(), str)
+        self.assertEqual((await router.interpret([], 'Ya sé que cuento con ustedes'))['action'], 'reply')
+        request = await router.interpret([], 'Busco El libro de la selva')
+        self.assertEqual((request['query'], request['target']), ('El libro de la selva','title'))
+
     async def test_initial_and_surname_do_not_pollute_title(self):
         source=AsyncMock(return_value={'results':[book(1,title='Elogio a la Locura',author='Erasmo De Rotterdam'),
                                                   book(2,title='Elogio a la locura',author='Otra persona')]})

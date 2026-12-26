@@ -44,6 +44,7 @@ from catalog_cache import catalog_router
 from chrome_manager import ensure_chrome_debugging, terminate_chrome_debugging
 
 load_dotenv()
+from functools import partial
 from firestore_catalog import catalog_writer, persist_catalog_books
 
 logger = logging.getLogger(__name__)
@@ -1087,7 +1088,7 @@ sales_router = SalesRouter(llm_provider, {
     "valhalla": search_valhalla,
     "patricksrarebooks": search_patricks,
     "porrua": search_porrua,
-}, persist_catalog_books, generate_catalog_images, get_pricing_config, extract_query_fallback, learned_business_context,
+}, partial(persist_catalog_books, queue_index=True), generate_catalog_images, get_pricing_config, extract_query_fallback, learned_business_context,
    catalog_lookup=catalog_matches)
 
 
