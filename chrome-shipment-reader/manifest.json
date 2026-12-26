@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Buena memoria · Seguimiento de compras",
+  "version": "1.0.0",
+  "description": "Lee el avance de compras desde tu sesión de Chrome y lo comparte únicamente con tu backend local.",
+  "permissions": ["storage", "scripting"],
+  "host_permissions": ["https://myaccount.mercadolibre.com.mx/*", "http://127.0.0.1/*"],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_title": "Conectar seguimiento de compras"}
+}

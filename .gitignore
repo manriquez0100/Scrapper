@@ -51,6 +51,9 @@ coverage.xml
 
 # Environment variables
 .env
+firebase-credentials.json
+service-account-key.json
+*-firebase-adminsdk-*.json
 .venv
 env/
 venv/
@@ -63,10 +66,12 @@ data/
 output/
 *.csv
 *.json
+!chrome-shipment-reader/manifest.json
 *.xlsx
 !behavior.json
 
 # Selenium logs
+logs/meta-delivery.log*
 selenium.log
 geckodriver.log
 
@@ -79,3 +84,15 @@ geckodriver.log
 # OS
 .DS_Store
 Thumbs.db
+# Firebase configuration (keep credentials private)
+firebase_config.py
+.browser-profiles/
+reports/
+catalog_campaign_config.json
+
+# Local Mercado Pago credentials
+mercadopago.env
+mercadopago.*.env
+
+# Public setup metadata for the isolated search queue.
+!storefront-metrics.seed.example.json

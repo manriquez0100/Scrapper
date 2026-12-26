@@ -15,8 +15,8 @@ class FacebookAdGenerator:
 
     def __init__(self, output_dir: str = "busquedas") -> None:
         self.output_dir = output_dir
-        self.width = 900
-        self.height = 630
+        self.width = 1080
+        self.height = 1080
         self.color_schemes = [
             {"bg": "#F6F7F8", "surface": "#FFFFFF", "header": "#132238", "text": "#172033", "secondary": "#627085", "accent": "#DDE8E8", "price": "#176B63", "button": "#176B63", "border": "#D9E0E7"},
             {"bg": "#F8F7F4", "surface": "#FFFFFF", "header": "#2B2F36", "text": "#252A33", "secondary": "#6E7178", "accent": "#EEE7DB", "price": "#8A5A2B", "button": "#8A5A2B", "border": "#E3DDD3"},
@@ -99,45 +99,66 @@ class FacebookAdGenerator:
 
     def generate_ad(self, book_info: Dict[str, Any], scheme_index: int = 0) -> Optional[str]:
         try:
-            colors = self.color_schemes[scheme_index % len(self.color_schemes)]
+            colors = {"bg": "#F3EDDD", "surface": "#FBF7EC", "header": "#26371D",
+                      "text": "#1C2817", "secondary": "#596644", "accent": "#E0E6C7",
+                      "price": "#36552A", "border": "#CAD0B2"}
             image = Image.new("RGB", (self.width, self.height), colors["bg"])
             draw = ImageDraw.Draw(image)
-            draw.rectangle([0, 0, self.width, 74], fill=colors["header"])
-            draw.rectangle([0, 71, self.width, 74], fill=colors["price"])
-            draw.text((34, 19), "LOS LIBROS DE LA BUENA MEMORIA", font=self.get_default_font(24, True), fill="#FFFFFF")
-            draw.text((36, 48), "Selección editorial · compra con confianza", font=self.get_default_font(11), fill="#C9D3E0")
+            draw.rectangle([0, 0, self.width, 148], fill=colors["header"])
+            draw.text((42, 38), "LOS LIBROS DE LA BUENA MEMORIA", font=self.get_default_font(38, True), fill="#EEF2C8")
+            draw.text((44, 96), "Libros que vuelven a encontrarte.", font=self.get_default_font(23), fill="#D7E95C")
 
-            cover_box, info_box = [34, 101, 349, 570], [375, 101, 866, 570]
+            cover_box, info_box = [42, 190, 490, 950], [520, 190, 1038, 950]
             self.draw_card(image, cover_box, colors["surface"], colors["border"])
             self.draw_card(image, info_box, colors["surface"], colors["border"])
             self.paste_cover(image, self.download_image(book_info.get("url_imagen", "")), cover_box, colors)
 
-            info_x, content_width, y = 407, 425, 139
-            label_font = self.get_default_font(12, True)
-            draw.text((info_x, y), "LIBRO DISPONIBLE", font=label_font, fill=colors["price"])
-            y += 31
-            title_font = self.get_default_font(29, True)
-            title_lines = self.wrap_text(str(book_info.get("nombre") or "Libro disponible"), content_width, title_font)[:3]
-            if len(title_lines) == 3:
-                title_lines[-1] = title_lines[-1].rstrip(" .") + "…"
+            info_x, content_width, y = 552, 450, 230
+            label_font = self.get_default_font(18, True)
+            draw.text((info_x, y), "SELECCIÓN PARA TI", font=label_font, fill=colors["price"])
+            y += 46
+            title = str(book_info.get("nombre") or "Consulta por este libro")
+            title_size = 38
+            while title_size > 25:
+                title_font = self.get_default_font(title_size, True)
+                lines = self.wrap_text(title, content_width, title_font)
+                if len(lines) <= 5 and all(self.text_width(line, title_font) <= content_width for line in lines):
+                    break
+                title_size -= 1
+            title_font = self.get_default_font(title_size, True)
+            lines = self.wrap_text(title, content_width, title_font)
+            title_lines = lines[:5]
+            for index, line in enumerate(title_lines):
+                suffix = "…" if index == len(title_lines) - 1 and len(lines) > 5 else ""
+                while self.text_width(line + suffix, title_font) > content_width:
+                    line = line[:-1]
+                    suffix = "…"
+                title_lines[index] = line + suffix
             for line in title_lines:
                 draw.text((info_x, y), line, font=title_font, fill=colors["text"])
-                y += 37
+                y += title_size + 9
 
             author = str(book_info.get("autor") or "").strip()
             if author and author.lower() != "no disponible":
-                y += 9
-                for line in self.wrap_text(f"Por {author}", content_width, self.get_default_font(17))[:2]:
-                    draw.text((info_x, y), line, font=self.get_default_font(17), fill=colors["secondary"])
-                    y += 24
-
-            y = max(y + 17, 285)
-            draw.line([(info_x, y), (info_x + content_width, y)], fill=colors["border"], width=1)
-            y += 21
-            draw.text((info_x, y), "PRECIO FINAL", font=label_font, fill=colors["secondary"])
+                y = min(y + 28, 565)
+                for line in self.wrap_text(author, content_width, self.get_default_font(25))[:2]:
+                    while self.text_width(line, self.get_default_font(25)) > content_width:
+                        line = line[:-1]
+                    draw.text((info_x, y), line, font=self.get_default_font(25), fill=colors["secondary"])
+                    y += 33
+            draw.line([(info_x, 665), (info_x + content_width, 665)], fill=colors["border"], width=2)
+            draw.text((info_x, 692), "PRECIO CONSULTADO · MXN", font=label_font, fill=colors["secondary"])
             price = str(book_info.get("precio_con_envio") or "Consultar precio")
-            draw.text((info_x, y + 21), price, font=self.get_default_font(42, True), fill=colors["price"])
-            draw.text((34, 594), "Precio y disponibilidad sujetos a cambios.", font=self.get_default_font(11), fill=colors["secondary"])
+            price_size = 56
+            while price_size > 18 and self.text_width(price, self.get_default_font(price_size, True)) > content_width:
+                price_size -= 1
+            draw.text((info_x, 730), price, font=self.get_default_font(price_size, True), fill=colors["price"])
+            delivery = str(book_info.get("entrega") or "")
+            delivery = delivery.replace("business days", "días hábiles").replace(" to ", " a ")
+            if delivery and delivery.lower() != "no disponible":
+                for index, line in enumerate(self.wrap_text(delivery, content_width, self.get_default_font(21))[:3]):
+                    draw.text((info_x, 824 + index * 28), line, font=self.get_default_font(21), fill=colors["secondary"])
+            draw.text((42, 996), "Precio y disponibilidad sujetos a confirmación.", font=self.get_default_font(22), fill=colors["secondary"])
 
             output_dir = Path(self.output_dir)
             output_dir.mkdir(parents=True, exist_ok=True)

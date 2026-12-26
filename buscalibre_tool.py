@@ -1,10 +1,12 @@
+from catalog_formats import digital_reason, product_format
+from scraper_checkpoint import skip_book_url
 """Buscalibre search tool - thin wrapper around buscalibreUpdating_11.py"""
 
 import sys
 import os
 import asyncio
 import re
-from typing import List, Dict, Any
+from typing import Callable, List, Dict, Any, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -104,11 +106,10 @@ def extraer_detalle_libro(driver, url_libro, numero_producto, ganancia_envio: fl
         return None
     try:
         ventana_original = driver.current_window_handle
-        driver.execute_script(f"window.open('{url_libro}', '_blank');")
-        driver.switch_to.window(driver.window_handles[-1])
-        
-        import time
-        time.sleep(2)
+        driver.switch_to.new_window('tab')
+        driver.get(url_libro)
+        WebDriverWait(driver, 10).until(EC.presence_of_element_located(
+            (By.CSS_SELECTOR, "h1, [class*='tituloProducto'], .product-title")))
         
         info_completa = {}
         
@@ -144,38 +145,34 @@ def extraer_detalle_libro(driver, url_libro, numero_producto, ganancia_envio: fl
         if 'nombre' not in info_completa:
             info_completa['nombre'] = f"Libro #{numero_producto}"
         
-        selectores_precio = [
-            ".precio", ".price", ".product-price", ".costo", "[class*='precio']",
-            "[class*='price']", ".valor", ".amount", ".box-precio-v2 strong"
-        ]
-        for selector in selectores_precio:
+        from buscalibre_prices import extract_prices
+        from catalog_pricing import marketing_price
+        prices = extract_prices(driver.page_source)
+        if not prices['source_price']:
+            # Some pages populate the selected edition after the title appears.
             try:
-                precio_element = driver.find_element(By.CSS_SELECTOR, selector)
-                precio_texto = precio_element.text.strip()
-                if precio_texto and ('$' in precio_texto or '€' in precio_texto or any(c.isdigit() for c in precio_texto)):
-                    info_completa['precio_original'] = precio_texto
-                    import re
-                    precio_numerico = re.search(r'[\d,]+\.?\d*', precio_texto)
-                    if precio_numerico:
-                        precio_valor = float(precio_numerico.group().replace(',', ''))
-                        precio_actualizado = precio_valor + ganancia_envio
-                        unidad = int(precio_actualizado) % 10
-                        if 1 <= unidad <= 5:
-                            precio_actualizado = int(precio_actualizado // 10) * 10 - 1
-                        elif unidad == 6 or unidad == 7:
-                            precio_actualizado = int(precio_actualizado // 10) * 10 + 9
-                        elif unidad == 8:
-                            precio_actualizado = int(precio_actualizado // 10) * 10 + 9
-                        elif unidad == 0:
-                            precio_actualizado = precio_actualizado - 1
-                        info_completa['precio_con_envio'] = f"$ {precio_actualizado:,.0f}"
-                    break
-            except:
-                continue
-        if 'precio_original' not in info_completa:
-            info_completa['precio_original'] = "Precio no disponible"
-            info_completa['precio_con_envio'] = "Precio no disponible"
-        
+                WebDriverWait(driver, 3, poll_frequency=.45).until(lambda d: d.execute_script("""
+                    const el = document.querySelector('.opcionPrecio.selected .ped, #detallePrecio [itemprop="price"], #detallePrecio .precio-final');
+                    return el && /[1-9]/.test(el.content || el.textContent);
+                """))
+            except TimeoutException:
+                pass
+            prices = extract_prices(driver.page_source)
+            if not prices['source_price'] and driver.find_elements(
+                    By.CSS_SELECTOR, 'link[itemprop="availability"][href$="/OutOfStock"], #detallePrecio .agotado'):
+                skip_book_url(url_libro, 'Ejemplar agotado en BuscaLibre.')
+                driver.close()
+                driver.switch_to.window(ventana_original)
+                return None
+        cost = prices['source_price']
+        info_completa.update(prices)
+        # price_original remains the supplier cost, never the crossed list price.
+        info_completa['precio_original'] = f"$ {cost:,.2f}" if cost else "Precio no disponible"
+        info_completa['precio_actual'] = info_completa['precio_original']
+        info_completa['precio_con_envio'] = (
+            marketing_price(cost + ganancia_envio, cost) if cost else 'No disponible'
+        )
+
         selectores_imagen = [
             ".imagen-producto img", ".product-image img", ".libro-imagen img",
             ".cover img", ".portada img", "img[src*='cover']", "img[src*='libro']",
@@ -268,101 +265,125 @@ def extraer_detalle_libro(driver, url_libro, numero_producto, ganancia_envio: fl
 
         info_completa.update(extraer_entrega_buscalibre(driver))
         
-        info_completa['url_libro'] = url_libro
+        info_completa['url_libro'] = driver.current_url or url_libro
+        info_completa['formato'] = product_format(driver.page_source, 'buscalibre') or 'No disponible'
         
         driver.close()
         driver.switch_to.window(ventana_original)
+        if digital_reason(info_completa):
+            skip_book_url(url_libro, 'Libro digital excluido del catálogo.')
+            return None
         return info_completa
     except Exception as e:
         print(f"Error extrayendo detalle: {e}")
         try:
-            driver.close()
-            driver.switch_to.window(driver.window_handles[0])
+            if driver.current_window_handle != ventana_original:
+                driver.close()
+            driver.switch_to.window(ventana_original)
         except:
             pass
         return None
 
 
-def search_buscalibre_sync(query: str, max_results: int = 5, ganancia_envio: float = 200) -> Dict[str, Any]:
-    driver = setup_chrome_driver()
+from scraper_checkpoint import pending_book_urls
+
+
+def search_buscalibre_sync(
+    query: str,
+    max_results: int=15,
+    ganancia_envio: float = 200,
+    on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """Search BuscaLibre and optionally publish each completed product immediately."""
+    from scraper_session import acquire, release
+    driver = acquire(setup_chrome_driver)
     results = []
     try:
-        driver.get("https://www.buscalibre.com.mx/")
-        import time
-        time.sleep(2)
-        
-        wait = WebDriverWait(driver, 15)
-        search_box = None
-        for by, selector in [(By.ID, "inputSearch"), (By.NAME, "q"), (By.CSS_SELECTOR, "input[type='search']"), (By.CSS_SELECTOR, "input[placeholder*='Buscar']"), (By.XPATH, "//input[contains(@class, 'search')]")]:
+        from scraper_checkpoint import saved_plan
+        urls = saved_plan()
+        if not urls:
+            driver.get("https://www.buscalibre.com.mx/")
+            wait = WebDriverWait(driver, 15)
+            selectors = "#inputSearch, input[name='q'], input[type='search'], input[placeholder*='Buscar'], input[class*='search']"
+            search_box = wait.until(lambda d: next((el for el in d.find_elements(By.CSS_SELECTOR, selectors)
+                                                    if el.is_displayed() and el.is_enabled()), False))
+            search_box.clear()
+            search_box.send_keys(query)
+            buttons = driver.find_elements(By.ID, 'botonBuscarHeader')
+            if buttons and buttons[0].is_displayed() and buttons[0].is_enabled():
+                buttons[0].click()
+            else:
+                search_box.submit()
+            products = wait.until(EC.presence_of_all_elements_located((By.CSS_SELECTOR, ".box-producto")))[:max_results]
+            # One WebDriver round trip for the entire results page.
+            urls = driver.execute_script("""
+                return arguments[0].map(card => card.querySelector(
+                    'a[href*="/libro-"],a[href*="/product"]')?.href || null)
+            """, products)
+            urls = [url or extraer_url_libro(card) for card, url in zip(products, urls)]
+            if not any(urls):
+                return {"results": [], "error": "No se pudieron validar los enlaces de BuscaLibre."}
+        for i, url in enumerate(pending_book_urls([u for u in urls if u]), 1):
             try:
-                search_box = wait.until(EC.presence_of_element_located((by, selector)))
-                break
-            except TimeoutException:
-                continue
-        
-        if not search_box:
-            return {"results": [], "error": "Search box not found"}
-        
-        search_box.click()
-        time.sleep(0.5)
-        for char in query:
-            search_box.send_keys(char)
-            time.sleep(0.05)
-        time.sleep(0.5)
-        
-        try:
-            search_btn = wait.until(EC.element_to_be_clickable((By.ID, "botonBuscarHeader")))
-            search_btn.click()
-        except:
-            search_box.submit()
-        
-        time.sleep(3)
-        
-        productos = wait.until(EC.presence_of_all_elements_located((By.CSS_SELECTOR, ".box-producto")))
-        productos = productos[:max_results]
-        
-        for i, producto in enumerate(productos, 1):
-            try:
-                url = extraer_url_libro(producto)
                 if not url:
                     continue
                 detail = extraer_detalle_libro(driver, url, i, ganancia_envio)
                 if not detail:
                     continue
                 available = detail.get('precio_con_envio', 'No disponible') != 'No disponible'
-                results.append({
+                book = {
                     "title": detail.get('nombre', 'No disponible'),
                     "author": detail.get('autor', 'No disponible'),
                     "price": detail.get('precio_con_envio', 'No disponible'),
                     "price_original": detail.get('precio_original', 'No disponible'),
+                    "source_price": detail.get('source_price', 0),
+                    "supplier_list_price": detail.get('supplier_list_price', 0),
+                    "markup_mxn": ganancia_envio,
+                    "source": "buscalibre",
                     "currency": "MXN",
                     "availability": available,
+                    "price_includes_shipping": available,
                     "url": detail.get('url_libro', ''),
                     "image_url": detail.get('url_imagen_hq', ''),
                     "editorial": detail.get('editorial', 'No disponible'),
+                    "format": detail.get('formato', 'No disponible'),
                     "pages": detail.get('num_paginas', 'No disponible'),
                     "description": detail.get('descripcion', 'No disponible'),
                     "delivery_estimate": detail.get('delivery_estimate', 'No disponible'),
                     "delivery_dates": detail.get('delivery_dates', []),
-                })
-                time.sleep(1)
+                }
+                results.append(book)
+
+                # The product page has now been read completely.  Notify the
+                # caller before moving to the next page so catalog persistence
+                # never has to wait for the entire search batch.
+                if on_result:
+                    try:
+                        on_result(book)
+                    except Exception as callback_error:
+                        print(f"Error publishing product {i}: {callback_error}")
             except Exception as e:
                 print(f"Error extracting product {i}: {e}")
                 continue
     except Exception as e:
         return {"results": [], "error": str(e)}
     finally:
-        driver.quit()
+        release(driver)
     return {"results": results}
 
 
-async def search_buscalibre(query: str, max_results: int = 5, ganancia_envio: float = 200) -> Dict[str, Any]:
+async def search_buscalibre(
+    query: str,
+    max_results: int=15,
+    ganancia_envio: float = 200,
+    on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
     async with _search_semaphore:
         try:
             # Add 120 second timeout to prevent hanging
             return await asyncio.wait_for(
-                asyncio.to_thread(search_buscalibre_sync, query, max_results, ganancia_envio),
-                timeout=120.0
+                asyncio.to_thread(search_buscalibre_sync, query, max_results, ganancia_envio, on_result),
+                timeout=None if os.getenv("SCRAPER_PROGRESS_FILE") else 120.0
             )
         except asyncio.TimeoutError:
             return {"results": [], "error": "Search timed out after 120 seconds"}

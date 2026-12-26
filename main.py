@@ -5,6 +5,8 @@ import logging
 import os
 import asyncio
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
@@ -19,12 +21,31 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from buscalibre_tool import search_buscalibre
+from customer_lifecycle import FacebookInput, eligible, route, subscription
+from messenger_channel import messenger_router
+from meta_workflow import create_meta_workflow
+from meta_webhook_bridge import sync_forever as sync_meta_webhooks
 from catalog_generator import FacebookAdGenerator
 from llm_provider import LLMProvider, get_llm_provider
-from mercadolibre import search_mercadolibre
+from scrappers.scrapperMercadoLibre import search_mercadolibre
+from scrappers.scrapperAbeBooks import search_abebooks
+from scrappers.scrapperAmazon import search_amazon
+from scrappers.scrapperTobeiraDeOza import search_tobeiradeoza
+from scrappers.scrapperGandhi import search_gandhi
+from scrappers.scrapperLibreroEnAndanzas import search_libreroenandanzas
+from international_shipping import router as shipping_router
+from scrappers.scrapperPatricks import search_patricks
+from scrappers.scrapperValhalla import search_valhalla
+from scrappers.scrapperPorrua import search_porrua
+from sales_router import SalesRouter, catalog_matches
+from default_queries import DEFAULT_QUERIES
+from catalog_jobs import CatalogJobs
+from catalog_cache import catalog_router
 from chrome_manager import ensure_chrome_debugging, terminate_chrome_debugging
 
 load_dotenv()
+from firestore_catalog import catalog_writer, persist_catalog_books
+
 logger = logging.getLogger(__name__)
 BEHAVIOR_CONFIG_PATH = Path(
     os.getenv("ASSISTANT_BEHAVIOR_CONFIG", Path(__file__).with_name("behavior.json"))
@@ -52,6 +73,7 @@ def _load_pricing_config() -> Dict[str, float]:
 _pricing_config = _load_pricing_config()
 
 
+
 async def get_pricing_config() -> Dict[str, float]:
     async with _pricing_lock:
         return dict(_pricing_config)
@@ -76,7 +98,7 @@ def _migrate_conversations(data: Dict) -> Dict:
         name = conv.get("client_name") or conv.get("sender_name")
         if not name:
             continue
-        profile = clients.setdefault(name.lower().strip(), {
+        profile = clients.setdefault(conv.get("customer_id") or name.lower().strip(), {
             "name": name,
             "first_seen": conv.get("created_at"),
             "last_seen": conv.get("created_at"),
@@ -95,7 +117,7 @@ async def load_conversations() -> Dict:
             with CONVERSATIONS_FILE.open("r", encoding="utf-8") as f:
                 data = json.load(f)
             return _migrate_conversations(data)
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             return {"clients": {}, "conversations": []}
 
 
@@ -109,6 +131,7 @@ async def save_conversations(data: Dict) -> None:
             temporary_file.replace(CONVERSATIONS_FILE)
         except OSError as exc:
             logger.error("Failed to save conversations: %s", exc)
+            raise
 
 
 async def add_message_to_conversation(
@@ -138,7 +161,7 @@ async def add_message_to_conversation(
     if resolved_client_name:
         conv.setdefault("client_name", resolved_client_name)
         # Update client profile
-        normalized_name = resolved_client_name.lower().strip()
+        normalized_name = conv.get("customer_id") or resolved_client_name.lower().strip()
         if normalized_name not in clients:
             clients[normalized_name] = {
                 "name": resolved_client_name,
@@ -160,6 +183,7 @@ async def add_message_to_conversation(
     if search_results:
         message["search_results"] = search_results
     conv["messages"].append(message)
+    conv["pending_response"] = role == "assistant"
     conv["updated_at"] = datetime.now(ZoneInfo(ASSISTANT_TIMEZONE)).isoformat()
     
     data["clients"] = clients
@@ -191,10 +215,8 @@ async def get_client_conversations(client_name: str) -> List[Dict]:
     clients = data.get("clients", {})
     normalized_name = client_name.lower().strip()
     
-    if normalized_name not in clients:
-        return []
-    
-    conversation_ids = clients[normalized_name].get("conversation_ids", [])
+    matching = [p for p in clients.values() if p.get("name", "").strip().casefold() == normalized_name.casefold()]
+    conversation_ids = {cid for p in matching for cid in p.get("conversation_ids", [])}
     conversations = data.get("conversations", [])
     return [c for c in conversations if c["id"] in conversation_ids]
 
@@ -286,6 +308,7 @@ def generate_catalog_images(results: List[Dict], client_name: str = "", query: s
                 "nombre": result.get("title", "Libro disponible"),
                 "autor": result.get("author", ""),
                 "precio_con_envio": result.get("price", "Consultar precio"),
+                "entrega": result.get("delivery_estimate", ""),
                 "numero": index,
             },
             scheme_index=index - 1,
@@ -358,7 +381,7 @@ def extract_query_fallback(message: str) -> Optional[str]:
     query = re.sub(
         r"^\s*(?:hola[,! ]*)?"
         r"(?:(?:estoy|ando)\s+)?(?:busco|buscas|buscando|buscar|quiero|quisiera|necesito)\s+"
-        r"(?:(?:algo|un libro|el libro|la novela)\s+)?(?:de\s+)?",
+        r"(?:(?:algo|un libro|el libro|la novela|el de|la de)\s+)?(?:de\s+)?",
         "",
         clean_message,
         flags=re.IGNORECASE,
@@ -730,13 +753,13 @@ class Agent:
             return "No tengo esa información registrada. Si gusta, puedo consultar el libro de nuevo."
         return " ".join(response.strip().split()) or "No tengo esa información registrada."
 
-    async def handle_message(self, message: str, session_id: Optional[str] = None) -> Tuple[str, List[str], str, List[Dict]]:
+    async def handle_message(self, message: str, session_id: Optional[str] = None, *, query_override: Optional[str] = None, context_override: str = "") -> Tuple[str, List[str], str, List[Dict]]:
         # Extract sender name from message
         sender_name = await self.extract_sender_name(message)
         
         # If we have a session_id, check for persisted name
         persisted_name = ""
-        conversation_context = ""
+        conversation_context = context_override
         previous_messages: List[Dict] = []
         previous_search_results: List[Dict] = []
         last_book_query = ""
@@ -808,7 +831,7 @@ class Agent:
                 [],
             )
         
-        query = await self.extract_book_query(message, conversation_context)
+        query = query_override or await self.extract_book_query(message, conversation_context)
         
         # SMART FOLLOW-UP: Si el cliente pregunta por el mismo libro que buscó antes
         # y ya tenemos el precio, usar template de seguimiento
@@ -828,17 +851,53 @@ class Agent:
                 return await self.generate_context_response(message, conversation_context), [], name, []
             return self.behavior["no_book_query_response"], [], name, []
         
-        search_query = await self.enrich_book_query(query, conversation_context)
+        search_query = query if query_override else await self.enrich_book_query(query, conversation_context)
         if search_query != query:
             logger.info("Consulta enriquecida para búsqueda: %s", search_query)
         
         pricing_config = await get_pricing_config()
         ganancia_envio = pricing_config["ganancia_envio"]
         
+        # Persist each BuscaLibre product as soon as its detail page has been
+        # read. This avoids waiting for the rest of the Selenium batch (and
+        # the parallel Mercado Libre request) before the catalog is updated.
+        def save_buscalibre_result(book: Dict) -> None:
+            if not getattr(catalog_writer, "enabled", False):
+                return
+            book_with_source = {**book, "source": "buscalibre"}
+            saved = persist_catalog_books([book_with_source], search_query)
+            logger.info(
+                "Saved BuscaLibre product immediately after detail extraction: %s (%d record).",
+                book_with_source.get("title", "Libro sin título"),
+                saved,
+            )
+
+        def save_mercadolibre_result(book: Dict) -> None:
+            if not getattr(catalog_writer, "enabled", False):
+                return
+            saved = persist_catalog_books([book], search_query)
+            logger.info(
+                "Saved Mercado Libre product immediately after detail extraction: %s (%d record).",
+                book.get("title", "Libro sin título"),
+                saved,
+            )
+
         # Buscar en paralelo en BuscaLibre y MercadoLibre
-        buscalibre_task = search_buscalibre(search_query, max_results=3, ganancia_envio=ganancia_envio)
+        buscalibre_task = search_buscalibre(
+            search_query,
+            max_results=15,
+            ganancia_envio=ganancia_envio,
+            on_result=save_buscalibre_result,
+        )
         debugger_address = os.getenv("MELI_CHROME_DEBUGGER_ADDRESS")
-        mercadolibre_task = search_mercadolibre(search_query, max_results=3, ganancia_envio=ganancia_envio, detailed=True, debugger_address=debugger_address)
+        mercadolibre_task = search_mercadolibre(
+            search_query,
+            max_results=15,
+            ganancia_envio=ganancia_envio,
+            on_result=save_mercadolibre_result,
+            debugger_address=debugger_address,
+        browser=os.getenv("MELI_BROWSER", "edge"),
+        )
         
         buscalibre_results, mercadolibre_results = await asyncio.gather(
             buscalibre_task, mercadolibre_task, return_exceptions=True
@@ -866,6 +925,20 @@ class Agent:
         if not results:
             logger.warning("Both searches returned no results")
             return self.behavior["no_results_response_template"].format(query=query, name=name), [], name, []
+
+        # Store every real result in the shared Firebase catalog.  Persistence
+        # is deliberately non-blocking for the customer response: unavailable
+        # credentials or a transient Firestore failure must not lose a search.
+        saved_books = await asyncio.to_thread(persist_catalog_books, results, search_query)
+        if saved_books:
+            logger.info("Saved %d catalog books to Firestore.", saved_books)
+        else:
+            logger.warning(
+                "Firestore did not save any of the %d results for query '%s'. "
+                "Check logs/firebase_catalog.log for the cause.",
+                len(results),
+                search_query,
+            )
         
         # Ordenar por precio (los que tienen precio primero, luego por precio ascendente)
         results.sort(key=lambda x: (x.get("price") == "No disponible", float(re.sub(r'[^0-9.]', '', str(x.get("price", "999999")))) if x.get("price") != "No disponible" else 999999))
@@ -888,6 +961,32 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    catalog_jobs.recover(auto_resume=True)
+    await deep_search.start()
+    await search_queue.start()
+    async def publish_catalog_directory():
+        from public_catalog_index import refresh_and_publish
+        while True:
+            if getattr(catalog_writer, 'enabled', False):
+                try:
+                    await asyncio.to_thread(refresh_and_publish, catalog_writer.db)
+                except Exception:
+                    logger.exception('No se pudo sincronizar el índice público del catálogo')
+            await asyncio.sleep(60)
+    public_index_task = asyncio.create_task(publish_catalog_directory())
+    async def publish_saved_books():
+        from public_catalog_index import publish_pending
+        while True:
+            if getattr(catalog_writer, 'enabled', False):
+                try:
+                    await asyncio.to_thread(publish_pending, catalog_writer.db)
+                except Exception:
+                    logger.exception('Publicación pendiente; se reintentará sin volver a insertar los libros')
+            await asyncio.sleep(10)
+    pending_index_task = asyncio.create_task(publish_saved_books())
+    meta_webhook_task = None
+    if os.getenv('META_WEBHOOK_SYNC_ENABLED', 'false').lower() == 'true' and getattr(catalog_writer, 'enabled', False):
+        meta_webhook_task = asyncio.create_task(sync_meta_webhooks(catalog_writer.db, ingest_meta_conversation, load_conversations))
     # Startup: ensure Chrome debugging is available
     auto_start = os.getenv("AUTO_START_CHROME_DEBUG", "false").lower() == "true"
     if auto_start:
@@ -904,6 +1003,16 @@ async def lifespan(app: FastAPI):
     
     yield
     
+    public_index_task.cancel()
+    pending_index_task.cancel()
+    await asyncio.gather(public_index_task, pending_index_task, return_exceptions=True)
+    if meta_webhook_task:
+        meta_webhook_task.cancel()
+        await asyncio.gather(meta_webhook_task, return_exceptions=True)
+    meta_reader.stop()
+    await search_queue.stop()
+    await deep_search.stop()
+    await catalog_jobs.shutdown()
     # Shutdown: close httpx client and Chrome debugging
     if hasattr(llm_provider, 'close'):
         await llm_provider.close()
@@ -918,6 +1027,89 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+
+catalog_jobs = CatalogJobs()
+from deep_search import DeepSearchWorker
+deep_search = DeepSearchWorker(getattr(catalog_writer, 'db', None), catalog_jobs)
+app.include_router(deep_search.router())
+from search_queue import SearchQueueWorker
+search_queue = SearchQueueWorker(getattr(catalog_writer, 'db', None), catalog_jobs)
+app.include_router(search_queue.router())
+app.include_router(catalog_jobs.router())
+
+@app.post('/all',status_code=202,tags=['Scrapers'],summary='Ejecutar o reanudar todas las librerías')
+async def all_catalog_scrapers(query:str|None=None,restart:bool=False):
+    return catalog_jobs.dispatch_all(query,restart)
+
+app.include_router(shipping_router)
+app.include_router(catalog_router())
+from catalog_import import import_router
+from manual_catalog import manual_catalog_router
+app.include_router(import_router(persist_catalog_books, margin_provider=lambda:_pricing_config['ganancia_envio']))
+app.include_router(manual_catalog_router(persist_catalog_books, queue_index=True))
+
+
+async def search_meta_mercadolibre(query, **kwargs):
+    return await search_mercadolibre(query, **kwargs, browser=os.getenv("MELI_BROWSER", "edge"),
+                                    debugger_address=os.getenv("MELI_CHROME_DEBUGGER_ADDRESS"))
+
+
+def learned_business_context():
+    try:
+        insights = json.loads(Path(__file__).with_name('reports').joinpath('customer_insights.json').read_text(encoding='utf-8'))
+        return f"Tono: {insights['tone']}. Consultas frecuentes: {', '.join(list(insights['topics'])[:4])}. " + ' '.join(insights['recommendations'][:3])
+    except (OSError, ValueError, KeyError):
+        return 'Atención cercana y respetuosa. Confirmar datos reales, acompañar la compra y respetar el consentimiento.'
+
+
+sales_router = SalesRouter(llm_provider, {
+    "buscalibre": search_buscalibre, "mercadolibre": search_meta_mercadolibre,
+    "abebooks": search_abebooks, "amazon": search_amazon,
+    "tobeiradeoza": search_tobeiradeoza,
+    "gandhi": search_gandhi,
+    "libreroenandanzas": search_libreroenandanzas,
+    "valhalla": search_valhalla,
+    "patricksrarebooks": search_patricks,
+    "porrua": search_porrua,
+}, persist_catalog_books, generate_catalog_images, get_pricing_config, extract_query_fallback, learned_business_context,
+   catalog_lookup=catalog_matches)
+
+
+async def generate_meta_draft(name, messages, latest, report=None):
+    async def noop(**updates):
+        pass
+    return await sales_router.run(name, messages, latest, report or noop)
+
+
+async def route_sales_message(message, session_id):
+    """Las consultas manuales usan las mismas siete fuentes que Meta."""
+    data = await load_conversations()
+    conversation = next(c for c in data["conversations"] if c["id"] == session_id)
+    name = conversation.get("client_name") or "cliente"
+    messages = conversation["messages"]
+    previous = messages[:-1]
+    if re.search(r"\b(pagar|pago|pagos|comprar|compra|pedido|transferencia|comprobante|deposito|depósito)\b", message, re.I):
+        selected = selected_result_from_message(message, latest_search_results(previous))
+        response = purchase_selected_result_response(selected, agent.purchase_and_shipping_response()) if selected else agent.purchase_and_shipping_response()
+        return response, [], name, []
+    if is_delivery_question(message):
+        answer = latest_delivery_answer(previous)
+        return answer or "No tengo un plazo de entrega confirmado para esta conversación. Puedo consultar de nuevo el libro.", [], name, []
+    clean = re.sub(r"^.{1,120}?\s+dice\s*:\s*", "", message, count=1, flags=re.I)
+    response, images, results = await generate_meta_draft(name, messages, clean)
+    return response, images, name, results
+
+
+@app.get("/llm/status")
+async def llm_queue_status():
+    return llm_provider.queue_status()
+
+
+meta_router, meta_reader, ingest_meta_conversation = create_meta_workflow(
+    load_conversations, save_conversations, generate_meta_draft
+)
+app.include_router(meta_router)
+app.include_router(messenger_router(load_conversations, save_conversations))
 
 app.add_middleware(
     CORSMiddleware,
@@ -949,6 +1141,11 @@ class ConversationSummary(BaseModel):
     updated_at: Optional[str] = None
     preview: str
     client_name: Optional[str] = None
+    pending_response: bool = False
+
+
+class ManualSentInput(BaseModel):
+    timestamp: str
 
 
 class Conversation(BaseModel):
@@ -956,6 +1153,42 @@ class Conversation(BaseModel):
     created_at: str
     client_name: Optional[str] = None
     messages: List[Dict]
+
+
+@app.get("/facebook/customers")
+async def facebook_customers():
+    data = await load_conversations()
+    return [{"name": p["name"], "eligible": eligible(p), "status": subscription(p)["status"]}
+            for p in data["clients"].values()]
+
+
+@app.post("/facebook/interactions")
+async def facebook_interaction(request: FacebookInput):
+    name = " ".join(request.name.split())
+    message = request.message.strip()
+    if not name or (request.action == "message" and not message):
+        raise HTTPException(422, "Indica el nombre y el mensaje del cliente.")
+    data = await load_conversations()
+    now = datetime.now(ZoneInfo(ASSISTANT_TIMEZONE)).isoformat()
+    key = next((k for k,p in data["clients"].items() if " ".join(p.get("name", k).split()).casefold() == name.casefold()), name.lower())
+    profile = data["clients"].setdefault(key, dict(name=name, first_seen=now, conversation_ids=[]))
+    events = profile.setdefault("events", [])
+    event_id = str(request.request_id)
+    previous = next((e for e in events if e["id"] == event_id), None)
+    if previous:
+        return {"response": previous["response"], "subscription": subscription(profile), "history": events[-8:]}
+    if request.action == "invite":
+        if not eligible(profile):
+            raise HTTPException(409, "Este cliente no es elegible para otra invitación.")
+        intent = "invitacion"
+        response = f"¡Hola, {name}! Hace tiempo nos contactaste por un libro. ¿Te gustaría recibir recomendaciones semanales según tus gustos? Cuéntanos qué géneros o autores te gustan. Si no te interesa, responde NO. Puedes darte de baja en cualquier momento escribiendo CANCELAR."
+        subscription(profile).update(status="AWAITING_RESPONSE", invited_at=now)
+    else:
+        intent, response = route(profile, message, now)
+        profile["last_seen"] = now
+    events.append(dict(id=event_id, at=now, channel="Messenger", intent=intent, message=message, response=response))
+    await save_conversations(data)
+    return {"response": response, "subscription": subscription(profile), "history": events[-8:]}
 
 
 @app.post("/message", response_model=MessageResponse)
@@ -971,14 +1204,13 @@ async def receive_message(request: MessageRequest) -> MessageResponse:
         )
         
         # Handle message with session for name persistence
-        response, catalog_images, sender_name, search_results = await agent.handle_message(
+        response, catalog_images, sender_name, search_results = await route_sales_message(
             request.message,
             session_id,
         )
         
         # Get greeting with name
-        greeting = get_greeting(agent.behavior, sender_name)
-        response_with_greeting = f"{greeting} {response}"
+        response_with_greeting = response
         
         # Save name to conversation if we have a new one
         if sender_name:
@@ -1029,6 +1261,7 @@ async def list_conversations() -> List[ConversationSummary]:
             updated_at=conv.get("updated_at", conv["created_at"]),
             preview=preview,
             client_name=conv.get("client_name") or conv.get("sender_name"),
+            pending_response=bool(conv.get("pending_response", False)),
         ))
     return summaries
 
@@ -1055,6 +1288,20 @@ async def delete_conversation(conversation_id: str) -> Dict[str, str]:
     data["conversations"] = conversations
     await save_conversations(data)
     return {"status": "deleted"}
+
+
+@app.post("/conversations/{conversation_id}/sent")
+async def mark_manual_sent(conversation_id: str, body: ManualSentInput):
+    data = await load_conversations()
+    conv = next((c for c in data["conversations"] if c["id"] == conversation_id), None)
+    if not conv:
+        raise HTTPException(404, "Conversación no encontrada.")
+    latest = conv.get("messages", [])[-1] if conv.get("messages") else {}
+    if latest.get("role") != "assistant" or latest.get("timestamp") != body.timestamp:
+        raise HTTPException(409, "Hay un mensaje más reciente. Revisa el borrador actual.")
+    conv.update(pending_response=False, manually_sent_at=datetime.now(ZoneInfo(ASSISTANT_TIMEZONE)).isoformat())
+    await save_conversations(data)
+    return {"status": "sent"}
 
 
 @app.get("/health")
@@ -1139,7 +1386,25 @@ app.add_middleware(CatalogCORSMiddleware)
 app.mount("/catalogos", StaticFiles(directory=CATALOG_DIR), name="catalogos")
 
 
+# Mercado Pago is isolated from the scraper and agent lifecycle.
+from mercado_pago import install_payments
+install_payments(app, getattr(catalog_writer, 'db', None))
+
+from promotions import promotion_router
+app.include_router(promotion_router(getattr(catalog_writer, 'db', None)))
+from catalog_price_editor import price_editor_router
+app.include_router(price_editor_router(getattr(catalog_writer, 'db', None)))
+from catalog_campaigns import campaign_router
+app.include_router(campaign_router())
+from affiliates import affiliates_router
+app.include_router(affiliates_router(getattr(catalog_writer, 'db', None)))
+
+from card_exports import card_exports_router, install_daily_card_export
+app.include_router(card_exports_router())
+install_daily_card_export(app)
+
+
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000, loop='server_runtime:event_loop')
