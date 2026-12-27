@@ -28,6 +28,10 @@ class MercadoLibreShippingTests(unittest.TestCase):
         self.assertEqual(_delivery_from_page(html, 'Envío gratis en otro producto'),
                          ('Fecha de entrega por confirmar', False))
 
+    def test_first_order_shipping_does_not_remove_allowance(self):
+        html = '<div class="ui-pdp-shipping">Llega gratis mañana por ser tu primera compra</div>'
+        self.assertFalse(product_shipping(html)[1])
+
 
 if __name__ == '__main__':
     unittest.main()

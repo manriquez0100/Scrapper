@@ -29,12 +29,9 @@ def catalog_search_url(query):
 
 def welcome_message(name, query):
     first_name = name.strip().split()[0] if name.strip() else ''
-    return (f'¡Hola, {first_name}! Qué gusto saludarle. 😊\n\n'
-            'Somos Los libros de la buena memoria. Le ayudamos a encontrar títulos difíciles de conseguir '
-            'en distintas librerías y los llevamos hasta la puerta de su casa.\n\n'
-            f'Nuestro equipo comenzará la búsqueda de «{query}». Puede tomar entre 20 minutos y algunas horas; en cuanto tengamos opciones '
-            'con precio y entrega, se las compartiremos por aquí.\n\n'
-            f'Mientras tanto, puede conocer nuestras ofertas aquí: {meta_store_url()}')
+    greeting = f'¡Hola, {first_name}!' if first_name else '¡Hola!'
+    return (f'{greeting} 😊 Con mucho gusto comenzaremos a buscar «{query}».\n\n'
+            'En un plazo máximo de un día le tendremos una respuesta.')
 
 
 def normalized(value):
@@ -197,13 +194,14 @@ def catalog_matches(request):
 
 
 class SalesRouter:
-    def __init__(self, llm, sources, persist, catalog, pricing, fallback, insights=None, catalog_lookup=None):
+    def __init__(self, llm, sources, persist, catalog, pricing, fallback, insights=None, catalog_lookup=None, source_enabled=None):
         self.llm, self.sources, self.persist, self.catalog = llm, sources, persist, catalog
         self.pricing, self.fallback = pricing, fallback
         self.browser_slots = asyncio.Semaphore(2)
         self.model = os.getenv('LM_STUDIO_ROUTER_MODEL', 'google/gemma-4-e4b')
         self.insights = insights or (lambda: '')
         self.catalog_lookup = catalog_lookup
+        self.source_enabled = source_enabled or (lambda kind: True)
 
     async def interpret(self, messages, latest):
         current = normalized(latest)
@@ -342,6 +340,8 @@ class SalesRouter:
         source_status, all_books = {}, []
         async def search(source, searcher):
             async with self.browser_slots:
+                if not self.source_enabled(source):
+                    return
                 source_status[source] = {'status': 'running', 'count': 0}
                 await report(sources=dict(source_status))
                 found = []
@@ -352,6 +352,8 @@ class SalesRouter:
                     found.append(item)
                 try:
                     extra = {'title_query': request['query'], 'author': request['author']} if source == 'abebooks' else {}
+                    if not self.source_enabled(source):
+                        return
                     payload = await searcher(query, max_results=max(1, min(15, int(os.getenv('META_QUOTE_RESULTS_PER_SOURCE', '5')))),
                                              ganancia_envio=margin, on_result=on_result, **extra)
                     found.extend({**book, 'source': source} for book in payload.get('results', []) if isinstance(book, dict))
@@ -365,7 +367,7 @@ class SalesRouter:
         source_priority = ('buscalibre', 'amazon', 'mercadolibre', 'porrua',
                            'libreroenandanzas', 'valhalla', 'abebooks',
                            'gandhi', 'tobeiradeoza', 'patricksrarebooks')
-        ordered = sorted(self.sources.items(), key=lambda item: source_priority.index(item[0])
+        ordered = sorted(((kind, fn) for kind, fn in self.sources.items() if self.source_enabled(kind)), key=lambda item: source_priority.index(item[0])
                          if item[0] in source_priority else len(source_priority))
         async def check_catalog():
             if not self.catalog_lookup: return []
@@ -419,6 +421,9 @@ class SalesRouter:
                                ('condition', 'Estado'), ('delivery_estimate', 'Entrega estimada')]:
                 value = book.get(key)
                 if value and value != 'No disponible':
+                    if key == 'delivery_estimate':
+                        from delivery import delivery_estimate
+                        value = delivery_estimate(value)
                     if key == 'price' and isinstance(value, (int, float)):
                         value = f'${value:,.2f}'
                     details.append(f'{label}: {value}')

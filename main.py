@@ -894,29 +894,20 @@ class Agent:
                     and all(word in text for word in words))
 
         # Start with the source that can provide a complete quote quickly.
-        buscalibre_task = search_buscalibre(
-            search_query,
-            max_results=15,
-            ganancia_envio=ganancia_envio,
-            on_result=save_buscalibre_result,
-            first_valid=ready_quote,
-        )
-        debugger_address = os.getenv("MELI_CHROME_DEBUGGER_ADDRESS")
-        mercadolibre_task = search_mercadolibre(
-            search_query,
-            max_results=3,
-            ganancia_envio=ganancia_envio,
-            debugger_address=debugger_address,
-        )
-        
-        buscalibre_results = await buscalibre_task
+        buscalibre_results = {'results': []}
+        mercadolibre_results = {'results': []}
+        if catalog_jobs.enabled('buscalibre'):
+            buscalibre_results = await search_buscalibre(
+                search_query, max_results=15, ganancia_envio=ganancia_envio,
+                on_result=save_buscalibre_result, first_valid=ready_quote)
         buscalibre_books = buscalibre_results.get('results', []) if isinstance(buscalibre_results, dict) else []
         if any(ready_quote(book) for book in buscalibre_books):
-            mercadolibre_results = {'results': []}
             buscalibre_results = {'results': [next(book for book in buscalibre_books if ready_quote(book))]}
-        else:
-            mercadolibre_results = await mercadolibre_task
-        
+        elif catalog_jobs.enabled('mercadolibre'):
+            mercadolibre_results = await search_mercadolibre(
+                search_query, max_results=3, ganancia_envio=ganancia_envio,
+                debugger_address=os.getenv("MELI_CHROME_DEBUGGER_ADDRESS"))
+
         # Procesar resultados de BuscaLibre
         results = []
         if isinstance(buscalibre_results, dict) and not buscalibre_results.get("error"):
@@ -979,7 +970,6 @@ from contextlib import asynccontextmanager
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     catalog_jobs.recover(auto_resume=True)
-    await deep_search.start()
     await search_queue.start()
     async def publish_catalog_directory():
         from public_catalog_index import refresh_and_publish
@@ -1028,7 +1018,6 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(meta_webhook_task, return_exceptions=True)
     meta_reader.stop()
     await search_queue.stop()
-    await deep_search.stop()
     await catalog_jobs.shutdown()
     # Shutdown: close httpx client and Chrome debugging
     if hasattr(llm_provider, 'close'):
@@ -1046,11 +1035,11 @@ app = FastAPI(
 )
 
 catalog_jobs = CatalogJobs()
-from deep_search import DeepSearchWorker
-deep_search = DeepSearchWorker(getattr(catalog_writer, 'db', None), catalog_jobs)
-app.include_router(deep_search.router())
-from search_queue import SearchQueueWorker
-search_queue = SearchQueueWorker(getattr(catalog_writer, 'db', None), catalog_jobs)
+import arepo_requests
+arepo_requests.load_profiles = load_conversations
+app.include_router(arepo_requests.router)
+from local_search_queue import LocalSearchQueue
+search_queue = LocalSearchQueue()
 app.include_router(search_queue.router())
 app.include_router(catalog_jobs.router())
 
@@ -1089,7 +1078,7 @@ sales_router = SalesRouter(llm_provider, {
     "patricksrarebooks": search_patricks,
     "porrua": search_porrua,
 }, partial(persist_catalog_books, queue_index=True), generate_catalog_images, get_pricing_config, extract_query_fallback, learned_business_context,
-   catalog_lookup=catalog_matches)
+   catalog_lookup=catalog_matches, source_enabled=catalog_jobs.enabled)
 
 
 async def generate_meta_draft(name, messages, latest, report=None):

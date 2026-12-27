@@ -9,6 +9,7 @@ import os
 import random
 import re
 from contextlib import asynccontextmanager, closing
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -497,7 +498,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
                         if search is None:
                             search = {"key": query_key, "request": snapshot["latest_message"], "created_at": now()}
                             searches.append(search)
-                        search.update(status="RESULTS_FOUND" if results else "SEARCHING_BOOK", results_count=len(results))
+                        search.update(status="RESULTS_FOUND" if results else "SEARCHING_BOOK", results_count=len(results),
+                                      updated_at=now())
                     completed_draft = {'response': response, 'catalog_images': images,
                                        'results': results, 'intent': intent, 'processed_at': now()}
                     state['search_in_progress'] = False
@@ -564,6 +566,10 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
                 "name": snapshot["name"], "first_seen": now(), "conversation_ids": [],
             })
             previous = profile.get("meta", {})
+            # A recent scan often returns the same conversations for hours.
+            # Keep the old values of this one client, including delivery receipts,
+            # so a no-op scan need not rewrite the entire local archive.
+            before = deepcopy(profile) if recent_inbox and previous else None
             baseline = bool(previous.get('fingerprint'))
             if discovered_only:
                 fingerprint = previous.get('fingerprint', '')
@@ -658,7 +664,10 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             settings = load_settings()
             if not historical_import and not discovered_only and incoming and (baseline or live_new_thread or recent_inbox):
                 if validate_url(snapshot['url']) == snapshot['thread_id']:
-                    outbox.observe(settings, profile, snapshot, changed)
+                    # A freshly discovered message may already have been cached
+                    # by an archive scan. Only promote it on a live inbox read.
+                    live_pending = recent_inbox and last_is_user and previous.get('status') == 'history'
+                    outbox.observe(settings, profile, snapshot, changed or live_pending)
             if not any(validate_url(url) == snapshot['thread_id'] for url in settings['urls']):
                 settings['urls'].append(snapshot['url'])
             if snapshot.get('history_complete'):
@@ -674,10 +683,15 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             if conv is None:
                 conv = {"id": session_id, "created_at": now(), "messages": []}
                 data["conversations"].append(conv)
-            conv.update(customer_id=key, client_name=profile["name"], updated_at=now(), channel="Messenger importado",
-                        messages=[{"role": m["role"], "content": m["content"], "source_message_id": m["id"]} for m in state["messages"]])
+            imported = dict(customer_id=key, client_name=profile["name"], channel="Messenger importado",
+                            messages=[{"role": m["role"], "content": m["content"], "source_message_id": m["id"]} for m in state["messages"]])
             subscription(profile)
-            await save(data)
+            if before is not None:
+                before['last_seen'] = profile['last_seen']
+                before['meta']['imported_at'] = state['imported_at']
+            if before != profile or any(conv.get(k) != v for k, v in imported.items()):
+                conv.update(imported, updated_at=now())
+                await save(data)
         if history_changed or discovered_only:
             schedule_analysis()
         if not historical_import and state["status"] == "queued" and key not in tasks:

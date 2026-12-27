@@ -1,6 +1,6 @@
-import {accessToken,Firestore} from './firestore.js';
+import {accessToken} from './firestore.js';
 
-export async function deliverSearchPush(env,db=new Firestore(env),http=fetch){
+export async function deliverSearchPush(env,db,http=fetch){
   const prefix=env.MP_MODE==='test'?'test_':'';
   const rows=await db.query(prefix+'search_push_outbox',{
     fieldFilter:{field:{fieldPath:'status'},op:'EQUAL',value:{stringValue:'pendiente'}}

@@ -125,6 +125,7 @@ def prepare_catalog_book_document(book: Dict[str, Any], search_query: str) -> Di
         "category": _clean_text(book.get("category"), "Catálogo"),
         "format": _clean_text(book.get("format") or book.get("formato"), "No disponible"),
         "isbn": _clean_text(book.get("isbn")),
+        **({"language":_clean_text(book["language"])} if book.get("language") else {}),
         "edition": _clean_text(book.get("edition") or book.get("edicion")),
         "publicationYear": _clean_text(book.get("publicationYear") or book.get("year") or book.get("anio")),
         "actualPhotoUrl": images[0] if images and book.get("actual_photo") is True and images[0] == book.get("image_url", "").strip() else "",
@@ -151,7 +152,7 @@ def prepare_catalog_book_document(book: Dict[str, Any], search_query: str) -> Di
         "priceIncludesShipping": book.get("price_includes_shipping"),
         **({"shippingDestination": "MX" if book.get("confirmed_mx_delivery") is True
            and book.get("supplier_availability") is True else None}
-           if book.get("source") == "mercadolibre" and "confirmed_mx_delivery" in book else {}),
+           if book.get("source") in ("mercadolibre","buscalibre") and "confirmed_mx_delivery" in book else {}),
         **({"supplierAvailability": bool(book["supplier_availability"])} if "supplier_availability" in book else {}),
         "shippingNotes": _clean_text(book.get("shipping_notes")),
         "shippingPriceUSD": book.get("shipping_price_usd"),

@@ -296,6 +296,10 @@ def search_buscalibre_sync(
     first_valid: bool = False,
 ) -> Dict[str, Any]:
     """Search BuscaLibre and optionally publish each completed product immediately."""
+    http_only = os.getenv('SCRAPER_HTTP_ONLY') == '1'
+    if http_only or os.getenv('SCRAPER_QUOTE_MODE') == '1':
+        from buscalibre_quotes import search_quote
+        return search_quote(query, max_results, ganancia_envio, on_result, setup_chrome_driver, http_only)
     from scraper_session import acquire, release
     driver = acquire(setup_chrome_driver)
     results = []

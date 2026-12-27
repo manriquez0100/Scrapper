@@ -1,5 +1,8 @@
 """Ejecución de CLI con progreso durable; nunca usa un modelo de lenguaje."""
 import asyncio
+import json
+import sqlite3
+from contextlib import closing
 import os
 from pathlib import Path
 import subprocess
@@ -12,7 +15,7 @@ from default_queries import DEFAULT_QUERIES
 from scraper_capacity import limit, BROWSERS, browser_slots, timestamp
 from scraper_session import SessionPool
 from quota_recovery import exhausted, PAUSED
-from scraper_checkpoint import ScanCheckpoint, atomic_json, read_checkpoint, progress_view, checkpoint_busy
+from scraper_checkpoint import ScanCheckpoint, read_checkpoint, progress_view, checkpoint_busy
 
 SOURCES = {'buscalibre':'poblar.py', 'mercadolibre':'scrapperMercadoLibre.py',
            'amazon':'scrapperAmazon.py', 'abebooks':'scrapperAbeBooks.py',
@@ -32,7 +35,11 @@ class CatalogJobs:
         self.backend = Path(__file__).resolve().parent
         self.folder = Path(folder) if folder else self.backend / 'logs' / 'scraper_jobs'
         self.manifest = self.folder / 'jobs.json'
-        self.jobs = read_checkpoint(self.manifest).get('jobs', {})
+        self.database = self.folder / 'catalog_jobs.sqlite3'
+        self.disabled = set()
+        self.power_locks = {kind: asyncio.Lock() for kind in SOURCES | SELLER_ONLY}
+        self.jobs = self.load_jobs()
+        self.revision = 0
         self.tasks, self.processes = {}, {}
         self.owner_lock = None
         self.idle_timeout = 20 * 60
@@ -41,8 +48,59 @@ class CatalogJobs:
         self.browser_slots = asyncio.Semaphore(limit('SCRAPER_BROWSER_LIMIT', 2, 4))
         self.sessions = SessionPool()
 
-    def persist(self):
-        atomic_json(self.manifest, {'jobs': self.jobs})
+    def load_jobs(self):
+        # Import the previous manifest once. Never replace a broken journal with
+        # an outdated JSON snapshot. Preserve insertion order for FIFO recovery.
+        if self.database.exists():
+            with closing(sqlite3.connect(self.database)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='disabled_sources'").fetchone():
+                    self.disabled = {row[0] for row in db.execute('SELECT kind FROM disabled_sources')}
+                if db.execute('PRAGMA user_version').fetchone()[0]:
+                    return {key:json.loads(body) for key,body in db.execute(
+                        'SELECT id,body FROM jobs ORDER BY rowid')}
+        return read_checkpoint(self.manifest).get('jobs', {})
+
+    def enabled(self, kind):
+        return kind not in self.disabled
+
+    def require_enabled(self, kind):
+        if not self.enabled(kind):
+            raise HTTPException(409, 'El scraper está apagado. Enciéndelo en el panel vendedor para usarlo.')
+
+    async def set_enabled(self, kind, enabled):
+        if kind not in self.power_locks:
+            raise HTTPException(404, 'Fuente no encontrada.')
+        async with self.power_locks[kind]:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
+                db.execute('CREATE TABLE IF NOT EXISTS disabled_sources(kind TEXT PRIMARY KEY)')
+                db.execute('DELETE FROM disabled_sources WHERE kind=?' if enabled else
+                           'INSERT OR IGNORE INTO disabled_sources(kind) VALUES(?)', (kind,))
+            if enabled:
+                self.disabled.discard(kind)
+            else:
+                # Block new starts before awaiting process termination. Keep each checkpoint.
+                self.disabled.add(kind)
+                ids = [j['id'] for j in self.jobs.values() if j['kind']==kind and j['status'] in ACTIVE]
+                await asyncio.gather(*(self.cancel(key) for key in ids))
+                for proc, (script, _) in list(self.sessions.idle.items()):
+                    if Path(script).name == (SOURCES | SELLER_ONLY)[kind]:
+                        self.sessions.discard(proc)
+            return {'kind':kind,'enabled':enabled}
+
+    def persist(self, job=None):
+        self.folder.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.database,timeout=10)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('PRAGMA user_version').fetchone()[0]:
+                db.execute('CREATE TABLE jobs(id TEXT PRIMARY KEY, body TEXT NOT NULL)')
+                db.execute('PRAGMA user_version=1')
+                job = None
+            items = [(job['id'],job)] if job else self.jobs.items()
+            db.executemany('''INSERT INTO jobs(id,body) VALUES(?,?)
+                ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE body<>excluded.body''',
+                ((key,json.dumps(value,ensure_ascii=False,separators=(',',':'))) for key,value in items))
+        self.revision += 1
 
     def recover(self, auto_resume=False):
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -73,7 +131,7 @@ class CatalogJobs:
             latest={}
             for job in self.jobs.values(): latest[job['kind']]=job
             for job in latest.values():
-                if job['status']=='interrupted' and not job.get('firebase_pause') and not job.get('resume_after_quota') and job.get('resume_on_start',True) and not job.get('deep_request_id') and not checkpoint_busy(job['progress_file']):
+                if self.enabled(job['kind']) and job['status']=='interrupted' and not job.get('firebase_pause') and not job.get('resume_after_quota') and job.get('resume_on_start',True) and not job.get('deep_request_id') and not checkpoint_busy(job['progress_file']):
                     self.resume(job['id'])
 
     def view(self, job):
@@ -113,6 +171,9 @@ class CatalogJobs:
         if requested and len(requested)>2000:
             raise HTTPException(422,'La búsqueda es demasiado larga.')
         requested_sources = [*SOURCES, *(SELLER_ONLY if requested else ())]
+        requested_sources = [kind for kind in requested_sources if self.enabled(kind)]
+        if not requested_sources:
+            raise HTTPException(409, 'Enciende al menos un scraper compatible con la búsqueda.')
         for kind in requested_sources:
             active=next((j for j in self.jobs.values() if j['kind']==kind and j['status'] in ACTIVE),None)
             if active:
@@ -168,9 +229,10 @@ class CatalogJobs:
             return urls[:15]
         return None
 
-    def start(self, kind, query=None, restart=False, environment=None, request_id=None):
+    def start(self, kind, query=None, restart=False, environment=None, request_id=None, recheck_urls=None):
         if kind not in (SOURCES | SELLER_ONLY):
             raise HTTPException(404, 'Fuente no encontrada.')
+        self.require_enabled(kind)
         existing = [j for j in self.jobs.values() if j['kind'] == kind and j['status'] in ACTIVE]
         parallel = (request_id and kind == 'buscalibre' and len(existing) < limit('SCRAPER_BUSCALIBRE_LIMIT', 2, 2)
                     and all(j.get('deep_request_id') and j['deep_request_id'] != request_id for j in existing))
@@ -193,6 +255,11 @@ class CatalogJobs:
         progress_file = self.folder / f'{identifier}.progress.json'
         checkpoint = ScanCheckpoint(queries, progress_file)
         listing = self.recent_listing(kind, query, environment) if request_id else None
+        if recheck_urls:
+            from quote_validation import listing_url
+            if not request_id or kind != 'buscalibre' or not all(listing_url(u) for u in recheck_urls):
+                raise HTTPException(422, 'Plan de verificación no válido.')
+            listing = [listing_url(u) for u in recheck_urls[:3]]
         if listing:
             checkpoint.state['book_plans'] = {'1': listing}
         checkpoint.write()
@@ -203,15 +270,19 @@ class CatalogJobs:
         if request_id:
             job['deep_request_id'] = request_id
             job['listing_reused'] = bool(listing)
+            job['quote_mode'] = True
+            if recheck_urls:
+                job['http_only'] = True
         self.jobs[identifier] = job
         if environment:
             job['environment'] = {key: value for key, value in environment.items() if key in ('FIREBASE_CATALOG_COLLECTION','FIREBASE_PUBLIC_INDEX_COLLECTION','CATALOG_CACHE_PATH')}
-        self.persist()
+        self.persist(job)
         self.tasks[identifier] = asyncio.create_task(self.run(job))
         return self.view(job)
 
     def resume(self, identifier):
         job = self.get(identifier)
+        self.require_enabled(job['kind'])
         if job['status'] in ACTIVE:
             return self.view(job)
         if checkpoint_busy(job['progress_file']):
@@ -224,12 +295,12 @@ class CatalogJobs:
         job.pop('resume_after_quota', None)
         job.update(status='queued', finished_at=None, exit_code=None, error='', cancel_requested=False,
                    attempts=job.get('attempts', 1)+1,resume_on_start=True)
-        self.persist()
+        self.persist(job)
         self.tasks[identifier] = asyncio.create_task(self.run(job))
         return self.view(job)
 
     async def run(self, job):
-        if job['kind'] in BROWSERS:
+        if job['kind'] in BROWSERS and not job.get('http_only'):
             async with self.browser_slots:
                 async with self.slots:
                     await self.execute(job)
@@ -239,30 +310,33 @@ class CatalogJobs:
 
     async def execute(self, job):
         identifier = job['id']
-        if job.get('cancel_requested'):
+        if job.get('cancel_requested') or not self.enabled(job['kind']):
             return
         if job['kind']=='mercadolibre' and job.get('deep_request_id'):
             job['ranked_quote'] = True
         job.update(status='running', started_at=now())
-        self.persist()
+        self.persist(job)
         session = None
         try:
-            env = {**os.environ, **job.get('environment', {}), 'CATALOG_BATCH_WORKER': '0' if (job.get('environment') or {}).get('CATALOG_CACHE_PATH') else '1',
+            env = {**os.environ, **job.get('environment', {}),
+                   'SCRAPER_QUOTE_MODE':'1' if job.get('deep_request_id') else '0',
+                   'SCRAPER_HTTP_ONLY':'1' if job.get('http_only') else '0',
+                    'CATALOG_BATCH_WORKER': '0' if (job.get('environment') or {}).get('CATALOG_CACHE_PATH') else '1',
                    'SCRAPER_PROGRESS_FILE': job['progress_file'], 'PYTHONUNBUFFERED':'1', 'PYTHONIOENCODING':'utf-8'}
             command = self.command(job)
-            reusable = (job.get('deep_request_id') and job['kind'] in BROWSERS and not job.get('environment')
+            reusable = (job.get('deep_request_id') and not job.get('http_only') and job['kind'] in BROWSERS and not job.get('environment')
                         and '--usar-perfil-edge' not in command and os.getenv('SCRAPER_REUSE_BROWSER','1') != '0')
             with Path(job['log_file']).open('ab') as output:
                 job['log_offset']=output.tell()
                 if reusable:
                     session = process = self.sessions.take(command, env, self.backend, browser_slots())
                 else:
-                    if job['kind'] in BROWSERS:
+                    if job['kind'] in BROWSERS and not job.get('http_only'):
                         self.sessions.close()
                     process = subprocess.Popen(command, cwd=self.backend, env=env, stdout=output, stderr=subprocess.STDOUT)
                 self.processes[identifier] = process
                 job['pid'] = process.pid
-                self.persist()
+                self.persist(job)
                 if session:
                     job['exit_code'] = await self.sessions.execute(session, command[3:], job, self.idle_timeout)
                 else:
@@ -282,14 +356,14 @@ class CatalogJobs:
             if not job.get('cancel_requested') and job['status'] in ('failed','interrupted'):
                 if exhausted(job.get('error')) or read_checkpoint(job['progress_file']).get('firestore_paused'):
                     job.update(status='interrupted', error=PAUSED, firebase_pause=True)
-            if job.get('ranked_quote'):
+            if job.get('deep_request_id'):
                 job['verified_quote'] = bool(read_checkpoint(job['progress_file']).get('verified_quote'))
             if session:
                 self.sessions.put(session, command[2], job['status']=='completed' and job.get('exit_code') == 0)
             self.processes.pop(identifier, None)
             self.tasks.pop(identifier, None)
             job['finished_at'] = now()
-            self.persist()
+            self.persist(job)
 
     @staticmethod
     def terminate(process):
@@ -321,7 +395,7 @@ class CatalogJobs:
         if job['status'] not in ACTIVE or job['status'] == 'stopping':
             return self.view(job)
         job.update(cancel_requested=True, status='stopping',resume_on_start=False)
-        self.persist()
+        self.persist(job)
         process = self.processes.get(identifier)
         task = self.tasks.get(identifier)
         if process:
@@ -332,7 +406,7 @@ class CatalogJobs:
             await asyncio.gather(task, return_exceptions=True)
         self.tasks.pop(identifier, None)
         job.update(status='cancelled', finished_at=now())
-        self.persist()
+        self.persist(job)
         return self.view(job)
 
     async def shutdown(self):
@@ -360,7 +434,12 @@ class CatalogJobs:
                     continue
                 rows.append(dict(job))
                 seen.add(job['kind'])
-            return {'jobs': await asyncio.to_thread(lambda: [self.view(j) for j in rows])}
+            views = await asyncio.to_thread(lambda: [self.view(j) for j in rows])
+            return {'jobs':views,'enabled':{kind:self.enabled(kind) for kind in self.power_locks}}
+
+        @router.post('/sources/{kind}/power')
+        async def power(kind: str, enabled: bool):
+            return await self.set_enabled(kind,enabled)
 
         @router.get('/jobs/{identifier}')
         async def job(identifier: str):
@@ -383,7 +462,7 @@ class CatalogJobs:
             latest = {}
             for item in self.jobs.values():
                 latest[item['kind']] = item
-            return {'jobs': [self.resume(j['id']) for j in latest.values() if self.view(j)['resumable']]}
+            return {'jobs': [self.resume(j['id']) for j in latest.values() if self.enabled(j['kind']) and self.view(j)['resumable']]}
 
         @router.post('/all', status_code=202)
         async def all_sources(query: str | None = None, restart: bool=False):

@@ -5,16 +5,10 @@ class DB{
   constructor(){this.rows=new Map();this.version=0;this.commits=0;}
   async get(path){return structuredClone(this.rows.get(path)||null);}
   write(path,data,condition,merge=false){return {path,data,condition,merge};}
+  ahead(created){
+    return [...this.rows].filter(([path,row])=>path.includes('search_queue/')&&['pendiente','iniciando','en_proceso'].includes(row.status)&&Date.parse(row.createdAt)<Date.parse(created)).length;
+  }
   async call(_,body){
-    if(body.structuredAggregationQuery){
-      const query=body.structuredAggregationQuery.structuredQuery;
-      const filters=query.where.compositeFilter.filters;
-      const statuses=filters[0].fieldFilter.value.arrayValue.values.map(value=>value.stringValue);
-      const cutoff=Date.parse(filters[1].fieldFilter.value.timestampValue);
-      const compare=filters[1].fieldFilter.op==='GREATER_THAN'?(value=>value>cutoff):(value=>value<cutoff);
-      const count=[...this.rows].filter(([path,row])=>path.startsWith(query.from[0].collectionId+'/')&&statuses.includes(row.status)&&compare(Date.parse(row.createdAt))).length;
-      return [{result:{aggregateFields:{ahead:{integerValue:String(count)}}}}];
-    }
     for(const w of body.writes){const old=this.rows.get(w.path);if(w.condition?.exists===false&&old||w.condition?.updateTime&&old?._updateTime!==w.condition.updateTime)throw Object.assign(new Error('conflict'),{status:409});}
     for(const w of body.writes)this.rows.set(w.path,{...(w.merge?this.rows.get(w.path):{}),...structuredClone(w.data),_updateTime:String(++this.version)});
     this.commits++;
@@ -37,8 +31,7 @@ test('private FIFO status counts only older active requests',async()=>{
   assert.equal((await searchStatus(db,third,'test')).queueAhead,1,'una solicitud nueva no retrasa a las anteriores');
   db.rows.get('test_search_queue/'+third.requestId).status='en_proceso';
   assert.equal((await searchStatus(db,third,'test')).queueAhead,undefined);
-  const original=db.call.bind(db);
-  db.call=(path,body)=>body.structuredAggregationQuery?Promise.reject(new Error('Index building')):original(path,body);
+  db.ahead=()=>{throw new Error('Count unavailable');};
   const waiting=await searchStatus(db,fourth,'test');
   assert.equal(waiting.status,'pendiente');
   assert.equal(waiting.queueAhead,undefined);
@@ -69,7 +62,7 @@ test('retries, reload attempts and concurrent submissions share one durable requ
 test('private link works without login on another device and never exposes contact, token digest or source failures',async()=>{
   const db=new DB(),row=await enqueueSearch(db,'owner',{query:'Libro raro',attemptId:id()},env);
   await searchContact(db,{...row,phone:'4771234567',consent:true},'test');
-  const worker=makeWorker({serviceFactory:()=>({db})});
+  const worker=makeWorker({search:(config,action,data)=>searchStatus(db,data,config.MP_MODE)});
   const request=data=>new Request('https://worker.test/search/status',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://shop.example.test'},body:JSON.stringify(data)});
   const response=await worker.fetch(request({requestId:row.requestId,token:row.token}),env);assert.equal(response.status,200);
   const body=await response.json();assert.equal(body.contactRegistered,true);assert.ok(!JSON.stringify(body).includes('4771234567'));assert.ok(!('token' in body));assert.ok(!('statusTokenHash' in body));assert.ok(!('ownerId' in body));

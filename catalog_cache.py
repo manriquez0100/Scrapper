@@ -67,6 +67,7 @@ class CatalogCache:
                     id TEXT PRIMARY KEY, document TEXT NOT NULL,
                     title TEXT NOT NULL, search TEXT NOT NULL, category TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS quote_search ON books(search,title,id);
                 CREATE TABLE IF NOT EXISTS scraper_receipts (
                     scope TEXT NOT NULL, root_id TEXT NOT NULL, listing_id TEXT NOT NULL,
                     fingerprint TEXT NOT NULL, confirmed_at REAL NOT NULL,
@@ -211,6 +212,24 @@ class CatalogCache:
         return {'books': [{'id': row[0], **json.loads(row[1])} for row in rows],
                 'total': total, 'catalogTotal': catalog_total, 'page': current,
                 'pageSize': PAGE_SIZE, 'categories': categories}
+
+    def quote_candidates(self, query, limit=20):
+        """Find relevant SKUs before fetching JSON. No totals or categories needed."""
+        if self.state('ready') != '1':
+            raise RuntimeError('El índice del catálogo todavía no está listo.')
+        key = normalize(query)
+        if not key:
+            return []
+        terms = list(dict.fromkeys(key.split()))[:32]
+        where = ' AND '.join('search LIKE ?' for _ in terms)
+        order = 'CASE WHEN title=? THEN 0 WHEN instr(title,?)>0 THEN 1 ELSE 2 END'
+        with self.connect() as db:
+            db.execute('BEGIN')
+            ids = db.execute(f"""SELECT id FROM books INDEXED BY quote_search
+                WHERE {where} ORDER BY {order}, length(title), id LIMIT ?""",
+                [*(f'%{term}%' for term in terms),key,key,min(80,limit)])
+            return [{'id':k, **json.loads(db.execute('SELECT document FROM books WHERE id=?',(k,)).fetchone()[0])}
+                    for k, in ids]
 
     def book(self, identifier):
         with self.connect() as db:

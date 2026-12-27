@@ -1,7 +1,7 @@
 import itertools
 import unittest
 from unittest.mock import Mock,patch
-from scrappers.meta_inbox import MetaInboxReader,DEFAULT_URL,merge_messages,parse_conversation,watch_batch
+from scrappers.meta_inbox import MetaInboxReader,DEFAULT_URL,merge_messages,parse_conversation,watch_batch,selected_snapshot,validate_url
 
 
 def html(ids):
@@ -9,6 +9,37 @@ def html(ids):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_recent_selection_reuses_verified_page_and_reopens_ambiguous_one(self):
+        for inline in (True,False):
+            reader = MetaInboxReader()
+            reader.recent_limit = 1
+            reader.list_position = Mock(return_value={'top':0,'height':100})
+            reader.list_rows = Mock(return_value=[['row','Cliente de prueba','',0]])
+            driver = Mock(current_url=DEFAULT_URL, page_source=html(['new']))
+            driver.execute_script.side_effect = [Mock(), ['old'], [DEFAULT_URL,html(['new'])] if inline else None]
+            reader.read_conversation = Mock(return_value=parse_conversation(html(['new']),DEFAULT_URL))
+            received = Mock()
+            with patch('scrappers.meta_inbox.WebDriverWait') as wait:
+                wait.return_value.until.side_effect = lambda predicate:predicate(driver)
+                recent=reader.monitor_recent(driver,received,{})
+            self.assertEqual(recent,[DEFAULT_URL])
+            self.assertEqual(reader.state['recent_inline_reads'],int(inline))
+            self.assertEqual(reader.read_conversation.call_count,int(not inline))
+            self.assertEqual(reader.state['imported'],1)
+            messages = [entry.args[0] for entry in received.call_args_list if entry.args[0].get('recent_inbox')]
+            self.assertEqual(len(messages),1)
+            self.assertEqual(messages[0]['messages'][0]['id'],'new')
+
+    def test_previous_bubbles_or_wrong_contact_cannot_be_used_inline(self):
+        driver = Mock()
+        driver.execute_script.return_value = [DEFAULT_URL,html(['old'])]
+        identifier = validate_url(DEFAULT_URL)
+        with patch('scrappers.meta_inbox.WebDriverWait') as wait:
+            wait.return_value.until.side_effect = lambda predicate:predicate(driver)
+            self.assertFalse(selected_snapshot(driver,identifier,'Cliente de prueba',{'old'}))
+            self.assertFalse(selected_snapshot(driver,identifier,'Otra persona',set()))
+            self.assertFalse(selected_snapshot(driver,'another','Cliente de prueba',set()))
+
     def test_label_before_message_does_not_hide_direction(self):
         markup = html([1]).replace('<div dir="auto"', '<span dir="auto">Etiqueta</span><div dir="auto"')
         row = parse_conversation(markup, DEFAULT_URL)['messages'][0]

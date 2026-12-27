@@ -20,6 +20,7 @@ from deep_search import DeepSearchWorker, RequestStore, RequestCancelled, utcnow
 from catalog_jobs import SOURCES, ACTIVE as JOB_ACTIVE
 from quota_recovery import Recovery, exhausted, PAUSED
 from catalog_formats import digital_reason
+from quote_validation import recent_quote, recheck_urls, valid_buscalibre, matching_request
 
 logger = logging.getLogger(__name__)
 FINAL = ('terminado', 'revision', 'error', 'cancelado')
@@ -106,11 +107,19 @@ def verified(book, row):
                 and bool(book.get('delivery')))
         )
         requested = normalized_query(row.get('query'))
-        if source == 'mercadolibre':
+        if book.get('availability') is False or book.get('supplierAvailability') is False:
+            return False
+        if source == 'buscalibre':
+            if not valid_buscalibre(requested,book):
+                return False
+            checked = book.get('checkedAt',checked)
+        elif source == 'mercadolibre':
             from meli_quotes import valid_listing
             if not valid_listing(requested, book):
                 return False
             checked = book.get('checkedAt', checked)
+        elif book.get('title') and not matching_request(requested,book):
+            return False
         edition = re.findall(r'\b(?:isbn\s*[-:]?\s*\d[\d -]{8,16}|(?:tomo|volumen|vol\.?|edicion)\s*\d+|(?:18|19|20)\d{2})\b', requested)
         details = normalized_query(' '.join(str(book.get(key) or '') for key in
             ('title', 'isbn', 'edition', 'volume', 'year', 'editorial', 'description')))
@@ -120,7 +129,7 @@ def verified(book, row):
             and book.get('priceIncludesShipping') is True and shipping_to_mexico and bool(book.get('condition'))
             and book['condition'] != 'No disponible' and bool(delivery)
             and not any(term in str(delivery).casefold() for term in ('no disponible', 'por confirmar', 'pendiente'))
-            and (source=='mercadolibre' or all(term in details for term in edition))
+            and (source in ('buscalibre','mercadolibre') or all(term in details for term in edition))
             and bool(checked and created and checked >= created))
     except (ValueError, TypeError): return False
 
@@ -134,6 +143,8 @@ class SearchQueueWorker(DeepSearchWorker):
         self.notice_watch = None
         self.last_progress = {}
         self.next_preview = {}
+        self.rechecks = {}
+        self.prechecked = set()
         self.renew_at = {}
         self.notice_rows = {}
         self.recovery = Recovery(getattr(jobs, 'folder', None), prefix())
@@ -196,6 +207,40 @@ class SearchQueueWorker(DeepSearchWorker):
                 except Exception:
                     logger.exception('No se pudo liberar la solicitud %s', identifier)
 
+    async def prepare_quotes(self, rows, capacity):
+        """One bounded local lookup per request, including pre-upgrade jobs."""
+        if not hasattr(self.jobs,'database'):
+            return
+        owners = {r['requestId'] for r in rows}
+        self.prechecked.intersection_update(owners)
+        self.rechecks = {k:v for k,v in self.rechecks.items() if k in owners}
+        batch = []
+        for row in rows:
+            owner = row['requestId']
+            if owner in self.prechecked:
+                continue
+            previous = capacity.owned[owner].get('buscalibre',{})
+            if previous.get('http_only') and previous['status']=='interrupted':
+                self.rechecks[owner] = 'resume'
+            elif (not previous.get('quote_mode') and 'buscalibre' in row.get('sources',())
+                    and row.get('candidateIds') and previous.get('status') in (None,'completed')):
+                batch.append(row)
+            self.prechecked.add(owner)
+            if len(batch)>=6:
+                break
+        if not batch:
+            return
+        def find_urls():
+            from catalog_cache import CatalogCache, get_catalog_cache
+            cache = CatalogCache(self.test_cache) if self.test_mode else get_catalog_cache()
+            return [(row['requestId'],recheck_urls(cache,row)) for row in batch]
+        try:
+            for owner,urls in await asyncio.to_thread(find_urls):
+                if urls:
+                    self.rechecks[owner] = urls
+        except Exception:
+            logger.exception('No se pudo preparar la revisión local. Continúa la cola normal.')
+
     def plan(self, rows, capacity):
         """Each source has a FIFO. Share slots across clients without overtaking a queue head."""
         from collections import defaultdict, deque
@@ -206,7 +251,11 @@ class SearchQueueWorker(DeepSearchWorker):
             if row.get('resultIds') or any(job['status'] in JOB_ACTIVE or job['status'] == 'completed'
                                             and kind not in row.get('sources', []) for kind, job in owned.items()):
                 continue
-            if any(job['status'] in JOB_ACTIVE for job in owned.values()):
+            if (owner in self.rechecks and not capacity.busy['buscalibre']
+                    and 'buscalibre' not in capacity.cooldown and sum(capacity.busy.values()) < capacity.limit):
+                assigned[owner].append('recheck')
+                capacity.busy['buscalibre'] += 1
+                capacity.http_active += 1
                 continue
             for rank, kind in enumerate(preferred(normalized_query(row['query']), SOURCES)):
                 if kind in row.get('sources', []):
@@ -251,11 +300,11 @@ class SearchQueueWorker(DeepSearchWorker):
         if self.test_mode and cache.state('ready') != '1': cache.set_state('ready', '1')
         def lookup():
             from meli_quotes import recent_candidate
-            books = cache.page(1, query)['books']
+            books = cache.quote_candidates(query)
             # A verified SKU can be outside the first page of a broad search.
-            recent = recent_candidate(cache,query)
-            if recent:
-                books = [recent] + [b for b in books if b['id'] != recent['id']]
+            for recent in (recent_candidate(cache,query),recent_quote(cache,query)):
+                if recent:
+                    books = [recent] + [b for b in books if b['id'] != recent['id']]
             return books[:20]
         return await asyncio.to_thread(lookup)
 
@@ -267,8 +316,36 @@ class SearchQueueWorker(DeepSearchWorker):
         jobs = dict(row.get('jobs', {}))
         env = {'FIREBASE_CATALOG_COLLECTION':'test_books','FIREBASE_PUBLIC_INDEX_COLLECTION':'test_search_catalog_index',
                'CATALOG_CACHE_PATH':str(self.test_cache)} if self.test_mode else None
+        # Check before spending a browser slot. The request lease is held here.
+        if assigned and not jobs and not sources:
+            initial = await self.live_result_changes(identifier,row)
+            if initial.get('resultIds'):
+                self.check(identifier,owner)
+                await self.write(identifier,row,**initial,status='terminado',progress=100,
+                                 outcome='found',reviewRequired=False,
+                                 message='Encontramos un ejemplar con precio y entrega confirmados.')
+                return True
+            self.check(identifier,owner)
         for kind in assigned:
             self.check(identifier, owner)
+            if kind=='recheck':
+                plan = self.rechecks.get(owner)
+                try:
+                    if plan=='resume':
+                        job = self.jobs.resume(owned['buscalibre']['id'])
+                    else:
+                        job = self.jobs.start('buscalibre',row['query'],restart=True,environment=env,
+                                              request_id=owner,recheck_urls=plan)
+                except HTTPException as exc:
+                    if exc.status_code!=409:
+                        self.rechecks.pop(owner,None)
+                    continue
+                self.rechecks.pop(owner,None)
+                owned['buscalibre'] = self.jobs.get(job['id'])
+                if 'buscalibre' in sources:
+                    sources.remove('buscalibre')
+                failures.pop('buscalibre',None)
+                continue
             if kind in sources:
                 continue
             try:
@@ -286,6 +363,11 @@ class SearchQueueWorker(DeepSearchWorker):
                 failures[kind] = str(exc.detail)
                 sources.append(kind)
         active = []
+        # Reconcile even if the process died between starting and publishing.
+        check = owned.get('buscalibre',{})
+        if (check.get('http_only') and 'buscalibre' in sources
+                and jobs.get('buscalibre') != check['id']):
+            sources.remove('buscalibre')
         for kind in SOURCES:
             if kind in sources:
                 continue
@@ -405,6 +487,18 @@ class SearchQueueWorker(DeepSearchWorker):
         if self.event: self.event.clear()
         active_rows = [r for r in rows if r.get('status') in ACTIVE]
         self.recovery.checkpoint(active_rows)
+        import os as env
+        published = {}
+        if env.getenv('AREPO_PILOT')=='1' and not self.test_mode:
+            from arepo_requests import register, Intake, deep_results
+            published = await asyncio.to_thread(deep_results)
+            seen = self.__dict__.setdefault('_arepo_registered',set())
+            seen.intersection_update(r['requestId'] for r in active_rows)
+            for request in active_rows:
+                rid = request['requestId']
+                if rid not in seen:
+                    await asyncio.to_thread(register, Intake(origin='deep',event=rid,title=request['query']))
+                    seen.add(rid)
         owners = {r['requestId'] for r in active_rows}
         # A manual job must not supersede another request for the same source.
         manual = {}
@@ -445,6 +539,18 @@ class SearchQueueWorker(DeepSearchWorker):
                 return True
             if (row.get('workerId') != self.worker_id and row.get('leaseUntil') and row['leaseUntil'] > utcnow()):
                 continue
+            if row['requestId'] in published:
+                claimed = await self.claim_current(row)
+                if claimed:
+                    self.check(row['id'],row['requestId'])
+                    await self.write(row['id'],claimed,status='terminado',progress=100,outcome='found',
+                        reviewRequired=False,resultIds=[published[row['requestId']]],
+                        message='Encontramos un ejemplar con precio y entrega confirmados.')
+                    for job in list(self.jobs.jobs.values()):
+                        if job.get('deep_request_id')==row['requestId'] and job['status'] in JOB_ACTIVE:
+                            await self.jobs.cancel(job['id'])
+                    return True
+                continue
             donor = self.shared_search(row, by_title[normalized_query(row['query'])].values())
             if donor:
                 if await self.copy_shared_progress(row, donor):
@@ -454,13 +560,16 @@ class SearchQueueWorker(DeepSearchWorker):
         if not candidates:
             return False
         capacity = Capacity(self.jobs, JOB_ACTIVE, SOURCES)
+        await self.prepare_quotes(candidates,capacity)
         assigned = self.plan(candidates, capacity)
         advanced = False
         for row in candidates:
             owner = row['requestId']
             owned = capacity.owned[owner]
             pending = set(SOURCES) - set(row.get('sources', []))
-            if not assigned[owner] and pending and not any(
+            check = owned.get('buscalibre',{})
+            unreconciled = check.get('http_only') and row.get('jobs',{}).get('buscalibre') != check['id']
+            if not assigned[owner] and not unreconciled and pending and not any(
                     k in pending and j['status'] != 'interrupted' for k, j in owned.items()) and not pending.issubset(capacity.cooldown):
                 continue
             try:

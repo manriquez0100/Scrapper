@@ -46,6 +46,7 @@ class Capacity:
         self.browser_limit = browser_slots()
         self.busy = Counter()
         self.manual = set()
+        self.http_active = 0
         self.owned = defaultdict(dict)
         self.samples = defaultdict(list)
         self.cooldown = {}
@@ -61,6 +62,8 @@ class Capacity:
                 self.owned[owner][kind] = job
             if job['status'] in active:
                 self.busy[kind] += 1
+                if job.get("http_only"):
+                    self.http_active += 1
                 if not owner:
                     self.manual.add(kind)
             elif job['status'] in ('failed', 'completed') and kind in sources:
@@ -94,7 +97,7 @@ class Capacity:
         maximum = limit('SCRAPER_BUSCALIBRE_LIMIT', 2, 2) if kind == 'buscalibre' else 1
         return (not (kind == "mercadolibre" and self.wait) and kind not in self.manual and self.busy[kind] < maximum
                 and sum(self.busy.values()) < self.limit
-                and (kind not in BROWSERS or sum(self.busy[k] for k in BROWSERS) < self.browser_limit))
+                and (kind not in BROWSERS or sum(self.busy[k] for k in BROWSERS) - self.http_active < self.browser_limit))
 
     def choose(self, heads):
         browser_heads = [h for h in heads if h[-1] in BROWSERS]
@@ -102,7 +105,7 @@ class Capacity:
         others = [h for h in browser_heads if h[-1] != 'mercadolibre']
         if not ml or not others:
             return min(heads)[-1]
-        remaining = self.browser_limit - sum(self.busy[k] for k in BROWSERS)
+        remaining = self.browser_limit + self.http_active - sum(self.busy[k] for k in BROWSERS)
         if remaining != 1:
             return min(heads)[-1]
         if self.browser_limit > 1:

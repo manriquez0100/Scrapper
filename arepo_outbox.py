@@ -42,6 +42,7 @@ class ArepoOutbox:
         self.read, self.write, self.load = read, write, load
         self.lock, self.reader, self.closed, self.db = lock, reader, closed, db
         self.wake = asyncio.Event()
+        self.registry_wake = asyncio.Event()
         self.verified = {}
         self.review_at = 0
         self.reviewed = {}
@@ -112,14 +113,19 @@ class ArepoOutbox:
                     selected['registered'] = True
                     settings.setdefault('arepo_registry', []).append(
                         {k:selected[k] for k in ('id','thread_id','observed_at')})
+                    self.registry_wake.set()
             if selected or len(pending) != len(valid):
                 self.write(settings)
             if selected:
                 profile = profile_for(data, selected)
                 state = profile['meta']
-                search = (profile.get('searches') or [{}])[-1]
+                # A repeated title updates its old record in-place. Do not
+                # mistake the most recently appended record for that quote.
+                searches = profile.get('searches') or []
+                search = max(searches, key=lambda s:s.get('updated_at') or s.get('created_at') or '', default={})
                 quote = {key: search[key] for key in ('key','status','created_at','results_count') if key in search}
-                return {**selected, 'messages':state['messages'][-10:], 'status':state['status'], 'quote':quote}
+                return {**selected, 'messages':state['messages'][-10:], 'status':state['status'], 'quote':quote,
+                        'local_pilot':bool(settings.get('auto_send_enabled'))}
 
     async def finish(self, event, outcome):
         async with self.lock:
@@ -157,8 +163,31 @@ class ArepoOutbox:
                 settings['arepo_registry'] = [r for r in settings.get('arepo_registry', []) if r['id'] != rows[0]['id']]
                 self.write(settings)
 
+    async def registry_loop(self):
+        # A delayed or rejected Firestore audit cannot hold the SMTP queue.
+        while True:
+            self.registry_wake.clear()
+            try:
+                if configured():
+                    await self.sync_registry()
+            except Exception as exc:
+                log.warning('AREPO Firestore %s', type(exc).__name__)
+                await asyncio.sleep(300)
+                continue
+            try:
+                await asyncio.wait_for(self.registry_wake.wait(), timeout=30)
+            except asyncio.TimeoutError:
+                pass
+
     async def run(self):
-        next_sync = 0
+        registry = asyncio.create_task(self.registry_loop())
+        try:
+            await self.dispatch()
+        finally:
+            registry.cancel()
+            await asyncio.gather(registry, return_exceptions=True)
+
+    async def dispatch(self):
         while True:
             self.wake.clear()
             try:
@@ -174,12 +203,6 @@ class ArepoOutbox:
                             outcome = 'retry'
                         await self.finish(event, outcome)
                         self.wake.set()
-                    if time.monotonic() >= next_sync:
-                        try:
-                            await self.sync_registry()
-                        except Exception as exc:
-                            log.warning('AREPO Firestore %s', type(exc).__name__)
-                            next_sync = time.monotonic() + 300
             except Exception:
                 log.exception('AREPO: error al revisar la cola')
             try:

@@ -37,3 +37,19 @@ ALLOWED_ORIGINS = "http://127.0.0.1:5174,http://localhost:5174"
 
 [env.sandbox.triggers]
 crons = ["*/15 * * * *", "*/5 * * * *"]
+
+[[durable_objects.bindings]]
+name = "SEARCH_MAILBOX"
+class_name = "SearchMailbox"
+
+[[migrations]]
+tag = "search-sqlite-v1"
+new_sqlite_classes = ["SearchMailbox"]
+
+[[env.sandbox.durable_objects.bindings]]
+name = "SEARCH_MAILBOX"
+class_name = "SearchMailbox"
+
+[[env.sandbox.migrations]]
+tag = "search-sqlite-v1"
+new_sqlite_classes = ["SearchMailbox"]

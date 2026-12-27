@@ -65,6 +65,47 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('un plazo de un día',build_body(second))
         self.assertIn('exclusivamente los scrapers',build_body(second))
 
+    async def test_registry_latency_does_not_block_following_chat(self):
+        started, blocked, accepted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def slow_registry():
+            started.set()
+            await blocked.wait()
+        self.box.sync_registry = slow_registry
+        finished = self.box.finish
+        async def finish(event, outcome):
+            await finished(event,outcome)
+            accepted.set()
+        self.box.finish = finish
+        with patch('arepo_outbox.configured',return_value=True), patch('arepo_outbox.send_trigger',return_value=True) as send:
+            task = asyncio.create_task(self.box.run())
+            try:
+                await asyncio.wait_for(started.wait(),2)
+                self.observe()
+                await asyncio.wait_for(accepted.wait(),2)
+                accepted.clear()
+                self.observe(thread='20')
+                await asyncio.wait_for(accepted.wait(),2)
+                self.assertEqual(send.call_count,2)
+                self.assertEqual(len(self.settings['arepo_registry']),2)
+            finally:
+                blocked.set()
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+
+    async def test_latest_quote_redaction_and_local_pilot(self):
+        self.observe()
+        self.settings['auto_send_enabled']=True
+        self.data['clients']['meta:page:10']['searches']=[
+            {'key':'obra ejemplo@example.test','created_at':'2026-01-01','updated_at':'2026-04-01'},
+            {'key':'otro libro','created_at':'2026-02-01'}]
+        event = await self.box.prepare()
+        with patch.dict(os.environ,{'AREPO_REPLY_MODE':'verified'}):
+            body = build_body(event)
+        self.assertNotIn('ejemplo@example.test',body)
+        self.assertNotIn('otro libro',body)
+        self.assertIn('obra [correo]',body)
+        self.assertIn('No envíes al cliente',body)
+
     async def test_wake_without_minute_delay(self):
         with patch('arepo_outbox.configured',return_value=True), patch('arepo_outbox.send_trigger',return_value=True) as send:
             task = asyncio.create_task(self.box.run())

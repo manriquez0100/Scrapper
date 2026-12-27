@@ -136,6 +136,32 @@ class MetaWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 return profile
         self.fail("El procesamiento no terminó")
 
+    async def test_historical_inbound_promoted_once_only_after_live_check(self):
+        self.monitor_path.write_text(json.dumps(dict(enabled=True,urls=[],assistant_enabled=False)))
+        snapshot = deepcopy(self.snapshot)
+        snapshot['messages'] = snapshot['messages'][:1]
+        await self.ingest(dict(snapshot,historical_import=True))
+        self.assertFalse(json.loads(self.monitor_path.read_text()).get('arepo_email_pending'))
+        await self.ingest(dict(snapshot,recent_inbox=True))
+        await self.ingest(dict(snapshot,recent_inbox=True))
+        self.assertEqual(len(json.loads(self.monitor_path.read_text())['arepo_email_pending']),1)
+        await self.ingest(dict(self.snapshot,recent_inbox=True))
+        self.assertFalse(json.loads(self.monitor_path.read_text())['arepo_email_pending'])
+        self.generate.assert_not_awaited()
+
+    async def test_unchanged_recent_chat_does_not_rewrite_archive_but_detects_a_reply(self):
+        self.monitor_path.write_text(json.dumps(dict(enabled=True, urls=[], assistant_enabled=False)))
+        save = AsyncMock(side_effect=self.save)
+        _, _, ingest = create_meta_workflow(self.load, save, self.generate, self.monitor_path)
+        first = dict(self.snapshot, messages=self.snapshot['messages'][:1], recent_inbox=True)
+        await ingest(first)
+        await ingest(first)
+        save.assert_awaited_once()
+        self.assertEqual(len(json.loads(self.monitor_path.read_text())['arepo_email_pending']), 1)
+        await ingest(dict(self.snapshot, recent_inbox=True))
+        self.assertEqual(save.await_count, 2)
+        self.assertFalse(json.loads(self.monitor_path.read_text())['arepo_email_pending'])
+
     async def test_deduplication_history_and_edit(self):
         await self.ingest(self.snapshot)
         profile = await self.completed()

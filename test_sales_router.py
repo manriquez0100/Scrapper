@@ -118,9 +118,12 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((images, books), ([], []))
         llm.generate.assert_not_awaited()
 
-    async def test_welcome_mentions_store_offers(self):
+    async def test_welcome_is_brief_and_gives_response_deadline(self):
         text = welcome_message('Fili Pecina', TITLE)
-        self.assertIn('https://los-libros-de-la-buena-memoria-edks.onrender.com/#ofertas', text)
+        self.assertIn('Fili', text)
+        self.assertIn(TITLE, text)
+        self.assertIn('un plazo máximo de un día', text)
+        self.assertNotIn('difíciles de conseguir', text)
 
     async def test_catalog_mention_with_book_title_still_searches(self):
         llm = Mock(generate=AsyncMock(return_value=f'{{"action":"search","query":"{TITLE}"}}'))

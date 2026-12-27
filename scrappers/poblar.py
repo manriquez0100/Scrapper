@@ -17,6 +17,7 @@ Omitiendo los argumentos, usará una lista por defecto de 20 temas populares.
 
 import asyncio
 import argparse
+import os
 import re
 import sys
 import unicodedata
@@ -172,7 +173,9 @@ def main():
         immediate_saved = 0
         saved_ids = set()
 
-        def save_after_detail(book: Dict[str, Any]) -> None:
+        quote_mode = os.getenv('SCRAPER_QUOTE_MODE') == '1' or os.getenv('SCRAPER_HTTP_ONLY') == '1'
+
+        def save_after_detail(book: Dict[str, Any]) -> Optional[bool]:
             """Persist a product as soon as Selenium finishes its detail page."""
             nonlocal immediate_saved
             if not firestore_available:
@@ -183,8 +186,12 @@ def main():
                     return
                 pricing = calculate_smart_price(original_price=cost, ganancia_envio=100.0, min_margin=100.0, psychological=True, prefer_psychological=True)
                 enriched = enrich_book(book, query, pricing["precio_venta"], cost)
-                saved = persist_catalog_books([enriched], query)
+                ids = []
+                saved = (persist_catalog_books([enriched], query, saved_ids=ids) if quote_mode
+                         else persist_catalog_books([enriched], query))
             except Exception as error:
+                if quote_mode:
+                    raise  # Preserve the quota failure and leave this card pending.
                 print(f"[ERROR] No se guardó la ficha: {error}", flush=True)
                 return
             saved_ids.add(catalog_document_id(book))
@@ -194,6 +201,9 @@ def main():
                 f"   [OK] Guardado inmediato: "
                 f"{clean_text(book.get('title'), 'Libro sin título')}"
             )
+            if saved and quote_mode:
+                from quote_validation import confirm_saved_quote
+                return confirm_saved_quote(query, enriched, ids)
 
         # Ejecutar la búsqueda en BuscaLibre (mismo metodo que el backend)
         result = asyncio.run(
@@ -210,6 +220,8 @@ def main():
         if result.get("error"):
             print(f"[!] Error en la busqueda: {result['error']}")
             progress.finish(i, error=result['error'], saved=immediate_saved)
+            if result.get('stop_batch'):
+                break
             continue
 
         books = result.get("results", [])

@@ -13,7 +13,7 @@ from selenium import webdriver
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.support.ui import WebDriverWait
-from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, StaleElementReferenceException
+from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, StaleElementReferenceException, TimeoutException
 
 PAGE_ID = "367726907539324"
 DEFAULT_URL = f"https://business.facebook.com/latest/inbox/all/?asset_id={PAGE_ID}&mailbox_id={PAGE_ID}&selected_item_id=100017556138096&thread_type=FB_MESSAGE"
@@ -135,6 +135,7 @@ def parse_conversation(html, url, allow_empty=False, expected_name=None):
                        and not node.find_parent('blockquote')]
             if len(markers) == 1:
                 bubble = markers[0]
+        media = None
         content = bubble.get_text("\n", strip=True) if bubble else ""
         if not content:
             # No transcribir imágenes/audio con un modelo: conservar la referencia.
@@ -144,7 +145,10 @@ def parse_conversation(html, url, allow_empty=False, expected_name=None):
             content = '[Adjunto: contenido multimedia, revisar en Meta]'
         classes = bubble.get("class", []) if bubble else []
         direction = "user" if "xogfrqt" in classes else "assistant" if "xg32yw2" in classes else "attachment" if bubble is None else "unknown"
-        messages.append({"id": item["data-message-id"], "role": direction, "content": content})
+        message = {"id": item["data-message-id"], "role": direction, "content": content}
+        if content == '[Adjunto: contenido multimedia, revisar en Meta]' and media is not None and media.name == 'img':
+            message['image_attachment'] = True
+        messages.append(message)
     if not messages and not allow_empty:
         raise ValueError("Meta todavía no mostró mensajes legibles en este chat.")
     if any(m["role"] == "unknown" for m in messages):
@@ -168,6 +172,49 @@ def wait_for_conversation(driver, stop_event, timeout=30, expected_name=None):
             raise last_error
         stop_event.wait(min(0.5, remaining))
     return None
+
+
+def selected_snapshot(driver, identifier, name, previous_ids):
+    """Use the already open conversation only after Meta has switched both panels."""
+    # The URL often changes a moment before the message region. Require the
+    # actual contact heading and fresh messages, never the fallback name.
+    def read_current(browser):
+        current = browser.execute_script("""
+            const regions = document.querySelectorAll(arguments[0]);
+            if (regions.length !== 1) return null;
+            const messages = regions[0];
+            if (messages.closest('[aria-busy="true"]') ||
+                messages.querySelector('[aria-busy="true"],[role="progressbar"]')) return null;
+            const links = Array.from(document.querySelectorAll('a')).filter(a =>
+                ['Ver perfil', 'View profile'].includes(a.innerText?.trim()));
+            if (links.length !== 1) return null;
+            let panel = links[0];
+            for (let i = 0; i < 4; i++) {
+                panel = panel.parentElement;
+                if (!panel || panel === document.body || panel.contains(messages)) return null;
+                if (panel.querySelector('h3,h2,[role="heading"]'))
+                    return [location.href, panel.outerHTML + messages.outerHTML];
+            }
+            return null;
+        """, REGION)
+        if not current:
+            return False
+        url, html = current
+        try:
+            if validate_url(url) != identifier:
+                return False
+            snapshot = parse_conversation(html, url)
+        except ValueError:
+            return False
+        if (snapshot['name'] != name or
+                any(m['id'] in previous_ids for m in snapshot['messages'])):
+            return False
+        return snapshot
+
+    try:
+        return WebDriverWait(driver, 1.5, poll_frequency=.2).until(read_current)
+    except (TimeoutException, StaleElementReferenceException):
+        return None
 
 
 class MetaInboxReader:
@@ -229,6 +276,7 @@ class MetaInboxReader:
                 if not name.strip():
                     skipped['empty_name'] += 1
                     continue
+                previous_ids = None
                 try:
                     identifier = validate_url(row_url)
                     url = row_url
@@ -243,7 +291,13 @@ class MetaInboxReader:
                             skipped['click_failed'] += 1
                             continue
                         previous_url = driver.current_url
-                        driver.execute_script('arguments[0].click()', element)
+                        previous_ids = driver.execute_script("""
+                            const messages = document.querySelector(arguments[1]);
+                            const ids = Array.from(messages?.querySelectorAll('[data-message-id]') || [],
+                                                   m => m.getAttribute('data-message-id'));
+                            arguments[0].click();
+                            return ids;
+                        """, element, REGION)
                         def selected(browser):
                             try:
                                 current_id = validate_url(browser.current_url)
@@ -273,6 +327,22 @@ class MetaInboxReader:
                 found.append(url)
                 if fresh and self.recent_baselined:
                     self.live_new_ids.add(identifier)
+                if previous_ids is not None and not self.stop_event.is_set():
+                    try:
+                        snapshot = selected_snapshot(driver, identifier, name.strip(), set(previous_ids))
+                        if snapshot and identifier not in self.excluded_ids:
+                            snapshot['recent_inbox'] = True
+                            if identifier in self.live_new_ids:
+                                snapshot['live_new_thread'] = True
+                            callback(snapshot)
+                            continue
+                    except (InvalidSessionIdException, NoSuchWindowException):
+                        raise
+                    except Exception as error:
+                        # A single bad panel must not stop the rest of the batch.
+                        # The regular per-URL read will retry this chat.
+                        self.state['conversation_errors'][identifier] = str(error)
+                        continue
                 if fresh:
                     callback({'thread_id': identifier, 'page_id': PAGE_ID, 'name': name.strip(),
                               'profile_url': '', 'url': url, 'messages': [], 'discovered_only': True,
@@ -774,15 +844,29 @@ class MetaInboxReader:
         self.state.update(status='scanning_recent', watch_interval_seconds=self.poll_seconds,
                           last_recent_attempt_at=time.time())
         try:
-            recent = self.scan_recent(driver, callback)
+            delivered_inline = set()
+            def ingest_visible(snapshot):
+                callback(snapshot)
+                if snapshot.get('recent_inbox'):
+                    identifier = snapshot['thread_id']
+                    delivered_inline.add(identifier)
+                    self.live_new_ids.discard(identifier)
+                    self.attention_ids.discard(identifier)
+                    self.state['imported'] += 1
+                    self.state['conversation_errors'].pop(identifier, None)
+                    errors.pop(identifier, None)
+            recent = self.scan_recent(driver, ingest_visible)
+            self.state['recent_inline_reads'] = len(delivered_inline)
             if not recent:
                 raise ValueError('Meta no mostró conversaciones recientes. Revisa el acceso a la bandeja.')
             self.state.pop('recent_scan_error', None)
-            delivered = 0
+            delivered = len(delivered_inline)
             for url in recent:
                 self.process_commands(driver)
                 if self.stop_event.is_set(): break
                 identifier = validate_url(url)
+                if identifier in delivered_inline:
+                    continue
                 self.state['current_thread_id'] = identifier
                 try:
                     snapshot = self.read_conversation(driver, url)

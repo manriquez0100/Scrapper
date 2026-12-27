@@ -1,6 +1,8 @@
 # Cotizaciones de Mercado Libre
 
-El backend añade `--quote` a las consultas individuales que pertenecen a la cola de clientes. La importación manual conserva su recorrido normal. El tope sigue siendo de 15 fichas. La selección inicial ordena tarjetas por ISBN y coincidencias con los datos de la consulta. A partir de la cuarta se descartan coincidencias débiles. Cada ficha se valida antes de avanzar. Un resultado incompleto puede quedar como candidato para revisión.
+El backend añade `--quote` a las consultas individuales que pertenecen a la cola de clientes. La importación manual conserva su recorrido de hasta 15 fichas. Para cotizar se abre el listado público directamente, se agrupan tarjetas por ID y se ordenan por ISBN y coincidencias con los datos de la consulta. Se abren hasta tres fichas y una cuarta únicamente si coincide el ISBN o el título contiene todos los términos. Un resultado incompleto puede quedar como candidato para revisión.
+
+Al reanudar un trabajo se abren directamente las fichas pendientes de su plan original, respetando el orden y las pausas. Un plan anterior puede incluir más de cuatro fichas. La verificación requiere evidencia de edición física, condición, existencias y entrega. La gratuidad del envío exclusiva para una primera compra conserva la provisión de envío del vendedor.
 
 La tabla local `meli_hints` conserva el enlace, el identificador de catálogo y la hora de una comprobación exitosa durante una hora de vigencia. Al repetir la consulta en el scraper, se verifica la página del producto antes de aceptar su precio y existencias. La cola mantiene su política de compartir búsquedas idénticas recientes. Los registros de navegación y las pausas se conservan entre ejecuciones.
 

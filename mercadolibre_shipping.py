@@ -9,9 +9,9 @@ _FREE = re.compile(r'\b(?:env[ií]o|entrega|llega)\b.{0,80}\bgratis\b|\bgratis\b
 _PICKUP = re.compile(r'^(?:retira|recoge|recogida|punto de entrega)\b', re.I)
 
 
-def product_shipping(html: str) -> tuple[str, bool]:
+def product_shipping(html: str | BeautifulSoup) -> tuple[str, bool]:
     """Return (delivery text, free home delivery), ignoring recommendations."""
-    soup = BeautifulSoup(html, 'html.parser')
+    soup = html if isinstance(html,BeautifulSoup) else BeautifulSoup(html, 'html.parser')
     selectors = (
         '.xprod-lib-shipping-promises__promise',
         '.ui-pdp-shipping__container',
@@ -28,7 +28,10 @@ def product_shipping(html: str) -> tuple[str, bool]:
                 descriptions.append(text)
         if descriptions:
             break
-    return (descriptions[0][:180] if descriptions else '', any(_FREE.search(text) for text in descriptions))
+    delivery = descriptions[0][:180] if descriptions else ''
+    # A first-purchase perk cannot be assumed on a seller's repeat orders.
+    conditional = re.search(r'primera compra|si (?:compras|agregas|sumas)|con (?:meli\+|nivel)|en compras de',delivery,re.I)
+    return delivery, bool(_FREE.search(delivery) and not conditional)
 
 
 def shipping_allowance(is_free: bool) -> float:

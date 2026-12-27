@@ -8,8 +8,8 @@ import { catalogPage } from './catalog_page.js';
 import { analyticsLimit,recordCatalogEvent,catalogAnalytics } from './catalog_analytics.js';
 import {recordStoreActivity,storeActivityReport} from './store_activity.js';
 import {testimonialLikes,likeTestimonial} from './testimonial_likes.js';
-import {enqueueSearch,searchStatus,searchContact,searchBooks,searchPush} from './search_queue.js';
-import {deliverSearchPush} from './search_push.js';
+import {mailbox} from './search_sqlite.js';
+export {SearchMailbox} from './search_sqlite.js';
 import {receiveMetaWebhook,verifyMetaSubscription} from './meta_webhook.js';
 import {deliverMetaSlack} from './meta_slack.js';
 const identities = new Map();
@@ -58,7 +58,7 @@ async function admin(request, env) {
   const supplied = await crypto.subtle.sign('HMAC', suppliedKey, bytes.encode('admin'));
   if (!await crypto.subtle.verify('HMAC', key, supplied, bytes.encode('admin'))) throw new PublicError('Acceso no autorizado.', 401);
 }
-export function makeWorker({ serviceFactory = env => new Payments(env), http = (input, options) => fetch(input, options) } = {}) {
+export function makeWorker({ search = mailbox, serviceFactory = env => new Payments(env), http = (input, options) => fetch(input, options) } = {}) {
   return {
     async fetch(request, env, ctx) {
       const origin = request.headers.get('Origin');
@@ -82,6 +82,17 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
           return new Response(result.body,{status:result.status,headers});
         }
         if (request.method === 'GET' && path === '/health') return json({ ok: true, service: 'buena-memoria-pagos', mode: env.MP_MODE, enabled: env.MP_ENABLED === 'true' }, 200, cors);
+        if(request.method==='POST'&&path.startsWith('/search/')){
+          const data=await body(request,8192),action=path.slice(8);
+          if(!['requests','status','contact','push','results','cancel'].includes(action))throw new PublicError('Ruta no encontrada.',404);
+          const owner=action==='requests'?await customer(request,env,http):undefined;
+          analyticsLimit(owner||'search-'+data?.requestId);
+          return json(await search(env,action,data,owner),200,cors);
+        }
+        if(request.method==='POST'&&['/admin/search/sync','/admin/search/import'].includes(path)){
+          await admin(request,env);
+          return json(await mailbox(env,path.split('/').pop(),await body(request,524288)),200,cors);
+        }
         const service = serviceFactory(env);
         if(request.method==='POST'&&path==='/storefront/catalog'){
           return json(await catalogPage(service.db,env.FIREBASE_PROJECT_ID,await body(request,8192)),200,cors);
@@ -93,16 +104,7 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
           analyticsLimit(owner);
           return json(await likeTestimonial(service.db,owner,path.slice('/testimonials/likes/'.length),env.MP_MODE),200,cors);
         }
-        if(request.method==='POST'&&path.startsWith('/search/')){
-          const data=await body(request,2048);
-          if(path==='/search/requests'){const owner=await customer(request,env,http);analyticsLimit(owner);return json(await enqueueSearch(service.db,owner,data,env),200,cors);}
-          analyticsLimit('search-'+data?.requestId);
-          if(path==='/search/status')return json(await searchStatus(service.db,data,env.MP_MODE),200,cors);
-          if(path==='/search/contact')return json(await searchContact(service.db,data,env.MP_MODE),200,cors);
-          if(path==='/search/push')return json(await searchPush(service.db,data,env.MP_MODE),200,cors);
-          if(path==='/search/results')return json(await searchBooks(service.db,data,env.MP_MODE),200,cors);
-          throw new PublicError('Ruta no encontrada.',404);
-        }
+
         if(request.method==='POST'&&path==='/catalog/events'){
           const owner=await customer(request,env,http);
           analyticsLimit(owner);
@@ -194,7 +196,7 @@ export function makeWorker({ serviceFactory = env => new Payments(env), http = (
     },
     async scheduled(event, env, ctx) {
       if(event.cron==='*/5 * * * *'){
-        ctx.waitUntil(deliverSearchPush(env));
+        ctx.waitUntil(mailbox(env,'notify'));
         if(env.SLACK_META_WEBHOOK_URL)ctx.waitUntil(deliverMetaSlack(env));
       }else ctx.waitUntil(serviceFactory(env).tick());
     },

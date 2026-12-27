@@ -22,14 +22,7 @@ async function requestsAhead(db,row,mode){
   if(!['pendiente','iniciando'].includes(row.status))return null;
   const createdAt=row.createdAt instanceof Date?row.createdAt.toISOString():String(row.createdAt||'');
   if(!createdAt)return null;
-  const result=await db.call(':runAggregationQuery',{structuredAggregationQuery:{
-    structuredQuery:{from:[{collectionId:queuePrefix(mode)+'search_queue'}],where:{compositeFilter:{op:'AND',filters:[
-      {fieldFilter:{field:{fieldPath:'status'},op:'IN',value:{arrayValue:{values:active.map(stringValue=>({stringValue}))}}}},
-      {fieldFilter:{field:{fieldPath:'createdAt'},op:'LESS_THAN',value:{timestampValue:createdAt}}},
-    ]}}},aggregations:[{alias:'ahead',count:{}}],
-  }});
-  const count=Number(result?.find(item=>item.result)?.result?.aggregateFields?.ahead?.integerValue);
-  return Number.isSafeInteger(count)&&count>=0?count:null;
+  return db.ahead(createdAt);
 }
 export async function enqueueSearch(db,owner,data,env,clock=new Date()){
   const query=typeof data?.query==='string'?data.query.trim().replace(/\s+/g,' '):'';
@@ -79,10 +72,10 @@ export async function searchPush(db,data,mode,clock=new Date()){
   try{await db.call(':commit',{writes});}catch(error){if(error.status!==409)throw error;const latest=await authorize(db,data,mode);return publicStatus(latest);}
   return publicStatus({...row,...update});
 }
-export async function searchBooks(db,data,mode){
+export async function searchBooks(db,data,mode,catalog=db){
   const row=await authorize(db,data,mode),ids=[...new Set(row.resultIds||[])].slice(0,20);
   const fields=['title','author','publisher','price','description','category','format','condition','edition','pages','isbn','stock','delivery','coverTone','imageUrl','imageUrls','source','sellerName','sellerReputation','sellerRating','sellerLocation','originCountry','shippingNotes','priceIncludesShipping','retailRegularPrice','retailOfferPrice','retailOfferStartedAt','retailOfferExpiresAt','promotionId','promotionPrice','promotionRegularPrice','promotionExpiresAt'];
-  const books=await Promise.all(ids.map(async id=>{if(!/^[A-Za-z0-9_-]{1,128}$/.test(id))throw new PublicError('La ficha necesita revisión.',503);const book=await db.get(queuePrefix(mode)+'books/'+id);if(!book)throw new PublicError('La ficha necesita revisión.',503);return {id,...Object.fromEntries(fields.filter(field=>book[field]!==undefined).map(field=>[field,book[field]]))};}));
+  const books=await Promise.all(ids.map(async id=>{if(!/^[A-Za-z0-9_-]{1,128}$/.test(id))throw new PublicError('La ficha necesita revisión.',503);const book=await catalog.get(queuePrefix(mode)+'books/'+id);if(!book)throw new PublicError('La ficha necesita revisión.',503);return {id,...Object.fromEntries(fields.filter(field=>book[field]!==undefined).map(field=>[field,book[field]]))};}));
   return {books};
 }
 export async function searchContact(db,data,mode,clock=new Date()){

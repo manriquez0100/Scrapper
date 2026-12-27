@@ -1,7 +1,7 @@
 """Scraper de libros para Mercado Libre México mediante navegación visible.
 
-El flujo replica el de BuscaLibre: abre la página principal, escribe la
-consulta de forma gradual, abre cada publicación y extrae su ficha completa.
+Para cotizaciones usa el listado público y abre solo candidatas pertinentes.
+Las importaciones manuales conservan la búsqueda desde la portada.
 No utiliza API privada ni requiere una cuenta de Mercado Libre.
 """
 
@@ -15,6 +15,7 @@ import random
 import re
 import sys
 import time
+from urllib.parse import quote as encode_path
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -32,11 +33,12 @@ from selenium.webdriver.edge.options import Options as EdgeOptions
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from mercadolibre import _detectar_captcha_o_login, extraer_desde_html, setup_chrome_driver
+from bs4 import BeautifulSoup
+from mercadolibre import SEARCH_URL, _detectar_captcha_o_login, extraer_desde_html, setup_chrome_driver
 from default_queries import DEFAULT_QUERIES
 from scraper_checkpoint import saved_plan
 from catalog_cache import get_catalog_cache
-from meli_quotes import evidence, hint, matches, ranked, safe_url
+from meli_quotes import evidence, hint, matches, ranked, safe_url, selected_binding, listing_id
 from scraper_checkpoint import ScanCheckpoint, pending_book_urls, skip_book_url
 from catalog_formats import digital_reason, product_format, mercadolibre_book_evidence
 from firestore_catalog import catalog_writer, persist_catalog_books
@@ -152,8 +154,45 @@ def _find_search_box(driver, wait: WebDriverWait):
 
 
 def _blocked(driver):
-    return _detectar_captcha_o_login(driver) or bool(re.search(
-        r'^(?:error |http )?429\b|too many requests|demasiadas solicitudes', str(driver.title or ''), re.I))
+    if _detectar_captcha_o_login(driver):
+        return True
+    head = driver.execute_script("return (document.body?.innerText || '').trim().slice(0, 130)")
+    return any(re.search(r'^(?:(?:error |http )?429\b|too many requests|demasiadas solicitudes)', str(text), re.I)
+               for text in (driver.title or '',head))
+
+
+def _listing_url(query):
+    # Preserve accents, ISBN separators and punctuation as path data.
+    slug = '-'.join(query.split())
+    if not slug or slug in ('.','..'):
+        raise ValueError('Falta el título, autor o ISBN.')
+    return SEARCH_URL.format(slug=encode_path(slug,safe='-'))
+
+
+def _quote_urls(driver, query, maximum):
+    driver.get(_listing_url(query))
+    if _blocked(driver):
+        raise MercadoLibreVerificationRequired('Mercado Libre solicitó verificación en el listado.')
+    try:
+        WebDriverWait(driver, 12).until(lambda d: bool(d.find_elements(By.CSS_SELECTOR,
+            '.poly-card, .ui-search-layout__item, .ui-search-rescue, a.poly-component__title')))
+    except TimeoutException:
+        if _blocked(driver):
+            raise MercadoLibreVerificationRequired('Mercado Libre solicitó verificación en el listado.')
+        raise RuntimeError('Mercado Libre no mostró la lista de resultados.')
+    cards = driver.execute_script("""
+        return Array.from(document.querySelectorAll('.poly-card, .ui-search-layout__item')).map(card=>{
+            const a=card.querySelector('a.poly-component__title') || card.querySelector('a.ui-search-link, a[href*="/MLM"], a[href*="/up/"]');
+            return a && {url:a.href, title:a.innerText || a.title, text:card.innerText};
+        }).filter(Boolean)
+    """)
+    if not any(safe_url(c['url']) for c in cards):
+        if _blocked(driver):
+            raise MercadoLibreVerificationRequired('Mercado Libre solicitó verificación en el listado.')
+        cards = [dict(url=u) for u in _result_urls(driver, 60)]
+    urls = ranked(query,cards,maximum)
+    print(f'[COTIZACION] Tarjetas={len(cards)} seleccionadas={len(urls)}',flush=True)
+    return urls
 
 
 def _result_urls(driver, max_results: int) -> List[str]:
@@ -256,9 +295,11 @@ def _seller_from_page(driver) -> Dict[str, str]:
 def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, Any]]:
     """Abre una ficha en una pestaña temporal y la normaliza para el catálogo."""
     original_window = driver.current_window_handle
+    opened = False
     try:
-        driver.execute_script("window.open(arguments[0], '_blank');", url)
-        driver.switch_to.window(driver.window_handles[-1])
+        driver.switch_to.new_window('tab')
+        opened = True
+        driver.get(url)
         try:
             WebDriverWait(driver, 20).until(
                 lambda browser: browser.execute_script("return document.readyState") == "complete"
@@ -273,7 +314,8 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
             raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA al abrir una publicación.')
 
         page_html = driver.page_source
-        extra, sold, stocked, ships = evidence(page_html)
+        soup = BeautifulSoup(page_html,'html.parser')
+        extra, sold, stocked, ships = evidence(soup)
         if sold:
             skip_book_url(url, 'Sin existencias.')
             return None
@@ -281,15 +323,15 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
         title = " ".join(data.get("nombre", "").split())
         if not title:
             return None
-        offered_format = product_format(page_html, "mercadolibre")
+        offered_format = selected_binding(extra, data, product_format(page_html, "mercadolibre"), title)
         if digital_reason({"url": driver.current_url, "title": title, "format": offered_format}):
             skip_book_url(url, "Libro digital excluido del catálogo.")
             return None
-        if not mercadolibre_book_evidence(page_html,{**data,'format':offered_format}):
+        if not mercadolibre_book_evidence(page_html,{**data,**extra,'format':offered_format}):
             skip_book_url(url, 'La publicación no acredita ser un libro físico.')
             return None
         cost = _parse_price(data.get("precio"))
-        delivery, free_shipping = _delivery_from_page(page_html, data.get("envio", ""))
+        delivery, free_shipping = _delivery_from_page(soup, data.get("envio", ""))
         shipping = shipping_allowance(free_shipping)
         total_cost = cost + shipping if cost else 0.0
         final_price = _sale_price(total_cost, margin) if cost else 0.0
@@ -298,10 +340,6 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
         if pages == "No disponible":
             pages = _pages_from_text(data.get("descripcion", ""))
         seller = _seller_from_page(driver)
-        if not offered_format:
-            binding = re.search(r'\b(tapa (?:blanda|dura)|rustica|rústica|pasta (?:blanda|dura)|empastado)\b',title,re.I)
-            if binding:
-                offered_format = binding[0]
         return {
             "title": title, "format": offered_format or "No disponible",
             "author": data.get("autor", "No disponible"),
@@ -321,7 +359,7 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
             "description": data.get("descripcion", "No disponible"),
             "delivery_estimate": delivery,
             "delivery_dates": [],
-            "condition": data.get("condicion", "No disponible"),
+            "condition": "No disponible",
             **seller,
             **extra,
             "supplier_availability": stocked and cost > 0,
@@ -334,12 +372,13 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
         print(f"No se pudo leer la publicación de Mercado Libre: {error}")
         return None
     finally:
-        if len(driver.window_handles) > 1:
+        if opened:
             try:
                 driver.close()
-                driver.switch_to.window(original_window)
             except Exception:
                 pass
+            finally:
+                driver.switch_to.window(original_window)
 
 
 def search_mercadolibre_sync(
@@ -376,52 +415,47 @@ def _search_with_pacing(query, max_results, ganancia_envio, on_result, debugger_
             return _setup_driver(debugger_address, user_data_dir, chrome_profile, use_chrome_profile, browser)
         driver = factory() if debugger_address or use_chrome_profile else acquire(factory)
         driver.set_page_load_timeout(40)
-        driver.get(MERCADOLIBRE_HOME)
-        if _blocked(driver):
-            raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA o verificación al entrar.')
-        cached_url = None
-        if quote and not saved_plan():
+        # The initial pacing.wait(search=True) pays for the first actual page:
+        # product on resume/cache hit, public listing on a cold quote.
+        resumed = bool(quote and saved_plan())
+        if resumed:
+            urls = saved_plan()
+        elif quote:
             hit = hint(get_catalog_cache(),query)
             if hit:
-                cached_url = hit[0]
-                pacing.wait()
-                book = _read_product_page(driver,cached_url,ganancia_envio)
+                book = _read_product_page(driver,hit[0],ganancia_envio)
                 if book and matches(query,book):
                     results.append(book)
                     if on_result and on_result(book):
                         from scraper_checkpoint import complete_quote_plan
                         complete_quote_plan()
                         return {"results":results,"revalidated":True}
-        wait = WebDriverWait(driver, 20)
-        search_box = _find_search_box(driver, wait)
-        if not search_box:
-            return {"results": [], "error": "Search box not found"}
-
-        search_box.click()
-        _pause(0.35, 1.1)
-        pacing.wait()
-        _enter_search_query(search_box, query)
-
-        try:
-            wait.until(lambda browser: _detectar_captcha_o_login(browser) or bool(_result_urls(browser, 1)))
-        except TimeoutException:
-            if _blocked(driver):
-                raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA durante la búsqueda.')
-            return {"results": [], "error": "Search results not found"}
-        if _blocked(driver):
-            raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA o inicio de sesión.')
-
-        if quote:
-            cards = driver.execute_script("""
-                return Array.from(document.querySelectorAll('.poly-card, .ui-search-layout__item')).map(card=>{
-                    const a=card.querySelector('a.poly-component__title') || card.querySelector('a.ui-search-link, a[href*="/MLM"], a[href*="/up/"]');
-                    return a && {url:a.href, title:a.innerText || a.title, text:card.innerText};
-                }).filter(Boolean)
-            """)
-            if not any(safe_url(c['url']) for c in cards):
-                cards = [dict(url=u) for u in _result_urls(driver, 60)]
-            urls = [u for u in ranked(query,cards,max_results) if u != cached_url]
+                if max_results <= 1:
+                    return {"results":results}
+                pacing.wait()
+            urls = _quote_urls(driver,query,max_results)
+            if hit:
+                urls = [u for u in urls if listing_id(u) != listing_id(hit[0])][:max_results-1]
         else:
+            driver.get(MERCADOLIBRE_HOME)
+            if _blocked(driver):
+                raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA o verificación al entrar.')
+            wait = WebDriverWait(driver, 20)
+            search_box = _find_search_box(driver, wait)
+            if not search_box:
+                return {"results": [], "error": "Search box not found"}
+            search_box.click()
+            _pause(0.35, 1.1)
+            pacing.wait()
+            _enter_search_query(search_box, query)
+            try:
+                wait.until(lambda browser: _blocked(browser) or bool(_result_urls(browser, 1)))
+            except TimeoutException:
+                if _blocked(driver):
+                    raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA durante la búsqueda.')
+                return {"results": [], "error": "Search results not found"}
+            if _blocked(driver):
+                raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA o inicio de sesión.')
             urls = _result_urls(driver, max(max_results, 1))
         pending = pending_book_urls(urls)
         if quote and not pending and not results and not saved_plan():
@@ -432,7 +466,8 @@ def _search_with_pacing(query, max_results, ganancia_envio, on_result, debugger_
                 continue
             if quote and position % 3 == 0:
                 print(f'[COTIZACION] Revisando candidatos {position+1} a {min(position+3,len(pending))}',flush=True)
-            pacing.wait()
+            if not resumed or position:
+                pacing.wait()
             book = _read_product_page(driver, url, ganancia_envio)
             if not book:
                 continue
