@@ -364,6 +364,15 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
         reader.resume_discovery = bool(checkpoint)
         reader.discovery_checkpoint = checkpoint
         reader.history_checkpoints = settings.get('history_checkpoints', {})
+        if os.getenv('AREPO_PILOT')=='1':
+            from arepo_requests import pending_threads
+            from scrappers.meta_inbox import DEFAULT_URL
+            by_id={validate_url(url):url for url in urls}
+            for thread_id in pending_threads():
+                if thread_id.isdigit() and thread_id not in reader.excluded_ids:
+                    by_id.setdefault(thread_id,DEFAULT_URL.replace('100017556138096',thread_id))
+                    reader.priority_history.put(thread_id)
+            urls=list(by_id.values())
         reader.start(urls, lambda snapshot: asyncio.run_coroutine_threadsafe(ingest(snapshot), loop).result(timeout=30))
 
     def view():

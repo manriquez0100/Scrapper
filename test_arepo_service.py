@@ -37,3 +37,22 @@ class PilotService(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(send_trigger(dict(id='test',deep=dict(id='abc',title='Test'))))
             message=smtp.return_value.send_message.call_args.args[0]
             self.assertEqual(message.get_all('Subject'),['AREPO | SEARCH_REQUESTED | abc'])
+
+    def test_live_routing(self):
+        import arepo_routing as routing
+        from catalog_jobs import SOURCES, SELLER_ONLY
+        self.assertEqual(set(routing.sites),set(SOURCES | SELLER_ONLY))
+        active={'amazon'}
+        with patch.object(routing,'source_enabled',active.__contains__),patch.dict(os.environ,AREPO_HYBRID='1'):
+            route=routing.plan()
+            self.assertEqual(route['local'],['amazon'])
+            self.assertNotIn('amazon',route['direct'])
+            self.assertIn('www.mercadolibre.com.mx',routing.instructions())
+            active.clear()
+            self.assertEqual(len(routing.plan()['direct']),11)
+            active.update(routing.sites)
+            self.assertEqual(routing.plan()['direct'],{})
+            active.clear()
+            os.environ['AREPO_HYBRID']='0'
+            self.assertEqual(len(routing.plan()['excluded']),11)
+            self.assertFalse(routing.plan()['direct'])

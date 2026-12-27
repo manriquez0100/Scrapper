@@ -133,3 +133,131 @@ class Pilot(unittest.TestCase):
 
     def test_unauthorized(self):
         self.assertEqual(self.c.get(self.path,headers={'Origin':'https://example.org'}).status_code,403)
+
+    def test_ten_titles_same_event(self):
+        event=dict(origin='messenger',event='p:42:m1',conversation='42',customer='Test')
+        key=self.c.post(self.path,json=event).json()['id']
+        books=[{'title':'Título '+str(i)} for i in range(10)]
+        a1=self.c.post(self.path+'/'+key+'/books',json=books+[{'title':' titulo  1 '}]).json()
+        self.assertEqual(len(a1),10)
+        self.assertEqual(key,a1[0]['id'])
+        self.assertEqual(a1,self.c.post(self.path+'/'+key+'/books',json=books).json())
+        self.assertEqual(self.c.post(self.path+'/'+key+'/claim').status_code,200)
+        self.assertEqual(self.c.get(self.path+'/'+a1[1]['id']).json()['state'],'received')
+        self.assertEqual(self.c.post(self.path,json=dict(event,title='Título 2')).json()['id'],a1[2]['id'])
+        self.assertEqual(self.c.post(self.path,json=dict(event,event='p:42:m2',title='Título 2')).json()['id'],a1[2]['id'])
+        self.assertEqual(len(self.c.get(self.path).json()),11)
+
+    def test_auto_receipt_and_sibling(self):
+        url,messages=self.published_chat([])
+        plan=self.c.get(url+'/reply').json()
+        messages.append(dict(id='proof',role='assistant',content=plan['text']))
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
+        other=self.c.post(self.path,json=dict(origin='messenger',event='p:42:customer',conversation='42',title='Otro')).json()
+        self.assertNotEqual(other['id'],url.split('/')[-1])
+        with a.transaction() as db:
+            db.execute("UPDATE customer_requests SET state='published',result=(SELECT result FROM customer_requests WHERE proof='proof'),published=123456,public_url='https://example.org/otro' WHERE id=?",(other['id'],))
+        self.assertEqual(self.c.get(self.path+'/'+other['id']+'/reply').json()['step'],'quote')
+
+    def test_unconfirmed_outgoing_stays_blocked(self):
+        url,messages=self.published_chat([])
+        messages.append(dict(id='x',role='assistant',content='Una cotización diferente'))
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+
+    def test_edge_reconnects_after_failed_start(self):
+        from selenium.common.exceptions import SessionNotCreatedException
+        from scrappers.meta_inbox import MetaInboxReader
+        import os
+        profile=patch.dict(os.environ,META_BROWSER_PROFILE_DIR=str(a.DB.parent/'test-profile'))
+        profile.start()
+        self.addCleanup(profile.stop)
+        reader=MetaInboxReader()
+        reader.auto_discover=True
+        with patch('scrappers.meta_inbox.webdriver.Edge',side_effect=SessionNotCreatedException('failed')),patch.object(reader.stop_event,'wait',side_effect=[False,False,False,False,True]) as wait:
+            reader.run(lambda s:None)
+        self.assertEqual([i.args[0] for i in wait.call_args_list],[60,120,240,300,300])
+
+    def test_legacy_title_and_acknowledgement(self):
+        row={'id':'legacy','conversation':'42','details':'{"event":"p:42:0123456789abcdef"}',
+             'title':'Un libro muy raro','customer':'Persona'}
+        msgs=[dict(role='user',id='mid.a',content='Busco Un libro muy raro y otro'),
+              dict(role='assistant',id='mid.b',content='Con gusto buscaremos esos títulos')]
+        profiles={'clients':{'meta:p:42':{'meta':{'name':'Persona','messages':msgs}}}}
+        self.assertEqual(a.conversation(row,profiles)[0],[])
+        msgs.append(dict(role='user',id='mid.c',content='Un libro muy raro'))
+        with self.assertRaises(a.HTTPException):
+            a.conversation(row,profiles)
+
+    def test_email_list_idempotency(self):
+        import os
+        from arepo_email_trigger import send_trigger
+        event=dict(id='p:77:m1',thread_id='77',name='Test',url='https://example.org',
+                   messages=[dict(role='user',content='\n'.join(f'{i}. Libro {i}' for i in range(1,11)))])
+        with patch.dict(os.environ,AREPO_PILOT='1',AREPO_EMAIL_ENABLED='true',AREPO_EMAIL_TO='test@example.org',AREPO_EMAIL_FROM='test@example.org',AREPO_SMTP_HOST='example.org',AREPO_SMTP_USER='test',AREPO_SMTP_PASSWORD='test',AREPO_SMTP_SECURITY='starttls'), patch('smtplib.SMTP'):
+            for _ in range(2):
+                send_trigger(event)
+        self.assertEqual(len(self.c.get(self.path).json()),11)
+
+    def test_reads_do_not_block_writes(self):
+        with a.transaction(read=True) as db:
+            before=db.execute('SELECT count(*) FROM customer_requests').fetchone()[0]
+            a.register(a.Intake(origin='deep',event='new',title='Otro'))
+            self.assertEqual(db.execute('SELECT count(*) FROM customer_requests').fetchone()[0],before)
+        self.assertEqual(len(a.board()),before+1)
+
+    def test_meta_rendering_and_strict_receipt(self):
+        import unicodedata
+        url,messages=self.published_chat([])
+        plan=self.c.get(url+'/reply').json()
+        original=unicodedata.normalize('NFD','\r\n\u00a0'.join(plan['text'].translate(str.maketrans('','','📖💰🚚')).split()))
+        receipt=dict(conversation='42',public_url=plan['public_url'],message_id='mid.$real')
+        messages.append(dict(role='assistant',id=receipt['message_id'],content=original))
+        for change in (dict(conversation='43'),dict(public_url='https://example.org'),dict(message_id='other')):
+            self.assertEqual(self.c.post(url+'/response-sent',json={**receipt,**change}).status_code,409)
+        for old,new in [('$400','$401'),('Un libro','Otro libro'),('Llegada estimada','Llegada estimada mañana'),
+                        (plan['public_url'],'https://example.org/')]:
+            messages[-1]['content']=plan['text'].replace(old,new)
+            self.assertEqual(self.c.post(url+'/response-sent',json=receipt).status_code,409)
+            self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        messages[-1]['content']=original
+        for _ in range(2):
+            response=self.c.post(url+'/response-sent',json=receipt)
+            self.assertEqual(response.json()['proof'],receipt['message_id'])
+        self.assertEqual(self.c.post(url+'/response-sent',json={**receipt,'message_id':'wrong'}).status_code,409)
+
+    def test_background_requires_ordered_photos_and_releases_sibling(self):
+        url,messages=self.published_chat(['https://example.org/a.jpg','https://example.org/b.jpg'])
+        first=self.c.get(url).json()
+        second=self.c.post(self.path,json=dict(origin='messenger',event='p:42:customer',conversation='42',title='Otro')).json()
+        with a.transaction() as db:
+            db.execute("UPDATE customer_requests SET state='published',result=?,published=?,public_url='https://example.org/otro' WHERE id=?",
+                       (a.json.dumps(first['result']),first['published'],second['id']))
+        text=a.quote_text(first['result'],first['public_url'],first['published']).translate(str.maketrans('','','📖💰🚚'))
+        quote=dict(id='mid.$quote',role='assistant',content=text)
+        messages.append(quote)
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        messages.pop()
+        for pos in range(2):
+            mid=f'mid.$image{pos}'
+            messages.append(dict(id=mid,role='attachment',image_attachment=True))
+            receipt=dict(conversation='42',position=pos,message_id=mid,verified_outgoing=True)
+            self.assertEqual(self.c.post(url+'/photo-sent',json=receipt).status_code,200)
+        messages.append(quote)
+        messages[1],messages[2]=messages[2],messages[1]
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        messages[1],messages[2]=messages[2],messages[1]
+        profiles={'clients':{'meta:p:42':{'meta':{'messages':messages}}}}
+        for status in ('paid','closed','sending','delivery_unknown'):
+            profiles['clients']['meta:p:42']['meta']['status']=status
+            a.reconcile_profiles(profiles)
+            self.assertEqual(self.c.get(url).json()['state'],'notified')
+        profiles['clients']['meta:p:42']['meta']['status']='queued'
+        messages.append(dict(id='new',role='user',content='Gracias'))
+        a.reconcile_profiles(profiles)
+        self.assertEqual(self.c.get(url).json()['state'],'notified')
+        messages.pop()
+        for _ in range(2):
+            a.reconcile_profiles(profiles)
+            self.assertEqual(self.c.get(url).json()['proof'],quote['id'])
+            self.assertEqual(self.c.get(self.path+'/'+second['id']+'/reply').json()['step'],'photo')
+            self.assertEqual(self.c.get(self.path+'/'+second['id']).json()['state'],'published')

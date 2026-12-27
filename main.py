@@ -1041,6 +1041,8 @@ app = FastAPI(
 )
 
 catalog_jobs = CatalogJobs()
+import arepo_routing
+arepo_routing.source_enabled = catalog_jobs.enabled
 import arepo_requests
 arepo_requests.load_profiles = load_conversations
 app.include_router(arepo_requests.router)

@@ -13,7 +13,7 @@ from selenium import webdriver
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.support.ui import WebDriverWait
-from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, StaleElementReferenceException, TimeoutException
+from selenium.common.exceptions import WebDriverException, InvalidSessionIdException, NoSuchWindowException, StaleElementReferenceException, TimeoutException
 
 PAGE_ID = "367726907539324"
 DEFAULT_URL = f"https://business.facebook.com/latest/inbox/all/?asset_id={PAGE_ID}&mailbox_id={PAGE_ID}&selected_item_id=100017556138096&thread_type=FB_MESSAGE"
@@ -941,7 +941,7 @@ class MetaInboxReader:
         self.stop_event.clear()
         self.recent_baselined = False
         self.live_new_ids.clear()
-        self.state = {"status": "starting", "error": "", "imported": 0, "conversation_errors": {}}
+        self.state = {"started_at":time.time(), "status": "starting", "error": "", "imported": 0, "conversation_errors": {}}
         self.thread = threading.Thread(target=self.run, args=(callback,), daemon=True)
         self.thread.start()
 
@@ -984,11 +984,11 @@ class MetaInboxReader:
                 break
             if before != self.state.get('last_recent_read_at'):
                 attempts = 0
-            if attempts >= 3:
+            if attempts >= 3 and not self.auto_discover:
                 break
-            delay = min(60 * (2 ** attempts), 300)
+            delay = min(60 * (2 ** min(3,attempts)), 300)
             attempts += 1
-            self.state.update(status='reconnecting', error='Se cerró Edge. Reintentando la conexión con Meta.',
+            self.state.update(status='reconnecting', error=f'Edge sin conexión. Reintento {attempts} en {delay} segundos.',
                               next_recent_scan_at=time.time()+delay)
             if self.stop_event.wait(delay): break
             self.state.update(status='starting', error='')
@@ -1015,13 +1015,21 @@ class MetaInboxReader:
                     raise ValueError('Otro backend ya está leyendo Meta. Usa una sola instancia del backend con este perfil.') from error
             options.add_argument(f"--user-data-dir={folder}")
             options.add_argument("--start-maximized")
-            driver = webdriver.Edge(options=options)
+            from scrappers.meta_edge_service import MetaEdgeService
+            driver = webdriver.Edge(options=options, service=MetaEdgeService())
             driver.set_page_load_timeout(45)
+            self.state.update(error='',status='connected')
+            self.state.pop('session_lost',None)
+            failed_cycles=0
             while not self.stop_event.is_set():
                 self.wake_event.clear()
                 errors = {}
                 self.history_monitor = None
                 recent = self.monitor_recent(driver, callback, errors) if self.auto_discover else []
+                if self.auto_discover:
+                    failed_cycles=failed_cycles+1 if self.state.get('recent_scan_error') else 0
+                    if failed_cycles>=3:
+                        raise InvalidSessionIdException('No se pudo actualizar la bandeja en tres ciclos')
                 full_scan = self.discovery_requested.is_set()
                 if self.auto_discover and (full_scan or not self.priority_history.empty()):
                     self.history_monitor = (callback, errors)
@@ -1102,7 +1110,8 @@ class MetaInboxReader:
         except Exception as error:
             message = "Se cerró la ventana de Edge del lector. Pulsa Reanudar seguimiento para abrirla de nuevo." if isinstance(error, (InvalidSessionIdException, NoSuchWindowException)) else str(error)
             self.state.update(status="error", error=message,
-                              session_lost=isinstance(error, (InvalidSessionIdException, NoSuchWindowException)))
+                              session_lost=isinstance(error, (WebDriverException,ConnectionError))
+                              or (driver is None and isinstance(error,OSError)))
         finally:
             while not self.commands.empty():
                 future, *_ = self.commands.get_nowait()

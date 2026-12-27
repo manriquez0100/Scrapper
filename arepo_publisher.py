@@ -27,11 +27,15 @@ def verify(url, book):
     with webdriver.Edge(options=options) as driver:
         driver.set_page_load_timeout(35)
         driver.get(url)
-        title = WebDriverWait(driver,20).until(lambda d:d.find_element(By.CSS_SELECTOR,'h1').text)
-        text = driver.find_element(By.TAG_NAME,'body').text.replace(',','')
-        return (driver.current_url.rstrip('/')==url.rstrip('/') and title.strip()==book['title']
-                and all(value.casefold() in text.casefold() for value in (book['author'],book['edition']))
-                and re.search(r'\$\s*'+str(book['price'])+r'(?:\.00)?(?![\d.])',text) is not None)
+        from arepo_requests import normalized
+        price=WebDriverWait(driver,20).until(lambda d:d.find_element(By.CSS_SELECTOR,'.purchase-card .book-price strong').text)
+        title=driver.find_element(By.CSS_SELECTOR,'.detail-copy h1').text
+        author=driver.find_element(By.CSS_SELECTOR,'.detail-copy h2 a').text.removesuffix('↗')
+        fields=driver.find_element(By.CSS_SELECTOR,'.detail-copy dl').text
+        return (driver.current_url.rstrip('/')==url.rstrip('/') and normalized(title)==normalized(book['title'])
+                and normalized(author)==normalized(book['author'])
+                and normalized(book['edition']) in normalized(fields)
+                and re.fullmatch(r'\s*\$\s*'+str(book['price'])+r'(?:\.00)?(?:\s*MXN)?\s*',price.replace(',','')) is not None)
 
 
 def record_sent(db):
@@ -42,6 +46,9 @@ def record_sent(db):
 def tick():
     now = time.time()
     with transaction() as db:
+        db.execute("""UPDATE publication_outbox SET state='verify',retry=0
+            WHERE state='verified' AND EXISTS (SELECT 1 FROM customer_requests r
+            WHERE r.book_id=publication_outbox.book_id AND r.state='pending_publication')""")
         row = db.execute("""SELECT p.*,max(r.found) checked FROM publication_outbox p
             JOIN customer_requests r ON p.book_id=r.book_id WHERE r.state='pending_publication' AND p.state IN ('pending','verify')
             AND p.retry<=? GROUP BY p.book_id ORDER BY p.retry LIMIT 1""",(now,)).fetchone()
@@ -90,7 +97,7 @@ def tick():
     book = json.loads(row['payload'])
     url = f'{STORE}/libro/{bid}/'
     try:
-        if now-row['checked']>3600:
+        if row['state']=='pending' and now-row['checked']>3600:
             raise ValueError('Revalidar precio y stock')
         if row['state']=='pending':
             publish(book,bid)
@@ -106,7 +113,7 @@ def tick():
         delay = min(3600,60*2**min(6,row['attempts']))
         with transaction() as db:
             db.execute('UPDATE publication_outbox SET retry=?,error=? WHERE book_id=?',
-                       (time.time()+delay,'Revalidar precio y stock' if now-row['checked']>3600 else type(exc).__name__,bid))
+                       (time.time()+delay,'Revalidar precio y stock' if row['state']=='pending' and now-row['checked']>3600 else 'Revisa los datos de la ficha pública' if isinstance(exc,RuntimeError) else type(exc).__name__,bid))
 
 
 if __name__=='__main__':

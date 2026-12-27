@@ -9,7 +9,9 @@ from dotenv import set_key
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, StrictBool
 
+import arepo_requests
 import arepo_publisher
+from arepo_routing import plan
 from arepo_requests import local, transaction
 from arepo_email_trigger import configured
 
@@ -36,29 +38,53 @@ def status():
             WHERE r.state='received'""").fetchone()
         last = db.execute('SELECT max(sent) FROM pilot_activity').fetchone()[0]
     enabled = os.getenv('AREPO_PILOT') == '1'
-    return dict(enabled=enabled, running=running and enabled, busy=busy,
+    return dict(plan=plan(), enabled=enabled, running=running and enabled, busy=busy,
                 smtp=configured(), pending=pending, waiting=waiting, errors=errors,
                 last=last, failure=failure)
 
 
+@router.get('/plan')
+def search_plan():
+    return plan()
+
+
+@router.post('/hybrid')
+def hybrid(body: Switch):
+    return configure('AREPO_HYBRID', body)
+
+
 @router.post('')
 def toggle(body: Switch):
+    return configure('AREPO_PILOT', body)
+
+
+def configure(key, body):
     value = '1' if body.enabled else '0'
     with lock:
-        if not set_key(str(env_file), 'AREPO_PILOT', value, quote_mode='never')[0]:
+        if not set_key(str(env_file), key, value, quote_mode='never')[0]:
             raise HTTPException(500, 'No se pudo guardar el cambio')
-        os.environ['AREPO_PILOT'] = value
+        os.environ[key] = value
     return status()
 
 
 async def run(stop):
     global running, busy, failure
+    next_sync = 0
     running = True
     try:
         while not stop.is_set():
             if os.getenv('AREPO_PILOT') == '1':
                 busy = True
                 try:
+                    now=asyncio.get_running_loop().time()
+                    if now>=next_sync and arepo_requests.load_profiles:
+                        next_sync=now+60
+                        if await asyncio.to_thread(arepo_requests.pending_threads):
+                            try:
+                                profiles=await arepo_requests.load_profiles()
+                                await asyncio.to_thread(arepo_requests.reconcile_profiles, profiles)
+                            except Exception:
+                                logging.exception('Error al conciliar las solicitudes con Meta')
                     await asyncio.to_thread(arepo_publisher.tick)
                     failure = ''
                 except Exception as exc:
