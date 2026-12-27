@@ -106,6 +106,11 @@ def verified(book, row):
                 and bool(book.get('delivery')))
         )
         requested = normalized_query(row.get('query'))
+        if source == 'mercadolibre':
+            from meli_quotes import valid_listing
+            if not valid_listing(requested, book):
+                return False
+            checked = book.get('checkedAt', checked)
         edition = re.findall(r'\b(?:isbn\s*[-:]?\s*\d[\d -]{8,16}|(?:tomo|volumen|vol\.?|edicion)\s*\d+|(?:18|19|20)\d{2})\b', requested)
         details = normalized_query(' '.join(str(book.get(key) or '') for key in
             ('title', 'isbn', 'edition', 'volume', 'year', 'editorial', 'description')))
@@ -115,7 +120,7 @@ def verified(book, row):
             and book.get('priceIncludesShipping') is True and shipping_to_mexico and bool(book.get('condition'))
             and book['condition'] != 'No disponible' and bool(delivery)
             and not any(term in str(delivery).casefold() for term in ('no disponible', 'por confirmar', 'pendiente'))
-            and all(term in details for term in edition)
+            and (source=='mercadolibre' or all(term in details for term in edition))
             and bool(checked and created and checked >= created))
     except (ValueError, TypeError): return False
 
@@ -218,7 +223,9 @@ class SearchQueueWorker(DeepSearchWorker):
                      for kind, q in queues.items() if q and capacity.available(kind)]
             if not heads:
                 return assigned
-            kind = min(heads)[-1]
+            # Reserve the last browser for ML only while ML actually has demand.
+            # At low memory alternate browser families between completed jobs.
+            kind = capacity.choose(heads)
             owner, _ = queues[kind].popleft()
             if assigned[owner]:
                 continue
@@ -242,7 +249,15 @@ class SearchQueueWorker(DeepSearchWorker):
         from catalog_cache import CatalogCache, get_catalog_cache
         cache = CatalogCache(self.test_cache) if self.test_mode else get_catalog_cache()
         if self.test_mode and cache.state('ready') != '1': cache.set_state('ready', '1')
-        return (await asyncio.to_thread(cache.page, 1, query))['books']
+        def lookup():
+            from meli_quotes import recent_candidate
+            books = cache.page(1, query)['books']
+            # A verified SKU can be outside the first page of a broad search.
+            recent = recent_candidate(cache,query)
+            if recent:
+                books = [recent] + [b for b in books if b['id'] != recent['id']]
+            return books[:20]
+        return await asyncio.to_thread(lookup)
 
     async def advance(self, row, assigned, owned, cooldown):
         """One writer per request. Never wait for a scraper in the dispatcher."""

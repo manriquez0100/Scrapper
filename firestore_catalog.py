@@ -149,6 +149,9 @@ def prepare_catalog_book_document(book: Dict[str, Any], search_query: str) -> Di
         "exchangeRateDate": _clean_text(book.get("exchange_rate_date")),
         "exchangeRateSource": _clean_text(book.get("exchange_rate_source")),
         "priceIncludesShipping": book.get("price_includes_shipping"),
+        **({"shippingDestination": "MX" if book.get("confirmed_mx_delivery") is True
+           and book.get("supplier_availability") is True else None}
+           if book.get("source") == "mercadolibre" and "confirmed_mx_delivery" in book else {}),
         **({"supplierAvailability": bool(book["supplier_availability"])} if "supplier_availability" in book else {}),
         "shippingNotes": _clean_text(book.get("shipping_notes")),
         "shippingPriceUSD": book.get("shipping_price_usd"),

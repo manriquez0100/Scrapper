@@ -34,6 +34,9 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from mercadolibre import _detectar_captcha_o_login, extraer_desde_html, setup_chrome_driver
 from default_queries import DEFAULT_QUERIES
+from scraper_checkpoint import saved_plan
+from catalog_cache import get_catalog_cache
+from meli_quotes import evidence, hint, matches, ranked, safe_url
 from scraper_checkpoint import ScanCheckpoint, pending_book_urls, skip_book_url
 from catalog_formats import digital_reason, product_format, mercadolibre_book_evidence
 from firestore_catalog import catalog_writer, persist_catalog_books
@@ -146,6 +149,11 @@ def _find_search_box(driver, wait: WebDriverWait):
         except TimeoutException:
             continue
     return None
+
+
+def _blocked(driver):
+    return _detectar_captcha_o_login(driver) or bool(re.search(
+        r'^(?:error |http )?429\b|too many requests|demasiadas solicitudes', str(driver.title or ''), re.I))
 
 
 def _result_urls(driver, max_results: int) -> List[str]:
@@ -261,10 +269,14 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
         # La ficha de envío puede renderizarse después de document.readyState.
         _pause(1.5, 3.5)
 
-        if _detectar_captcha_o_login(driver):
+        if _blocked(driver):
             raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA al abrir una publicación.')
 
         page_html = driver.page_source
+        extra, sold, stocked, ships = evidence(page_html)
+        if sold:
+            skip_book_url(url, 'Sin existencias.')
+            return None
         data = extraer_desde_html(page_html, driver.current_url)
         title = " ".join(data.get("nombre", "").split())
         if not title:
@@ -286,6 +298,10 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
         if pages == "No disponible":
             pages = _pages_from_text(data.get("descripcion", ""))
         seller = _seller_from_page(driver)
+        if not offered_format:
+            binding = re.search(r'\b(tapa (?:blanda|dura)|rustica|rústica|pasta (?:blanda|dura)|empastado)\b',title,re.I)
+            if binding:
+                offered_format = binding[0]
         return {
             "title": title, "format": offered_format or "No disponible",
             "author": data.get("autor", "No disponible"),
@@ -307,6 +323,9 @@ def _read_product_page(driver, url: str, margin: float) -> Optional[Dict[str, An
             "delivery_dates": [],
             "condition": data.get("condicion", "No disponible"),
             **seller,
+            **extra,
+            "supplier_availability": stocked and cost > 0,
+            "confirmed_mx_delivery": ships and safe_url(driver.current_url),
             "source": "mercadolibre",
         }
     except MercadoLibreVerificationRequired:
@@ -333,20 +352,21 @@ def search_mercadolibre_sync(
     chrome_profile: str = "Default",
     use_chrome_profile: bool = False,
     browser: str = "edge",
+    quote: bool = False,
 ) -> Dict[str, Any]:
     """Busca libros escribiendo la consulta en Mercado Libre y lee cada ficha."""
     try:
         with MercadoLibrePacing() as pacing:
             return _search_with_pacing(query, max_results, ganancia_envio, on_result,
                                        debugger_address, user_data_dir, chrome_profile,
-                                       use_chrome_profile, browser, pacing)
+                                       use_chrome_profile, browser, pacing, quote)
     except Exception as error:
         return {'results': [], 'error': str(error), 'stop_batch': True,
                 'verification_required': isinstance(error, MercadoLibreVerificationRequired)}
 
 
 def _search_with_pacing(query, max_results, ganancia_envio, on_result, debugger_address,
-                        user_data_dir, chrome_profile, use_chrome_profile, browser, pacing):
+                        user_data_dir, chrome_profile, use_chrome_profile, browser, pacing, quote=False):
     driver = None
     results: List[Dict[str, Any]] = []
     try:
@@ -357,8 +377,21 @@ def _search_with_pacing(query, max_results, ganancia_envio, on_result, debugger_
         driver = factory() if debugger_address or use_chrome_profile else acquire(factory)
         driver.set_page_load_timeout(40)
         driver.get(MERCADOLIBRE_HOME)
-        if _detectar_captcha_o_login(driver):
+        if _blocked(driver):
             raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA o verificación al entrar.')
+        cached_url = None
+        if quote and not saved_plan():
+            hit = hint(get_catalog_cache(),query)
+            if hit:
+                cached_url = hit[0]
+                pacing.wait()
+                book = _read_product_page(driver,cached_url,ganancia_envio)
+                if book and matches(query,book):
+                    results.append(book)
+                    if on_result and on_result(book):
+                        from scraper_checkpoint import complete_quote_plan
+                        complete_quote_plan()
+                        return {"results":results,"revalidated":True}
         wait = WebDriverWait(driver, 20)
         search_box = _find_search_box(driver, wait)
         if not search_box:
@@ -372,23 +405,53 @@ def _search_with_pacing(query, max_results, ganancia_envio, on_result, debugger_
         try:
             wait.until(lambda browser: _detectar_captcha_o_login(browser) or bool(_result_urls(browser, 1)))
         except TimeoutException:
-            if _detectar_captcha_o_login(driver):
+            if _blocked(driver):
                 raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA durante la búsqueda.')
             return {"results": [], "error": "Search results not found"}
-        if _detectar_captcha_o_login(driver):
+        if _blocked(driver):
             raise MercadoLibreVerificationRequired('Mercado Libre solicitó CAPTCHA o inicio de sesión.')
 
-        for url in pending_book_urls(_result_urls(driver, max(max_results, 1))):
+        if quote:
+            cards = driver.execute_script("""
+                return Array.from(document.querySelectorAll('.poly-card, .ui-search-layout__item')).map(card=>{
+                    const a=card.querySelector('a.poly-component__title') || card.querySelector('a.ui-search-link, a[href*="/MLM"], a[href*="/up/"]');
+                    return a && {url:a.href, title:a.innerText || a.title, text:card.innerText};
+                }).filter(Boolean)
+            """)
+            if not any(safe_url(c['url']) for c in cards):
+                cards = [dict(url=u) for u in _result_urls(driver, 60)]
+            urls = [u for u in ranked(query,cards,max_results) if u != cached_url]
+        else:
+            urls = _result_urls(driver, max(max_results, 1))
+        pending = pending_book_urls(urls)
+        if quote and not pending and not results and not saved_plan():
+            return {"results":[],"error":"Sin candidatos verificables en Mercado Libre."}
+        for position,url in enumerate(pending):
+            if quote and not safe_url(url):
+                skip_book_url(url,'Enlace de producto inválido.')
+                continue
+            if quote and position % 3 == 0:
+                print(f'[COTIZACION] Revisando candidatos {position+1} a {min(position+3,len(pending))}',flush=True)
             pacing.wait()
             book = _read_product_page(driver, url, ganancia_envio)
             if not book:
                 continue
+            if quote and not matches(query,book):
+                skip_book_url(url,'No coincide con la solicitud.')
+                continue
             results.append(book)
             if on_result:
                 try:
-                    on_result(book)
+                    confirmed = on_result(book)
                 except Exception as callback_error:
+                    if quote:
+                        raise
                     print(f"No se pudo publicar el libro recién leído: {callback_error}")
+                    continue
+                if quote and confirmed:
+                    from scraper_checkpoint import complete_quote_plan
+                    complete_quote_plan()
+                    break
         return {"results": results}
     except MercadoLibreVerificationRequired as error:
         pacing.block()
@@ -412,6 +475,7 @@ async def search_mercadolibre(
     chrome_profile: str = "Default",
     use_chrome_profile: bool = False,
     browser: str = "edge",
+    quote: bool = False,
 ) -> Dict[str, Any]:
     """Versión asíncrona protegida para consumir desde FastAPI."""
     async with _search_semaphore:
@@ -428,7 +492,7 @@ async def search_mercadolibre(
                     user_data_dir,
                     chrome_profile,
                     use_chrome_profile,
-                    browser,
+                    browser, quote,
             )
         except Exception as error:
             return {"results": [], "error": f"Search error: {error}"}
@@ -441,6 +505,7 @@ def main() -> None:
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Busca libros en Mercado Libre México con navegación visible.")
     parser.add_argument("queries", nargs="*", help="Libros, autores o temas a buscar.")
+    parser.add_argument("--quote", action="store_true")
     parser.add_argument("--limit", type=int, default=20, help="Máximo de consultas predeterminadas a procesar.")
     parser.add_argument("--max-results", type=int, default=15, help="Máximo de publicaciones a leer por consulta.")
     parser.add_argument("--ganancia-envio", type=float, default=200.0, help="Margen agregado al precio en MXN.")
@@ -472,9 +537,15 @@ def main() -> None:
             if not getattr(catalog_writer, "enabled", False):
                 print("[AVISO] Firebase no está disponible; no se guardó la ficha.")
                 return
-            saved = persist_catalog_books([{**book, "source": "mercadolibre"}], query)
+            ids = []
+            saved = persist_catalog_books([{**book, "source": "mercadolibre"}], query, saved_ids=ids)
             progress.record_book(index,book,saved)
             saved_count += saved
+            if args.quote and saved and ids:
+                from meli_quotes import confirm
+                if confirm(get_catalog_cache(), query, book, ids[0]):
+                    print('[COTIZACION] Ejemplar verificado.',flush=True)
+                    return True
             print(f"[OK] Publicado en Firebase: {book.get('title', 'Libro sin título')}")
 
         result = asyncio.run(
@@ -487,7 +558,7 @@ def main() -> None:
                 user_data_dir=user_data_dir,
                 chrome_profile=args.chrome_profile,
                 use_chrome_profile=args.use_browser_profile,
-                browser=args.browser,
+                browser=args.browser, quote=args.quote,
             )
         )
         searches.append({"query": query, "saved_to_firebase": saved_count, **result})

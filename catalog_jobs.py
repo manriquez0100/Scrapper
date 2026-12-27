@@ -138,6 +138,8 @@ class CatalogJobs:
         command.extend(['--max-results', '3' if job['kind'] in SELLER_ONLY else '15'])
         if job['kind'] == 'mercadolibre':
             command.extend(['--browser', 'edge'])
+            if job.get('deep_request_id'):
+                command.append('--quote')
         if job['kind'] == 'amazon' and os.getenv('AMAZON_USE_EDGE_PROFILE', '').lower() in ('1', 'true'):
             command.append('--usar-perfil-edge')
         if job['query']:
@@ -239,6 +241,8 @@ class CatalogJobs:
         identifier = job['id']
         if job.get('cancel_requested'):
             return
+        if job['kind']=='mercadolibre' and job.get('deep_request_id'):
+            job['ranked_quote'] = True
         job.update(status='running', started_at=now())
         self.persist()
         session = None
@@ -278,6 +282,8 @@ class CatalogJobs:
             if not job.get('cancel_requested') and job['status'] in ('failed','interrupted'):
                 if exhausted(job.get('error')) or read_checkpoint(job['progress_file']).get('firestore_paused'):
                     job.update(status='interrupted', error=PAUSED, firebase_pause=True)
+            if job.get('ranked_quote'):
+                job['verified_quote'] = bool(read_checkpoint(job['progress_file']).get('verified_quote'))
             if session:
                 self.sessions.put(session, command[2], job['status']=='completed' and job.get('exit_code') == 0)
             self.processes.pop(identifier, None)

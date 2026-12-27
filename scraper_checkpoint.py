@@ -48,6 +48,18 @@ def pending_book_urls(urls):
     return [url for url in plans[index] if book_key(url) not in done]
 
 
+def complete_quote_plan():
+    """Once a quote is durable, do not resume unopened alternatives."""
+    checkpoint = _active_checkpoint
+    if checkpoint:
+        index = str(checkpoint.state['current_index'])
+        checkpoint.state['verified_quote'] = True
+        done = checkpoint.state.get('books', {}).get(index, {})
+        checkpoint.state.setdefault('book_plans', {})[index] = [
+            u for u in saved_plan() or [] if book_key(u) in done]
+        checkpoint.write()
+
+
 def skip_book_url(url, reason):
     """A revalidated unavailable/non-book listing is scanned, never counted as saved."""
     checkpoint = _active_checkpoint

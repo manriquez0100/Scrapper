@@ -75,3 +75,21 @@ class MercadoLibrePacing:
     def block(self):
         self.state['blocked_until'] = time.time() + self.seconds('MELI_VERIFICATION_COOLDOWN_SECONDS', 3600, 900)
         atomic_json(self.path, self.state)
+
+
+def next_search_delay(now):
+    """Scheduling hint only. wait() under the process lock remains authoritative."""
+    limiter = MercadoLibrePacing()
+    try:
+        state = read_checkpoint(limiter.path)
+        last = float(state.get('last_page',0))
+        due = max(float(state.get('blocked_until',0)),
+                  last+limiter.seconds('MELI_MIN_PAGE_INTERVAL_SECONDS',35,5),
+                  float(state.get('last_search',0))+limiter.seconds('MELI_MIN_SEARCH_INTERVAL_SECONDS',150,20))
+        if state.get('pages_since_rest',0) >= int(limiter.seconds('MELI_REST_EVERY_PAGES',5,2)):
+            due = max(due,last+limiter.seconds('MELI_BATCH_REST_SECONDS',150,20))
+        if state.get('pages_this_hour',0) >= int(limiter.seconds('MELI_MAX_PAGES_PER_HOUR',45,5)):
+            due = max(due,float(state.get('hour_window_start',0))+3600)
+        return max(0,int(due-now+0.999))
+    except (OSError,TypeError,ValueError):
+        return 0
