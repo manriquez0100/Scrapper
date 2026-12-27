@@ -1008,8 +1008,14 @@ async def lifespan(app: FastAPI):
             logger.error(f"Failed to start Chrome debugging: {e}")
             # Don't fail startup, just log error - MercadoLibre searches will fail gracefully
     
-    yield
-    
+    stop_pilot = asyncio.Event()
+    pilot_task = asyncio.create_task(arepo_service.run(stop_pilot))
+    try:
+        yield
+    finally:
+        stop_pilot.set()
+        await pilot_task
+
     public_index_task.cancel()
     pending_index_task.cancel()
     await asyncio.gather(public_index_task, pending_index_task, return_exceptions=True)
@@ -1038,6 +1044,8 @@ catalog_jobs = CatalogJobs()
 import arepo_requests
 arepo_requests.load_profiles = load_conversations
 app.include_router(arepo_requests.router)
+import arepo_service
+app.include_router(arepo_service.router)
 from local_search_queue import LocalSearchQueue
 search_queue = LocalSearchQueue()
 app.include_router(search_queue.router())

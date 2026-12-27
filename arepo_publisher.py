@@ -1,5 +1,6 @@
-"""Single local pilot worker. Run explicitly, independently of the public server."""
+"""Publication and mail processing for the backend pilot."""
 import json
+import logging
 import re
 import time
 from arepo_requests import transaction
@@ -33,6 +34,11 @@ def verify(url, book):
                 and re.search(r'\$\s*'+str(book['price'])+r'(?:\.00)?(?![\d.])',text) is not None)
 
 
+def record_sent(db):
+    db.execute('CREATE TABLE IF NOT EXISTS pilot_activity(id INTEGER PRIMARY KEY, sent REAL)')
+    db.execute('INSERT OR REPLACE INTO pilot_activity VALUES(1,?)', (time.time(),))
+
+
 def tick():
     now = time.time()
     with transaction() as db:
@@ -55,9 +61,13 @@ def tick():
                 ok = send_trigger(dict(id='search:'+notice['id'],deep=notice))
             except DeliveryUncertain:
                 return
-            except Exception:
+            except Exception as exc:
+                logging.error('AREPO search notice failed: %s', type(exc).__name__)
                 ok = False
             mail_result(notice['id'],'sent' if ok else 'failed')
+            if ok:
+                with transaction() as db:
+                    record_sent(db)
         return
     if not row:
         data = dict(mail)
@@ -72,6 +82,8 @@ def tick():
         except Exception:
             ok = False
         with transaction() as db:
+            if ok:
+                record_sent(db)
             db.execute("UPDATE customer_requests SET state=?,error=? WHERE id=? AND state='published'",
                        ('notified' if ok else 'published','' if ok else 'Revisar SMTP',mail['id']))
         return
@@ -98,11 +110,4 @@ def tick():
 
 
 if __name__=='__main__':
-    import os
-    from dotenv import load_dotenv
-    load_dotenv()
-    if os.getenv('AREPO_PILOT')!='1':
-        raise SystemExit('El piloto AREPO está desactivado.')
-    while True:
-        tick()
-        time.sleep(5)
+    raise SystemExit('El publicador se administra desde el backend. Usa el panel AREPO.')
