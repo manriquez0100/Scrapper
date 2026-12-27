@@ -9,6 +9,12 @@ import re
 _active_checkpoint = None
 
 
+def mark_firestore_pause():
+    if _active_checkpoint:
+        _active_checkpoint.state['firestore_paused'] = True
+        _active_checkpoint.write()
+
+
 def defer_public_index():
     """Only CLI jobs holding their own durable checkpoint can batch index writes."""
     if _active_checkpoint is None:
@@ -127,6 +133,7 @@ class ScanCheckpoint:
 
     def pending(self):
         completed = set(self.state['completed'])
+        self.state.pop('firestore_paused', None)
         try:
             for index, query in enumerate(self.queries, 1):
                 if index in completed:
@@ -135,6 +142,8 @@ class ScanCheckpoint:
                 self.credited_current=0
                 self.write()
                 yield index, query
+                if self.state.get('firestore_paused'):
+                    break
         finally:
             self.close()
 
@@ -157,6 +166,11 @@ class ScanCheckpoint:
                 self.state.pop('index_pending')
             except Exception as exc:
                 error = error or str(exc)
+        from quota_recovery import exhausted
+        if exhausted(error):
+            self.state['firestore_paused'] = True
+        if self.state.get('firestore_paused'):
+            error = 'Firestore: cuota agotada (429).'
         self.state['saved'] += max(0, int(saved)-self.credited_current)
         plan=self.state.get('book_plans',{}).get(str(index),[])
         books=self.state.get('books',{}).get(str(index),{})

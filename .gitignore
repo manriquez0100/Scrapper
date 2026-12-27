@@ -96,3 +96,4 @@ mercadopago.*.env
 
 # Public setup metadata for the isolated search queue.
 !storefront-metrics.seed.example.json
+logs/scraper_jobs/*quote_recovery.*

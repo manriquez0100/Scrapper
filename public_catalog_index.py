@@ -244,16 +244,21 @@ def publish_public_index(client, cache=None, force=False, *, wait_for_lock=True)
             local.commit()
         # Only maintenance does cleanup. Thousands of sequential deletes used to
         # monopolize the publication lock and could fail an already published book.
-        if not force or time.time() - float(cache.state('index_gc_at', '0')) >= 600:
-            expired = [item['id'] for item in garbage if item['after'] < time.time()][:100]
+        if time.time() - float(cache.state('index_gc_at', '0')) >= 600:
+            # Old buckets can approach 700 KB before index entries. Bound both
+            # transaction size and deletes per maintenance window, even on error.
+            expired = [item['id'] for item in garbage if item['after'] < time.time()][:20]
             if expired:
+                cache.set_state('index_gc_at', time.time())
                 try:
-                    batch = client.batch()
-                    for identifier in expired:
-                        batch.delete(collection.document(identifier))
-                    batch.commit(retry=None, timeout=10)
-                    cache.set_state('index_gc_at', time.time())
-                    cache.set_state('public_index_gc', json.dumps([item for item in garbage if item['id'] not in expired]))
+                    for offset in range(0, len(expired), 4):
+                        chunk = set(expired[offset:offset+4])
+                        batch = client.batch()
+                        for identifier in chunk:
+                            batch.delete(collection.document(identifier))
+                        batch.commit(retry=None, timeout=10)
+                        garbage = [item for item in garbage if item['id'] not in chunk]
+                        cache.set_state('public_index_gc', json.dumps(garbage))
                 except Exception:
                     logger.exception('Limpieza del índice pendiente; la publicación ya se confirmó.')
         logger.info('Public catalog index: %d books, %d metadata writes.', len(entries), writes)

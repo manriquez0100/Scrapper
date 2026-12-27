@@ -1,4 +1,4 @@
-"""Private seller price editor; reads only selected Firestore documents."""
+"""Private seller price editor; local discovery, authoritative price check at save."""
 import asyncio
 import json
 import os
@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 class PriceChange(BaseModel):
     price: float = Field(gt=0, le=10000000)
+    expectedPrice: float | None = Field(default=None, ge=0)
 
 def adjusted_regular(new_sale, old_sale, old_regular):
     """Keep the existing discount ratio, rounded up so regular stays above offer."""
@@ -72,19 +73,32 @@ def price_editor_router(db):
         def find():
             from promotions import promotional_price
             store_match=re.search(r'/libro/([A-Za-z0-9_-]{1,100})/?',query) if clean_url(query) else None
+            collection_name = os.getenv('FIREBASE_CATALOG_COLLECTION', 'books')
+            scope = cache.state('scope')
+            if db is not None and scope and scope != f'{db.project}/{collection_name}':
+                raise HTTPException(503,'La copia local corresponde a otro catálogo.')
             if store_match:
-                ids=[store_match.group(1)]
+                identifier=store_match.group(1)
+                book=cache.book(identifier)
+                if not book and db is not None:
+                    snap=collection().document(identifier).get(timeout=10,retry=None)
+                    if snap.exists:
+                        book={**snap.to_dict(),'id':identifier}
+                        cache.record(identifier,book)
+                books=[book] if book else []
             elif clean_url(query):
+                target=clean_url(query)
                 with cache.connect() as conn:
-                    rows=conn.execute('SELECT id,document FROM books').fetchall()
-                ids=[identifier for identifier,raw in rows if clean_url(json.loads(raw).get('url',''))==clean_url(query)][:20]
+                    # Filter in SQLite instead of loading every book into Python.
+                    conn.create_function('listing_url',1,lambda url:clean_url(url or ''))
+                    rows=conn.execute('''SELECT id,document FROM books
+                        WHERE listing_url(json_extract(document,'$.url'))=? LIMIT 20''',(target,))
+                    books=[{**json.loads(raw),'id':identifier} for identifier,raw in rows]
             else:
-                ids=[row['id'] for row in cache.page(1,query,rank_titles=True)['books']]
-            docs={snap.id:snap for snap in db.get_all([collection().document(identifier) for identifier in ids]) if snap.exists}
+                books=cache.page(1,query,rank_titles=True)['books']
             result=[]
-            for identifier in ids:
-                if identifier not in docs:continue
-                book=docs[identifier].to_dict()
+            for book in books:
+                identifier=book['id']
                 current=float(promotional_price(book))
                 seasonal=book.get('promotionId') and float(book.get('promotionPrice') or 0)==current
                 regular=float((book.get('promotionRegularPrice') if seasonal else book.get('retailRegularPrice')) or current)
@@ -101,12 +115,20 @@ def price_editor_router(db):
         def update():
             snap=ref.get()
             if not snap.exists:raise HTTPException(404,'Libro no encontrado.')
-            try:patch=price_patch(snap.to_dict(),change.price)
-            except ValueError as error:raise HTTPException(422,str(error))
-            ref.update(patch)
-            record={**snap.to_dict(),**patch}
-            get_catalog_cache().record(identifier,record)
             from promotions import promotional_price
+            current=snap.to_dict()
+            if change.expectedPrice is not None and round(float(promotional_price(current)),2)!=round(change.expectedPrice,2):
+                get_catalog_cache().record(identifier,current)
+                raise HTTPException(409,'El precio cambió. Vuelve a buscar el libro para revisar el valor actualizado.')
+            try:patch=price_patch(current,change.price)
+            except ValueError as error:raise HTTPException(422,str(error))
+            from google.api_core.exceptions import FailedPrecondition
+            try:
+                ref.update(patch,option=db.write_option(last_update_time=snap.update_time))
+            except FailedPrecondition as exc:
+                raise HTTPException(409,'La ficha cambió mientras editabas. Vuelve a consultarla.') from exc
+            record={**current,**patch}
+            get_catalog_cache().record(identifier,record)
             seasonal=record.get('promotionId') and float(record.get('promotionPrice') or 0)==float(promotional_price(record))
             return {'id':identifier,'price':float(promotional_price(record)),'regularPrice':record.get('promotionRegularPrice') if seasonal else record.get('retailRegularPrice'),
                     'title':record.get('title','')}

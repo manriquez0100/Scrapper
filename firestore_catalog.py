@@ -9,9 +9,7 @@ import logging
 import os
 import re
 import json
-import time
 import threading
-from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
@@ -237,7 +235,6 @@ def listing_id_for_title(existing, incoming):
     return hashlib.sha256(f"listing:{incoming['source']}:{identity}".encode()).hexdigest()[:24]
 
 
-_recent_saves = OrderedDict()
 _recent_saves_lock = threading.RLock()
 
 
@@ -276,6 +273,10 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str, *,
     collection_name = os.getenv("FIREBASE_CATALOG_COLLECTION", "books")
     saved_count = written_count = unchanged_count = cached_count = 0
     
+    from google.api_core.exceptions import Conflict
+    cache = get_catalog_cache()
+    scope = f"{getattr(db, 'project', id(db))}/{collection_name}"
+
     @firestore.transactional
     def upsert(transaction, doc_ref, catalog_book, photo_reviewed):
         snapshot = doc_ref.get(transaction=transaction)
@@ -286,6 +287,10 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str, *,
             catalog_book = {**catalog_book, 'id': resolved_id}
             snapshot = doc_ref.get(transaction=transaction)
             existing = snapshot.to_dict() if snapshot.exists else {}
+        return persist_offer(existing, catalog_book, photo_reviewed,
+                             lambda payload: transaction.set(doc_ref, payload, merge=True))
+
+    def persist_offer(existing, catalog_book, photo_reviewed, save):
         if existing and catalog_book.get('source') == 'manual':
             # Repeating a request after a network/index error must never replace
             # a previously created card, its inventory or an edited price.
@@ -372,7 +377,7 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str, *,
         # rescanning an unchanged secondary offer would flip the card and write.
         if not payload.get('retailOfferExpiresAt') and any(existing.get(k) for k in RETAIL_FIELDS) and (existing.get('source'),existing.get('url')) != (payload.get('source'),payload.get('url')):
             payload.update(empty_retail_fields())
-        transaction.set(doc_ref, payload, merge=True)
+        save(payload)
         return {**existing, **payload}, True
 
     # Repeated callback/batch results for one offer are a single transaction.
@@ -394,37 +399,44 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str, *,
         catalog_book["id"] = book_id
         
         fingerprint = json.dumps(_stable(catalog_book), sort_keys=True, default=str)
-        cache_key = (db, collection_name, book_id, fingerprint, 'actual_photo' in book)
-        # Short-lived process cache also removes the second read when main.py
-        # receives a result via callback and again in the final result batch.
+        photo_reviewed = 'actual_photo' in book
+        fingerprint = hashlib.sha256(f'{photo_reviewed}:{fingerprint}'.encode()).hexdigest()
         with _recent_saves_lock:
-            recent = _recent_saves.get(cache_key)
-            if catalog_book.get('source') != 'manual' and recent and time.monotonic() - recent[0] < 300:
-                resolved_id = recent[1].get('id') or book_id
-                get_catalog_cache().record(resolved_id, recent[1])
-                if saved_ids is not None: saved_ids.append(resolved_id)
+            confirmed, missing = cache.scraper_lookup(scope, book_id, fingerprint)
+            manual = catalog_book['source'] == 'manual'
+            if confirmed and not manual:
+                if saved_ids is not None: saved_ids.append(confirmed)
                 cached_count += 1
                 saved_count += 1
                 continue
             doc_ref = db.collection(collection_name).document(book_id)
-            document, written = upsert(db.transaction(), doc_ref, catalog_book, 'actual_photo' in book)
+            try:
+                if missing and not manual:
+                    # Firestore create enforces exists=false atomically. An external
+                    # insertion or a racing scraper must use the normal merge path.
+                    try:
+                        document, written = persist_offer({}, catalog_book, photo_reviewed,
+                                                          lambda payload: doc_ref.create(payload, retry=None, timeout=20))
+                    except Conflict:
+                        document, written = upsert(db.transaction(), doc_ref, catalog_book, photo_reviewed)
+                else:
+                    document, written = upsert(db.transaction(), doc_ref, catalog_book, photo_reviewed)
+            except Exception as exc:
+                from quota_recovery import exhausted
+                if exhausted(exc):
+                    from scraper_checkpoint import mark_firestore_pause
+                    mark_firestore_pause()
+                raise
             resolved_id = document.get('id') or book_id
-            get_catalog_cache().record(resolved_id, document)
+            cache.record(resolved_id, document, receipt=None if manual else (scope, book_id, fingerprint))
             if saved_ids is not None: saved_ids.append(resolved_id)
-            # Invalidate other fingerprints of this title after any transaction:
-            # A -> B -> A must not mistake the last A for an already saved value.
-            for key in [k for k in _recent_saves if k[:3] == cache_key[:3]]:
-                del _recent_saves[key]
-            _recent_saves[cache_key] = (time.monotonic(), document)
-            while len(_recent_saves) > 2048:
-                _recent_saves.popitem(last=False)
             written_count += int(written)
             unchanged_count += int(not written)
         saved_count += 1
     
     logger.info("Catalog processed=%d; writes=%d; unchanged=%d; recent_cache_hits=%d (search: '%s').",
                 saved_count, written_count, unchanged_count, cached_count, search_query)
-    if saved_count and not queue_index:
+    if saved_count and not queue_index and cache.publication_status()['pending']:
         from scraper_checkpoint import defer_public_index
         if not defer_public_index():
             flush_public_index()

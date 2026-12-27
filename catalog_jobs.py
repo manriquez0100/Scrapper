@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException
 from default_queries import DEFAULT_QUERIES
 from scraper_capacity import limit, BROWSERS, browser_slots, timestamp
 from scraper_session import SessionPool
+from quota_recovery import exhausted, PAUSED
 from scraper_checkpoint import ScanCheckpoint, atomic_json, read_checkpoint, progress_view, checkpoint_busy
 
 SOURCES = {'buscalibre':'poblar.py', 'mercadolibre':'scrapperMercadoLibre.py',
@@ -60,6 +61,9 @@ class CatalogJobs:
         for job in self.jobs.values():
             if job['status'] in ACTIVE:
                 job.update(status='interrupted', finished_at=now(), error='El backend se detuvo. Puedes reanudar desde el avance guardado.')
+            if job['status'] in ('failed','interrupted') and (
+                    exhausted(job.get('error')) or read_checkpoint(job['progress_file']).get('firestore_paused')):
+                job.update(status='interrupted', error=PAUSED, firebase_pause=True)
             if job['status'] == 'interrupted' and job.get('deep_request_id'):
                 progress = self.view(job)['progress']
                 if progress['total'] and progress['completed'] == progress['total']:
@@ -69,7 +73,7 @@ class CatalogJobs:
             latest={}
             for job in self.jobs.values(): latest[job['kind']]=job
             for job in latest.values():
-                if job['status']=='interrupted' and job.get('resume_on_start',True) and not job.get('deep_request_id') and not checkpoint_busy(job['progress_file']):
+                if job['status']=='interrupted' and not job.get('firebase_pause') and not job.get('resume_after_quota') and job.get('resume_on_start',True) and not job.get('deep_request_id') and not checkpoint_busy(job['progress_file']):
                     self.resume(job['id'])
 
     def view(self, job):
@@ -214,6 +218,8 @@ class CatalogJobs:
             raise HTTPException(409, 'Esta fuente ya tiene otro trabajo activo.')
         if not self.view(job)['resumable']:
             return self.view(job)
+        job.pop('firebase_pause', None)
+        job.pop('resume_after_quota', None)
         job.update(status='queued', finished_at=None, exit_code=None, error='', cancel_requested=False,
                    attempts=job.get('attempts', 1)+1,resume_on_start=True)
         self.persist()
@@ -269,6 +275,9 @@ class CatalogJobs:
                 await asyncio.to_thread(self.terminate, session)
             job.update(status='failed', error=str(error))
         finally:
+            if not job.get('cancel_requested') and job['status'] in ('failed','interrupted'):
+                if exhausted(job.get('error')) or read_checkpoint(job['progress_file']).get('firestore_paused'):
+                    job.update(status='interrupted', error=PAUSED, firebase_pause=True)
             if session:
                 self.sessions.put(session, command[2], job['status']=='completed' and job.get('exit_code') == 0)
             self.processes.pop(identifier, None)

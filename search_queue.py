@@ -18,6 +18,7 @@ from firebase_admin import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 from deep_search import DeepSearchWorker, RequestStore, RequestCancelled, utcnow, ACTIVE
 from catalog_jobs import SOURCES, ACTIVE as JOB_ACTIVE
+from quota_recovery import Recovery, exhausted, PAUSED
 from catalog_formats import digital_reason
 
 logger = logging.getLogger(__name__)
@@ -130,6 +131,25 @@ class SearchQueueWorker(DeepSearchWorker):
         self.next_preview = {}
         self.renew_at = {}
         self.notice_rows = {}
+        self.recovery = Recovery(getattr(jobs, 'folder', None), prefix())
+        self.synced = asyncio.Event()
+
+    def snapshot(self, documents, changes, read_time):
+        super().snapshot(documents, changes, read_time)
+        self.loop.call_soon_threadsafe(self.synced.set)
+
+    async def disconnect(self):
+        for listener in (self.watch, self.notice_watch):
+            if listener:
+                try:
+                    await asyncio.to_thread(listener.unsubscribe)
+                except Exception:
+                    logger.warning('El lector de Firebase ya estaba desconectado')
+        self.watch = self.notice_watch = None
+        self.synced.clear()
+        with self.lock:
+            self.rows.clear()
+
 
     async def connect(self):
         recent = await asyncio.to_thread(lambda: list(self.store.requests.order_by('updatedAt', direction='DESCENDING').limit(50).stream(timeout=20)))
@@ -163,6 +183,7 @@ class SearchQueueWorker(DeepSearchWorker):
         if self.notice_watch: await asyncio.to_thread(self.notice_watch.unsubscribe)
         await super().stop()
 
+        if self.recovery.state.get('retryAt'): return
         for identifier, row in list(self.rows.items()):
             if row.get('status') in ACTIVE and row.get('workerId') == self.worker_id:
                 try:
@@ -367,6 +388,33 @@ class SearchQueueWorker(DeepSearchWorker):
         rows.sort(key=lambda r: (created_at(r) or datetime.max.replace(tzinfo=timezone.utc),
                                  str(r.get('requestId', r.get('id', '')))))
         if self.event: self.event.clear()
+        active_rows = [r for r in rows if r.get('status') in ACTIVE]
+        self.recovery.checkpoint(active_rows)
+        owners = {r['requestId'] for r in active_rows}
+        # A manual job must not supersede another request for the same source.
+        manual = {}
+        for job in self.jobs.jobs.values():
+            if not job.get('deep_request_id'):
+                manual[job['kind']] = job
+        blocked = [job for job in self.jobs.jobs.values() if job.get('firebase_pause')
+                   and job['status']=='interrupted' and (job.get('deep_request_id') in owners or
+                       (manual.get(job['kind']) is job and job.get('resume_on_start')))]
+        if blocked:
+            self.recovery.pause()
+            for job in blocked:
+                job.pop('firebase_pause', None)
+                if not job.get('deep_request_id'):
+                    job['resume_after_quota'] = True
+            self.jobs.persist()
+            self.error = PAUSED
+            return False
+        for job in manual.values():
+            if job.get('resume_after_quota') and job['status']=='interrupted' and job.get('resume_on_start'):
+                try:
+                    self.jobs.resume(job['id'])
+                except HTTPException as exc:
+                    if exc.status_code != 409:
+                        raise
         # Reconcile completed and running copies before starting another title.
         # Otherwise a newer, unrelated job can leave an already answered copy
         # displaying "En espera" for hours.
@@ -412,24 +460,76 @@ class SearchQueueWorker(DeepSearchWorker):
                 for job in owned.values():
                     if job['status'] in JOB_ACTIVE and not self.stopping:
                         await self.jobs.cancel(job['id'])
-            except Exception:
+            except Exception as exc:
+                if exhausted(exc):
+                    raise
                 logger.exception('Se conserva el avance para reintentar la solicitud %s', owner)
         return advanced
+
+    async def cycle(self):
+        if self.recovery.remaining():
+            self.error = PAUSED
+            return False
+        try:
+            if self.recovery.state.get('retryAt'):
+                await asyncio.to_thread(self.recovery.probe, self.db)
+                await self.disconnect()
+            if self.watch is not None and (not getattr(self.watch, 'is_active', True)
+                                           or not getattr(self.notice_watch, 'is_active', True)):
+                await self.disconnect()
+            if self.watch is None:
+                await self.connect()
+            if not self.synced.is_set():
+                await asyncio.wait_for(self.synced.wait(), timeout=45)
+            advanced = await self.run_once()
+            if not self.recovery.remaining():
+                self.error = ''
+            return advanced
+        except Exception as exc:
+            if not exhausted(exc) and not self.recovery.state.get('retryAt'):
+                raise
+            self.recovery.pause()
+            self.error = PAUSED
+            return False
 
     async def run(self):
         while not self.stopping:
             try:
-                if self.watch is None: await self.connect()
-                advanced = await self.run_once()
-                if not advanced:
+                advanced = await self.cycle()
+                if self.recovery.remaining():
+                    await asyncio.sleep(self.recovery.remaining())
+                elif not advanced:
                     try: await asyncio.wait_for(self.event.wait(), timeout=2)
                     except asyncio.TimeoutError: pass
-                self.error = ''
             except asyncio.CancelledError: break
-            except Exception as error:
+            except Exception:
                 self.error = 'La cola no pudo sincronizarse; conserva sus solicitudes y reintentará.'
                 logger.exception(self.error)
-                await asyncio.sleep(300 if '429' in str(error) or 'quota' in str(error).lower() else 30)
+                if not self.synced.is_set():
+                    await self.disconnect()
+                await asyncio.sleep(30)
+
+    def review_books(self, ids):
+        """Local seller preview only. Approval still checks the remote request."""
+        if not ids:
+            return []
+        from catalog_cache import CatalogCache, get_catalog_cache
+        import json
+        collection = 'test_books' if self.test_mode else 'books'
+        cache = CatalogCache(self.test_cache) if self.test_mode else get_catalog_cache()
+        scope = f"{getattr(self.db, 'project', '')}/{collection}"
+        books = {}
+        if cache.state('scope') == scope:
+            with cache.connect() as conn:
+                placeholders = ','.join('?' for _ in ids)
+                books = {key:json.loads(raw) for key,raw in conn.execute(
+                    f'SELECT id,document FROM books WHERE id IN ({placeholders})', ids)}
+        for key in dict.fromkeys(ids):
+            if key not in books:
+                doc = self.db.collection(collection).document(key).get(timeout=10, retry=None)
+                books[key] = doc.to_dict() or {}
+        fields = ('title','price','format','condition','source','url')
+        return [{'id':key, **{k:books[key].get(k) for k in fields}} for key in ids]
 
     def router(self):
         router = APIRouter(prefix='/scrapers/search-queue')
@@ -437,22 +537,27 @@ class SearchQueueWorker(DeepSearchWorker):
         async def requests():
             with self.lock:
                 combined = {**self.history, **{r['requestId']: r for r in self.rows.values()}}
+            if not self.synced.is_set():
+                for row in self.recovery.state.get('requests', []):
+                    combined.setdefault(row['requestId'], {**row, 'id':row['requestId'], 'localOnly':True})
             active = [r for r in combined.values() if r.get('status') in ACTIVE]
             metrics = Capacity(self.jobs, JOB_ACTIVE, SOURCES).metrics(active, SOURCES)
-            return {'metrics': metrics, 'requests': [{k:v for k,v in r.items() if k not in ('statusTokenHash','workerId','leaseUntil','jobs','sharedFrom','_updateTime','_name')} for r in combined.values() if not r.get('sellerArchivedAt')], 'error': self.error, 'mode': os.getenv('SEARCH_QUEUE_MODE', 'test')}
+            return {'quotaRetryAt':self.recovery.state.get('retryAt'), 'metrics': metrics, 'requests': [{k:v for k,v in r.items() if k not in ('statusTokenHash','workerId','leaseUntil','jobs','sharedFrom','_updateTime','_name')} for r in combined.values() if not r.get('sellerArchivedAt')], 'error': self.error, 'mode': os.getenv('SEARCH_QUEUE_MODE', 'test')}
         @router.get('/notifications')
         async def notifications():
             with self.lock: combined = {**self.history, **{r['requestId']: r for r in self.rows.values()}}
             return {'pending':sum(bool(row.get('whatsappConsent') and row.get('whatsapp') and row.get('notificationStatus') == 'pendiente') for row in combined.values())}
         @router.get('/{identifier}/candidates')
         async def candidates(identifier: str):
-            row = (await asyncio.to_thread(self.store.requests.document(identifier).get)).to_dict() or {}
+            with self.lock:
+                row = self.rows.get(identifier) or self.history.get(identifier)
+            if not row and not self.synced.is_set():
+                row = next((r for r in self.recovery.state.get('requests', [])
+                            if r['requestId'] == identifier and 'candidateIds' in r), None)
+            if not row:
+                row = (await asyncio.to_thread(self.store.requests.document(identifier).get)).to_dict()
             if not row: raise HTTPException(404, 'Solicitud no encontrada.')
-            books = []
-            for book_id in row.get('candidateIds', [])[:20]:
-                book = (await asyncio.to_thread(self.db.collection(prefix() + 'books').document(book_id).get)).to_dict() or {}
-                books.append({'id':book_id, **{key:book.get(key) for key in ('title','price','format','condition','source','url')}})
-            return {'books':books}
+            return {'books':await asyncio.to_thread(self.review_books, row.get('candidateIds', [])[:20])}
         @router.post('/{identifier}/cancel')
         async def cancel(identifier: str):
             return await self.cancel_request(identifier, identifier)

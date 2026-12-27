@@ -67,6 +67,13 @@ class CatalogCache:
                     id TEXT PRIMARY KEY, document TEXT NOT NULL,
                     title TEXT NOT NULL, search TEXT NOT NULL, category TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS scraper_receipts (
+                    scope TEXT NOT NULL, root_id TEXT NOT NULL, listing_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL, confirmed_at REAL NOT NULL,
+                    PRIMARY KEY(scope, root_id)
+                );
+                CREATE INDEX IF NOT EXISTS receipts_listing ON scraper_receipts(listing_id);
+                CREATE INDEX IF NOT EXISTS receipts_time ON scraper_receipts(confirmed_at);
                 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS scan_seen (id TEXT PRIMARY KEY, generation TEXT NOT NULL);
             ''')
@@ -101,7 +108,10 @@ class CatalogCache:
         if old:
             previous = json.loads(old[0])
             if str(previous.get('updatedAt', '')) > str(document.get('updatedAt', '')):
-                return
+                return None
+            if previous == document:
+                return False
+        db.execute('DELETE FROM scraper_receipts WHERE listing_id=? OR root_id=?', (identifier, identifier))
         terms = document.get('searchTerms') or []
         if isinstance(terms, str):
             terms = [terms]
@@ -117,15 +127,41 @@ class CatalogCache:
             str(document.get('category') or 'Catálogo'),
         ))
 
-    def record(self, identifier, document):
+        return True
+
+    def scraper_lookup(self, scope, root_id, fingerprint):
+        # Only confirmed results qualify. A missing row is a hint, never an
+        # authorization to overwrite the cloud copy.
         with self.connect() as db:
-            self._record(db, identifier, document)
+            db.execute('BEGIN')
+            if self._state(db, 'scope', scope) != scope:
+                raise RuntimeError('El catálogo local pertenece a otra colección de Firebase.')
+            confirmed = db.execute('''
+                SELECT r.listing_id FROM scraper_receipts r JOIN books b ON b.id=r.listing_id
+                WHERE r.scope=? AND r.root_id=? AND r.fingerprint=?
+                AND r.confirmed_at>? AND r.confirmed_at<=?
+            ''', (scope,root_id,fingerprint,time.time()-300,time.time())).fetchone()
+            missing = self._state(db,'ready')=='1' and not db.execute(
+                'SELECT 1 FROM books WHERE id=?',(root_id,)).fetchone()
+            return (confirmed[0] if confirmed else None), missing
+
+    def record(self, identifier, document, *, receipt=None):
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            changed = self._record(db, identifier, document)
+            if receipt and changed is not None:
+                scope, root_id, fingerprint = receipt
+                db.execute('DELETE FROM scraper_receipts WHERE confirmed_at<=?', (time.time()-300,))
+                db.execute('INSERT OR REPLACE INTO scraper_receipts VALUES (?,?,?,?,?)',
+                           (scope,root_id,identifier,fingerprint,time.time()))
             # Commit the publication request with the book, even in a CLI worker
             # that can exit before the backend has rebuilt the public index.
-            version = int(self._state(db, 'public_index_requested', '0')) + 1
-            self._set_state(db, 'public_index_requested', version)
-            if document.get('source') == 'manual':
-                self._set_state(db, 'manual_index_requested', version)
+            version = int(self._state(db, 'public_index_requested', '0'))
+            if changed:
+                version += 1
+                self._set_state(db, 'public_index_requested', version)
+                if document.get('source') == 'manual':
+                    self._set_state(db, 'manual_index_requested', version)
             generation = self._state(db, 'generation')
             if generation:
                 db.execute('INSERT OR REPLACE INTO scan_seen VALUES (?, ?)', (identifier, generation))
@@ -185,11 +221,11 @@ class CatalogCache:
         """Exactly one initial import, resumable after quota/network/process failure."""
         lock = sync_lock(self.path)
         try:
-            if self.state('ready') == '1' and not refresh and not self.state('generation'):
-                return
             scope = f'{client.project}/{collection}'
             if self.state('scope', scope) != scope:
                 raise RuntimeError('El índice pertenece a otro proyecto/colección de Firebase.')
+            if self.state('ready') == '1' and not refresh and not self.state('generation'):
+                return
             self.set_state('scope', scope)
             if not self.state('generation'):
                 with self.connect() as db:

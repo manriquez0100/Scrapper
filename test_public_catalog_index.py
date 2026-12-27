@@ -51,6 +51,29 @@ class PublicIndexTests(unittest.TestCase):
             self.cache.record(str(index), {'title': f'Libro {index}', 'author': 'Autora', 'price': 200,
                                           'markupMXN': 100, 'category': 'Literatura'})
 
+    def test_cleanup_small_batches_resume_and_keep_active_buckets(self):
+        from unittest.mock import Mock
+        import json
+        publish_public_index(self.client, self.cache, force=True)
+        active = self.writes['manifest']['buckets'][0]
+        expired = [{'id':str(i),'after':0} for i in range(25)]
+        self.cache.set_state('public_index_gc',json.dumps(expired+[{'id':active,'after':0}]))
+        batch = Mock()
+        self.client.batch = Mock(return_value=batch)
+        batch.commit.side_effect = [None, RuntimeError('quota')]
+        with self.assertLogs('public_catalog_index',level='ERROR'):
+            publish_public_index(self.client, self.cache, force=True)
+        self.assertEqual(batch.delete.call_count,8)
+        self.assertEqual(json.loads(self.cache.state('public_index_gc')),expired[4:])
+        self.cache.set_state('public_index_at',0)
+        publish_public_index(self.client,self.cache)
+        self.assertEqual(batch.commit.call_count,2)
+        self.cache.set_state('index_gc_at',0)
+        batch.commit.side_effect=None
+        publish_public_index(self.client,self.cache,force=True)
+        self.assertEqual(json.loads(self.cache.state('public_index_gc')),expired[24:])
+        self.assertIn(active,self.writes)
+
     def test_unchanged_publication_has_zero_extra_writes(self):
         initial = publish_public_index(self.client, self.cache, force=True)
         self.assertGreater(initial, 1)

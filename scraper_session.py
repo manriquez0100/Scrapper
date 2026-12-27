@@ -70,9 +70,6 @@ def serve(script):
                     import scraper_checkpoint
                     if scraper_checkpoint._active_checkpoint:
                         scraper_checkpoint._active_checkpoint.close()
-                    # Recheck the next customer's results against Firestore.
-                    if 'firestore_catalog' in sys.modules:
-                        sys.modules['firestore_catalog']._recent_saves.clear()
             print('CLI_DONE', code, flush=True)
             if code:
                 break

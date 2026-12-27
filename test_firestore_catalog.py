@@ -17,6 +17,12 @@ class FakeDocument:
         self.calls = []
         self.data = {}
 
+    def create(self, document, **kwargs):
+        from google.api_core.exceptions import AlreadyExists
+        if self.data:
+            raise AlreadyExists('existing')
+        self.set(document)
+
     def set(self, document, merge=False):
         self.calls.append((document, merge))
         self.data.update(deepcopy(document))
@@ -61,8 +67,7 @@ class FirestoreCatalogTests(unittest.TestCase):
         public_index = patch('public_catalog_index.publish_public_index', return_value=0)
         public_index.start()
         self.addCleanup(public_index.stop)
-        from firestore_catalog import _recent_saves
-        _recent_saves.clear()
+        self.cache = cache
         self.book = {
             "title": "Segunda Fundación", "author": "Isaac Asimov", "price": "$ 289",
             "price_original": "$ 89", "url": "https://example.test/segunda-fundacion",
@@ -70,8 +75,34 @@ class FirestoreCatalogTests(unittest.TestCase):
             "availability": True, "delivery_estimate": "Envío rápido", "source": "buscalibre",
         }
 
+    def expire_receipts(self):
+        with self.cache.connect() as conn:
+            conn.execute('UPDATE scraper_receipts SET confirmed_at=0')
+            conn.commit()
+
     def tearDown(self):
         logging.disable(logging.NOTSET)
+
+    def test_new_books_and_repeat_after_restart(self):
+        database = FakeDatabase()
+        database.project = 'test'
+        self.cache.set_state('ready','1')
+        books = [dict(self.book, title=f'Libro de aventuras {i}', url=f'https://example.test/book/{i}') for i in range(20)]
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database,enabled=True)), patch.object(FakeDocument,'get',side_effect=AssertionError('unexpected read')):
+            self.assertEqual(persist_catalog_books(books,'aventuras',queue_index=True),20)
+            with patch('firestore_catalog.get_catalog_cache',return_value=CatalogCache(self.cache.path)):
+                self.assertEqual(persist_catalog_books(books,'aventuras',queue_index=True),20)
+        self.assertEqual(sum(len(d.calls) for d in database.collection('books').documents.values()),20)
+        self.assertEqual(self.cache.publication_status()['requested'],20)
+
+    def test_missing_local_book_preserves_remote_override(self):
+        database = FakeDatabase()
+        self.cache.set_state('ready','1')
+        doc=database.collection('books').document(catalog_document_id(self.book))
+        doc.data={**prepare_catalog_book_document(self.book,'test'),'manualPriceOverride':True,'price':799}
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database,enabled=True)), patch('firebase_admin.firestore.transactional',lambda fn:fn):
+            persist_catalog_books([self.book],'new',queue_index=True)
+        self.assertEqual(self.cache.book(catalog_document_id(self.book))['price'],799)
 
     def test_normalizes_scraper_data_for_the_web_catalog(self):
         document = prepare_catalog_book_document(self.book, "Segunda Fundación Asimov")
@@ -140,11 +171,10 @@ class FirestoreCatalogTests(unittest.TestCase):
             self.assertEqual(document.data['updatedAt'], timestamp)
 
     def test_unchanged_after_memory_cache_expires_does_not_write(self):
-        from firestore_catalog import _recent_saves
         database = FakeDatabase()
         with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database, enabled=True)), patch('firebase_admin.firestore.transactional', lambda fn: fn):
             persist_catalog_books([self.book], 'fundación')
-            _recent_saves.clear()
+            self.expire_receipts()
             persist_catalog_books([self.book], 'fundación')
         document = next(iter(database.collection('books').documents.values()))
         self.assertEqual(len(document.calls), 1)
@@ -174,13 +204,12 @@ class FirestoreCatalogTests(unittest.TestCase):
         self.assertAlmostEqual(document.data['markupMXN'], -58.92)
 
     def test_unchanged_secondary_supplier_does_not_flip_card_or_write(self):
-        from firestore_catalog import _recent_saves
         database = FakeDatabase()
         other = {**self.book, 'source': 'mercadolibre', 'url': 'https://other.test/book'}
         with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database, enabled=True)), patch('firebase_admin.firestore.transactional', lambda fn: fn):
             persist_catalog_books([self.book], 'fundación')
             persist_catalog_books([other], 'fundación')
-            _recent_saves.clear()
+            self.expire_receipts()
             persist_catalog_books([self.book], 'fundación')
         document = next(iter(database.collection('books').documents.values()))
         self.assertEqual(len(document.calls), 2)
@@ -223,7 +252,6 @@ class FirestoreCatalogTests(unittest.TestCase):
         self.assertEqual(original['imageUrls'],first['image_urls'])
 
     def test_supplier_offer_deadline_is_persisted_once_and_cleared_without_offer(self):
-        from firestore_catalog import _recent_saves
         database = FakeDatabase()
         offer = {**self.book, 'source_price': 89, 'supplier_list_price': 500}
         with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database, enabled=True)), patch('firebase_admin.firestore.transactional', lambda fn:fn):
@@ -231,7 +259,7 @@ class FirestoreCatalogTests(unittest.TestCase):
             document = next(iter(database.collection('books').documents.values()))
             deadline = document.data['supplierOfferExpiresAt']
             self.assertTrue(deadline)
-            _recent_saves.clear()
+            self.expire_receipts()
             persist_catalog_books([offer], 'fundación')
             self.assertEqual(document.data['supplierOfferExpiresAt'], deadline)
             self.assertEqual(len(document.calls), 1)
