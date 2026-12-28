@@ -22,6 +22,118 @@ class Pilot(unittest.TestCase):
         self.key=self.c.post(self.path,json=self.body).json()['id']
         self.url=self.path+'/'+self.key
 
+    def observed(self,book):
+        data={k:book[k] for k in a.offers.Observation.model_fields if k not in ('variant','checked')}
+        return dict(book,observation=dict(data,variant='copy-1',checked=a.time.time()))
+
+    def test_previous_schema_and_invalid_observation(self):
+        url,_=self.published_chat([])
+        with a.transaction() as db:
+            db.execute('DROP TABLE delivery_attempts')
+            db.execute('DROP TABLE replacements')
+            db.execute('PRAGMA user_version=8')
+        book=self.c.get(url).json()['result']
+        with a.transaction() as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],9)
+        data=self.observed(book)
+        data['observation']['stock']=0
+        self.assertEqual(self.c.post(url+'/revalidate',json=data).status_code,422)
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        self.assertEqual(self.c.post(url+'/reject-offer',headers={'Origin':'https://example.org'}).status_code,403)
+
+    def test_invalid_proof_is_not_receipt(self):
+        url,messages=self.published_chat([])
+        plan=self.c.get(url+'/reply').json()
+        messages.append(dict(id='placeholder',role='assistant',content=plan['text']))
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        self.assertIsNone(self.c.get(url).json()['proof'])
+
+    def test_exact_variant_and_format(self):
+        self.test_saved()
+        book=self.c.get(self.url).json()['result']
+        row=self.c.post(self.path,json=dict(self.body,event='ovni',isbn='978-1',edition='Tapa dura')).json()
+        path=self.path+'/'+row['id']+'/results'
+        book.update(isbn='9781',seller_name='Amazon',url='https://amazon.example/book')
+        self.assertEqual(self.c.post(path,json=book).status_code,422)
+        offer=self.observed(book)
+        offer['observation']['condition']='Usado'
+        self.assertEqual(self.c.post(path,json=offer).status_code,422)
+        offer['condition']='Usado'
+        self.assertEqual(self.c.post(path,json=offer).status_code,200)
+
+    def test_revalidate_before_reserving(self):
+        import arepo_publisher as worker
+        url,messages=self.published_chat([])
+        row=self.c.get(url).json()
+        with a.transaction() as db:
+            db.execute('UPDATE customer_requests SET found=found-86400')
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        self.assertIn(row['id'],self.c.get(self.path+'/queues/ready').json()['verification'])
+        book=dict(row['result'],delivery_from=7,delivery_to=9,delivery_unit='días naturales',price=470)
+        self.assertEqual(self.c.post(url+'/revalidate',json=self.observed(book)).status_code,200)
+        with patch.object(worker,'publish') as publish,patch.object(worker,'verify',side_effect=[False,True]):
+            worker.tick('publication')
+            self.assertEqual(self.c.get(url+'/reply').status_code,409)
+            with a.transaction() as db:
+                db.execute('UPDATE publication_outbox SET retry=0')
+            worker.tick('publication')
+            self.assertEqual(publish.call_args.args[1],row['book_id'])
+        self.assertEqual(self.c.get(self.path+'/queues/ready').json()['delivery'],[row['id']])
+        plan=self.c.get(url+'/reply').json()
+        self.assertEqual(self.c.get(self.path+'/queues/ready').json()['reserved'],[row['id']])
+        self.assertIn('7 a 9 días naturales desde el registro del pedido',plan['text'])
+        self.assertIn('$470',plan['text'])
+        self.assertEqual(self.c.get(url).json()['public_url'],row['public_url'])
+
+    def test_replacement_after_photo(self):
+        url,messages=self.published_chat(['https://example.org/a.jpg'])
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'photo')
+        messages.append(dict(role='attachment',id='mid.photo',image_attachment=True))
+        receipt=dict(position=0,conversation='42',message_id='mid.photo',verified_outgoing=True)
+        self.assertEqual(self.c.post(url+'/photo-sent',json=receipt).status_code,200)
+        new=self.c.post(url+'/reject-offer').json()['id']
+        self.assertEqual(new,self.c.post(url+'/reject-offer').json()['id'])
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        book=self.c.get(url).json()['result']
+        path=self.path+'/'+new+'/results'
+        self.assertEqual(self.c.post(path,json=book).status_code,409)
+        book.update(condition='Usado',image_urls=['https://example.org/b.jpg'])
+        self.assertEqual(self.c.post(path,json=book).status_code,200)
+        import arepo_publisher as worker
+        with patch.object(worker,'publish'),patch.object(worker,'verify',return_value=True):
+            worker.tick('publication')
+        self.assertEqual(self.c.get(self.path+'/'+new+'/reply').json()['image_url'],book['image_urls'][0])
+        with a.transaction() as db:
+            self.assertEqual(db.execute('SELECT message FROM photo_receipts').fetchone()[0],'mid.photo')
+
+    def test_partial_snapshot_and_new_question(self):
+        url,messages=self.published_chat([])
+        other=self.c.post(self.path,json=dict(origin='messenger',event='p:42:customer',conversation='42',title='Segundo')).json()
+        plan=self.c.get(url+'/reply').json()
+        self.assertIn('Seguimos buscando: Segundo',plan['text'])
+        with a.transaction() as db:
+            db.execute("UPDATE customer_requests SET state='review' WHERE id=?",(other['id'],))
+        messages.extend([dict(id='mid.real',role='assistant',content=plan['text']),
+                         dict(id='mid.new',role='user',content='¿precio?')])
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
+        self.assertEqual(self.c.get(url).json()['proof'],'mid.real')
+        self.assertEqual(self.c.get(self.path+'/metrics/weekly').json()['delivered'],1)
+
+    def test_reservation_fencing(self):
+        url,messages=self.published_chat([])
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(2) as pool:
+            responses=list(pool.map(lambda _:self.c.get(url+'/reply'),range(2)))
+        self.assertEqual(sorted(r.status_code for r in responses),[200,409])
+        plan=next(r.json() for r in responses if r.status_code==200)
+        failure=dict(attempt_id=plan['attempt_id'],reason='button_disabled',clicked=False)
+        for change in [dict(reason='timeout'),dict(clicked=True),dict(attempt_id='other')]:
+            self.assertGreaterEqual(self.c.post(url+'/delivery-failed',json={**failure,**change}).status_code,400)
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        self.assertEqual(self.c.post(url+'/delivery-failed',json=failure).status_code,200)
+        self.assertEqual(self.c.get(url+'/reply').status_code,200)
+        self.assertEqual(self.c.post(url+'/delivery-failed',json=failure).status_code,409)
+
     def test_queue_idempotent(self):
         import os,asyncio
         from unittest.mock import AsyncMock
@@ -188,6 +300,7 @@ class Pilot(unittest.TestCase):
             for n,key in enumerate((first,'second'),1):
                 title='Un libro, tomo '+str(n)
                 db.execute("UPDATE customer_requests SET title=?,result=json_set(result,'$.title',?),details=json_set(details,'$.title',?) WHERE id=?",(title,title,title,key))
+            db.execute("UPDATE customer_requests SET found=? WHERE id='second'",(a.time.time(),))
             a.repair_public(db)
             a.repair_public(db)
             self.assertEqual(a.get(db,first)['conversation'],'fb-123')
@@ -219,6 +332,24 @@ class Pilot(unittest.TestCase):
             publish.assert_not_called()
         self.assertEqual(service.status()['delivered_last_hour'],0)
         self.assertEqual(self.c.get(url).json()['state'],'notified')
+
+    def test_public_ack_and_preclick_only(self):
+        import arepo_evidence as e
+        url,chat,profiles,event=self.synthetic_comment()
+        key=url.split('/')[-1]
+        route='https://www.facebook.com/permalink.php?story_fbid=112&id=100064161546206&comment_id=123'
+        with a.transaction() as db:
+            db.execute("INSERT INTO comment_routes VALUES('123',?,?)",(route,a.time.time()))
+            db.execute("INSERT INTO ad_comments VALUES('222','123','Librería','Buscaremos Un libro.',1,0)")
+            plan=e.public_step(db,key,dict(clients={}))
+        failure=dict(attempt_id=plan['attempt_id'],reason='timeout',clicked=False)
+        self.assertEqual(self.c.post(url+'/delivery-failed',json=failure).status_code,422)
+        self.assertEqual(self.c.post(url+'/delivery-failed',json=dict(failure,reason='composer_missing')).status_code,200)
+        with a.transaction() as db:
+            plan=e.public_step(db,key,dict(clients={}))
+        e.save_comments([('345','123','Los libros de la buena memoria',plan['text'],1)])
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
+        self.assertEqual(self.c.get(url).json()['proof'],'345')
 
     def test_public_delivery_without_messenger(self):
         import arepo_evidence as e
@@ -263,9 +394,9 @@ class Pilot(unittest.TestCase):
                 self.assertEqual(self.c.get(url+'/reply').status_code,409)
                 self.assertEqual(self.c.get(url).json()['conversation'],'fb-123')
             chat[field]=old
-        for _ in range(3):
+        for i in range(3):
             a.reconcile_profiles(profiles)
-            self.assertEqual(self.c.get(url+'/reply').json()['step'],'photo')
+            self.assertEqual(self.c.get(url+'/reply').status_code,409 if i else 200)
             self.assertEqual(self.c.get(url).json()['details']['original_event'],event)
 
     def test_recovery_rolls_back(self):
@@ -312,7 +443,7 @@ class Pilot(unittest.TestCase):
             self.assertEqual(step['step'],'photo')
             self.assertEqual(step['image_url'],photo)
             self.assertNotIn('public_url',step)
-            receipt=dict(conversation='42',position=position,message_id=f'm{position}',verified_outgoing=True)
+            receipt=dict(conversation='42',position=position,message_id=f'mid.{position}',verified_outgoing=True)
             self.assertEqual(self.c.post(url+'/photo-sent',json=receipt).status_code,409)
             messages.append(dict(id=receipt['message_id'],role='assistant',image_attachment=True))
             self.assertEqual(self.c.get(url+'/reply').status_code,409)
@@ -325,8 +456,8 @@ class Pilot(unittest.TestCase):
         self.assertIn('El libro que le mostramos es el que usted recibirá en su domicilio.',quote['text'])
         self.assertNotIn('son de referencia',quote['text'])
         self.assertNotIn('example.org',quote['text'])
-        messages.append(dict(id='last',role='assistant',content=quote['text']))
-        receipt=dict(message_id='last',public_url=quote['public_url'],conversation='42')
+        messages.append(dict(id='mid.last',role='assistant',content=quote['text']))
+        receipt=dict(message_id='mid.last',public_url=quote['public_url'],conversation='42')
         self.assertEqual(self.c.post(url+'/response-sent',json=receipt).json()['state'],'sent')
         self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
 
@@ -356,12 +487,13 @@ class Pilot(unittest.TestCase):
     def test_auto_receipt_and_sibling(self):
         url,messages=self.published_chat([])
         plan=self.c.get(url+'/reply').json()
-        messages.append(dict(id='proof',role='assistant',content=plan['text']))
+        messages.append(dict(id='mid.proof',role='assistant',content=plan['text']))
         self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
         other=self.c.post(self.path,json=dict(origin='messenger',event='p:42:customer',conversation='42',title='Otro')).json()
         self.assertNotEqual(other['id'],url.split('/')[-1])
         with a.transaction() as db:
-            db.execute("UPDATE customer_requests SET state='published',result=(SELECT result FROM customer_requests WHERE proof='proof'),published=123456,public_url='https://example.org/otro' WHERE id=?",(other['id'],))
+            db.execute("UPDATE customer_requests SET state='published',result=(SELECT result FROM customer_requests WHERE proof='mid.proof'),published=123456,found=?,book_id='otro',public_url='https://example.org/otro' WHERE id=?",(a.time.time(),other['id']))
+            db.execute("INSERT INTO publication_outbox(book_id,state) VALUES('otro','verified')")
         self.assertEqual(self.c.get(self.path+'/'+other['id']+'/reply').json()['step'],'quote')
 
     def test_unconfirmed_outgoing_stays_blocked(self):
@@ -435,8 +567,9 @@ class Pilot(unittest.TestCase):
         first=self.c.get(url).json()
         second=self.c.post(self.path,json=dict(origin='messenger',event='p:42:customer',conversation='42',title='Otro')).json()
         with a.transaction() as db:
-            db.execute("UPDATE customer_requests SET state='published',result=?,published=?,public_url='https://example.org/otro' WHERE id=?",
-                       (a.json.dumps(first['result']),first['published'],second['id']))
+            db.execute("UPDATE customer_requests SET state='published',found=?,book_id='otro',result=?,published=?,public_url='https://example.org/otro' WHERE id=?",
+                       (a.time.time(),a.json.dumps(first['result']),first['published'],second['id']))
+            db.execute("INSERT INTO publication_outbox(book_id,state) VALUES('otro','verified')")
         text=a.quote_text(first['result'],first['public_url'],first['published']).translate(str.maketrans('','','📖💰🚚'))
         quote=dict(id='mid.$quote',role='assistant',content=text)
         messages.append(quote)
@@ -459,10 +592,11 @@ class Pilot(unittest.TestCase):
         profiles['clients']['meta:p:42']['meta']['status']='queued'
         messages.append(dict(id='new',role='user',content='Gracias'))
         a.reconcile_profiles(profiles)
-        self.assertEqual(self.c.get(url).json()['state'],'notified')
+        self.assertEqual(self.c.get(url).json()['state'],'sent')
+        self.assertEqual(self.c.get(self.path+'/'+second['id']+'/reply').status_code,409)
         messages.pop()
         for _ in range(2):
             a.reconcile_profiles(profiles)
             self.assertEqual(self.c.get(url).json()['proof'],quote['id'])
-            self.assertEqual(self.c.get(self.path+'/'+second['id']+'/reply').json()['step'],'photo')
+            self.assertEqual(self.c.get(self.path+'/'+second['id']+'/reply').status_code,200 if _==0 else 409)
             self.assertEqual(self.c.get(self.path+'/'+second['id']).json()['state'],'published')

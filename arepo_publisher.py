@@ -14,7 +14,10 @@ def publish(book, bid):
     ids = []
     payload = {**book, 'url': f'{STORE}/libro/{bid}/', 'seller_name': 'Los libros de la buena memoria'}
     # Provider is private. ID must be generated with the same public seller identity.
-    if not persist_catalog_books([payload],book['title'],saved_ids=ids,queue_index=True) or ids != [bid]:
+    previous=payload.pop('_previous',None)
+    if previous:
+        previous={**previous,'url':payload['url'],'seller_name':payload['seller_name']}
+    if not persist_catalog_books([payload],book['title'],saved_ids=ids,queue_index=True,previous_manual=previous) or ids != [bid]:
         raise ValueError('Identidad de publicación inesperada')
 
 
@@ -31,10 +34,17 @@ def verify(url, book):
         price=WebDriverWait(driver,20).until(lambda d:d.find_element(By.CSS_SELECTOR,'.purchase-card .book-price strong').text)
         title=driver.find_element(By.CSS_SELECTOR,'.detail-copy h1').text
         author=driver.find_element(By.CSS_SELECTOR,'.detail-copy h2 a').text.removesuffix('↗')
-        fields=driver.find_element(By.CSS_SELECTOR,'.detail-copy dl').text
+        card=driver.find_element(By.CSS_SELECTOR,'.detail-copy[data-ready="true"]')
+        fields={node.find_element(By.TAG_NAME,'dt').text:node.find_element(By.TAG_NAME,'dd').text
+                for node in card.find_elements(By.CSS_SELECTOR,'dl div')}
+        if any(value and normalized(fields.get(label,''))!=normalized(value) for label,value in
+               [('Formato',book['format']),('Condición',book['condition']),('ISBN',book['isbn']),('Edición',book['edition'])]):
+            return False
         return (driver.current_url.rstrip('/')==url.rstrip('/') and normalized(title)==normalized(book['title'])
                 and normalized(author)==normalized(book['author'])
-                and normalized(book['edition']) in normalized(fields)
+                and card.get_attribute('data-delivery')==book['delivery_estimate']
+                and card.get_attribute('data-stock')==str(book['stock'])
+                and json.loads(card.get_attribute('data-images'))==book['image_urls']
                 and re.fullmatch(r'\s*\$\s*'+str(book['price'])+r'(?:\.00)?(?:\s*MXN)?\s*',price.replace(',','')) is not None)
 
 
@@ -49,7 +59,10 @@ def remind_pending():
     from arepo_email_trigger import configured
     if not configured():
         return
-    flags=json.loads(Path(__file__).with_name('meta_monitor.json').read_text(encoding='utf8'))
+    config=Path(__file__).with_name('meta_monitor.json')
+    if not config.is_file():
+        return
+    flags=json.loads(config.read_text(encoding='utf8'))
     if not (flags.get('enabled') and flags.get('auto_send_enabled')):
         return
     now=time.time()
@@ -61,11 +74,13 @@ def remind_pending():
         pending=db.execute("""SELECT r.id,r.conversation FROM delivery_ready r
             JOIN publication_outbox p ON p.book_id=r.book_id AND p.state='verified'
             WHERE r.state='notified' AND r.published<? AND r.proof IS NULL AND r.error=''
+            AND r.found>=? AND NOT EXISTS(SELECT 1 FROM delivery_attempts WHERE conversation=r.conversation)
+            AND NOT EXISTS(SELECT 1 FROM reconciliation WHERE request=r.id)
             AND lower(r.details) NOT LIKE '%no enviar%'
             AND NOT EXISTS(SELECT 1 FROM delivery_links WHERE request=r.id)
             AND NOT EXISTS(SELECT 1 FROM public_claims WHERE request=r.id)
             AND NOT EXISTS(SELECT 1 FROM delivery_reminders WHERE request=r.id)
-            ORDER BY r.published LIMIT 5""",(now-1800,)).fetchall()
+            ORDER BY r.published LIMIT 5""",(now-1800,now-3600)).fetchall()
         if not pending:
             return
         batch=[dict(request=r['id'],channel='facebook' if r['conversation'].startswith('fb-') else 'messenger') for r in pending]
@@ -99,7 +114,10 @@ def tick(lane=None):
             return
         else:
             mail = db.execute("""SELECT id,book_id,public_url,conversation,result FROM delivery_ready
-                WHERE state='published' AND error='' ORDER BY published,received LIMIT 1""").fetchone()
+                WHERE state='published' AND error='' AND found>=?
+                AND NOT EXISTS(SELECT 1 FROM delivery_attempts a WHERE a.conversation=delivery_ready.conversation)
+                AND NOT EXISTS(SELECT 1 FROM reconciliation WHERE request=delivery_ready.id)
+                ORDER BY published,received LIMIT 1""",(now-3600,)).fetchone()
             if mail:
                 db.execute("UPDATE customer_requests SET error='Verificar entrega de correo' WHERE id=?",(mail['id'],))
     if not row and not mail:
@@ -147,11 +165,18 @@ def tick(lane=None):
         if row['state']=='pending':
             publish(book,bid)
             with transaction() as db:
-                db.execute("UPDATE publication_outbox SET state='verify',writes=writes+1 WHERE book_id=?",(bid,))
+                if not db.execute("UPDATE publication_outbox SET state='verify',writes=writes+1 WHERE book_id=? AND payload=? AND state='pending'",
+                                  (bid,row['payload'])).rowcount:
+                    return
         if not verify(url,book):
             raise RuntimeError('Ficha aún no verificable')
         with transaction() as db:
-            db.execute("UPDATE publication_outbox SET state='verified',error='' WHERE book_id=?",(bid,))
+            if not db.execute("SELECT 1 FROM publication_outbox WHERE book_id=? AND payload=? AND state='verify'",
+                              (bid,row['payload'])).fetchone():
+                return
+            book.pop('_previous',None)
+            db.execute("UPDATE publication_outbox SET state='verified',error='',payload=? WHERE book_id=?",
+                       (json.dumps(book,sort_keys=True),bid))
             db.execute("""UPDATE customer_requests SET state='published',published=?,public_url=?
                 WHERE book_id=? AND state='pending_publication'""",(time.time(),url,bid))
     except Exception as exc:

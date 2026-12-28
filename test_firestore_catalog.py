@@ -83,6 +83,31 @@ class FirestoreCatalogTests(unittest.TestCase):
     def tearDown(self):
         logging.disable(logging.NOTSET)
 
+    def test_arepo_revalidation_is_conditional(self):
+        from arepo_publisher import publish
+        from manual_catalog import ManualBook
+        from firestore_catalog import ManualBookConflict
+        database=FakeDatabase()
+        book=ManualBook(title='Grandeza',author='Autor',condition='Nuevo',format='Tapa dura',
+                        stock=2,cost=100,price=350,delivery_from=1,delivery_to=3,
+                        delivery_unit='días naturales',confirmed=True)
+        old=book.catalog_payload()
+        bid=catalog_document_id(dict(old,seller_name='Los libros de la buena memoria'))
+        new=book.model_copy(update=dict(price=425,delivery_from=7,delivery_to=9)).catalog_payload()
+        with patch('firestore_catalog.catalog_writer', SimpleNamespace(db=database,enabled=True)), patch('firebase_admin.firestore.transactional',lambda fn:fn):
+            publish(old,bid)
+            for _ in range(2):
+                publish(dict(new,_previous=old),bid)
+            docs=database.collection('books').documents
+            self.assertEqual(list(docs),[bid])
+            self.assertEqual(len(docs[bid].calls),2)
+            self.assertEqual(docs[bid].data['price'],425)
+            self.assertEqual(docs[bid].data['delivery'],'7 a 9 días naturales')
+            docs[bid].data['stock']=0
+            with self.assertRaises(ManualBookConflict):
+                publish(dict(old,_previous=new),bid)
+            self.assertEqual(docs[bid].data['stock'],0)
+
     def test_new_books_and_repeat_after_restart(self):
         database = FakeDatabase()
         database.project = 'test'

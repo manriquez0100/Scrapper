@@ -22,6 +22,7 @@ def link(db,row,mid,body,parent=''):
     db.execute("UPDATE customer_requests SET state='sent',responded=?,error='' WHERE id=?",
                (time.time(),row['id']))
     db.execute('DELETE FROM reconciliation WHERE request=?',(row['id'],))
+    db.execute('DELETE FROM delivery_attempts WHERE request=?',(row['id'],))
 
 
 def matches(part,book):
@@ -161,7 +162,7 @@ async def recover_one():
         _checked[name]=now+3600
         try:
             await refresh(row['id'])
-            await jobs.reply(row['id'])
+            jobs.reconcile_messages(row['id'],*(await jobs.thread(row['id'])))
         except HTTPException as exc:
             with jobs.transaction() as db:
                 if jobs.get(db,row['id'])['state']!='sent':
@@ -225,7 +226,7 @@ async def refresh(key,receipt=None,messenger_url=''):
 @router.post('/{key}/reconcile')
 async def check(key:str,messenger_url:str=''):
     await refresh(key,messenger_url=messenger_url)
-    return await jobs.reply(key)
+    return jobs.reconcile_messages(key,*(await jobs.thread(key)))
 
 
 @router.post('/{key}/context')
@@ -242,7 +243,7 @@ async def context(key:str,anchor:str=''):
             or db.execute('SELECT 1 FROM photo_receipts WHERE request=?',(key,)).fetchone()):
             raise HTTPException(409,'No se puede omitir evidencia ni cambios del cliente.')
         db.execute("UPDATE customer_requests SET details=json_set(details,'$.reviewed_anchor',?) WHERE id=?",(anchor,key))
-    return await jobs.reply(key)
+    return jobs.reconcile_messages(key,*(await jobs.thread(key)))
 
 
 def parse_comments(html,limit):
@@ -281,7 +282,12 @@ def save_comments(items):
                 WHERE excluded.author=author AND excluded.parent=parent AND excluded.own=own
                 AND (excluded.body!=body AND (excluded.own=0 OR length(excluded.body)>length(body)))""",
                 (cid,parent,author,text,own,time.time()))
-            if not own or not parent or cid==parent: continue
+            if not own or not parent or cid==parent or not cid.isdigit() or not parent.isdigit(): continue
+            attempt=db.execute("SELECT snapshot FROM delivery_attempts WHERE conversation=?",('fb-'+parent,)).fetchone()
+            if attempt:
+                expected=jobs.normalize_quote_text(json.loads(attempt[0])['text'])
+                if expected not in jobs.normalize_quote_text(text):
+                    continue
             if not db.execute("SELECT 1 FROM ad_comments WHERE id=? AND own=1 AND parent=? AND author=?",(cid,parent,author)).fetchone(): continue
             for row in db.execute("""SELECT * FROM customer_requests WHERE origin='messenger'
                 AND state IN ('published','notified') AND json_extract(details,'$.event')=
@@ -316,7 +322,12 @@ def volumes(db,row,source,cid):
     """Accept only the specific question about both volumes and its affirmative answer."""
     title=jobs.normalized(row['title'])
     replies=db.execute('SELECT * FROM ad_comments WHERE parent=?',(cid,)).fetchall()
-    if not replies and title in jobs.normalized(source['body']):
+    words=lambda value: ' '.join(re.findall(r'\w+',jobs.normalized(value)))
+    question=' '+words(source['body'])+' '
+    if (words(title) and ' '+words(title)+' ' in question
+        and words(title)==words(json.loads(row['result'])['title'])
+        and all(c['own'] and jobs.acknowledgement(row,dict(role='assistant',content=c['body']))
+                and words(title) in words(c['body']) for c in replies)):
         return [row]
     match=re.fullmatch(r'(.+?)[,\s]+tomo\s+([12])',title)
     if not match or match[1] not in jobs.normalized(source['body']) or len(replies)!=2:
@@ -395,7 +406,9 @@ def public_step(db,key,profiles,reserve=True):
         conflict=(p.get('automation_closed') or chat.get('status') in ('paid','closed','sending','delivery_unknown','uncertain','unknown')
                   or p.get('lifecycle',{}).get('stage') in ('Pago confirmado en el chat','Pago reportado por verificar','Envío reportado')
                   or any(title in jobs.normalized(m.get('content') or '') for m in chat.get('messages',[])))
-        if cid in chat.get('comment_ids',[]) or (same_name and conflict):
+        if cid in chat.get('comment_ids',[]) or (same_name and (conflict or any(
+                re.search(r'\b(pago|pague|transferencia|deposito|cancelar|cerrado)\b',
+                          jobs.normalized(m.get('content') or '')) for m in chat.get('messages',[])))):
             raise HTTPException(409,'Hay contexto privado. Verifica Messenger antes de responder.')
     if (not row['book_id'] or row['public_url']!=STORE+row['book_id']+'/'
             or not db.execute("SELECT 1 FROM publication_outbox WHERE state='verified' AND book_id=?",(row['book_id'],)).fetchone()
@@ -407,11 +420,16 @@ def public_step(db,key,profiles,reserve=True):
     if not group:
         raise HTTPException(409,'Revisa la petición y las respuestas del hilo público.')
     text='\n\n'.join(jobs.quote_text(json.loads(r['result']),r['public_url'],r['published']) for r in group)
+    text=jobs.offers.partial(db,row,text)
+    token=None
     if reserve:
+        for child in group:
+            jobs.offers.available(db,child)
+        token=jobs.offers.reserve(db,row,dict(step='quote',text=text))['attempt_id']
         for child in group:
             db.execute('INSERT INTO public_claims VALUES(?,?,?)',(child['id'],cid,time.time()))
             db.execute("INSERT OR REPLACE INTO reconciliation VALUES(?,?)",(child['id'],'Respuesta pública reservada. Comprueba el envío antes de continuar.'))
-    return dict(step='quote' if reserve else 'public_review',channel='facebook',comment_id=cid,comment_url=source['url'],
+    return dict(attempt_id=token,step='quote' if reserve else 'public_review',channel='facebook',comment_id=cid,comment_url=source['url'],
                 requires_manual_approval=any('no enviar automaticamente' in jobs.normalized(json.loads(r['details'])['preferences']) for r in group),
                 requests=[r['id'] for r in group],public_urls=[r['public_url'] for r in group],
                 public_url=row['public_url'],text=text)
@@ -430,15 +448,21 @@ def read_direct(driver,url,cid):
     from selenium.webdriver.support.ui import WebDriverWait
     driver.get(url)
     WebDriverWait(driver,12).until(lambda d:d.find_elements('css selector',f'[role=article] a[href*="comment_id={cid}"]'))
-    for anchor in driver.find_elements('css selector',f'[role=article] a[href*="comment_id={cid}"]'):
-        if parse_qs(urlparse(anchor.get_attribute('href')).query).get('comment_id')!=[cid]: continue
+    for _ in range(12):
+        anchors=driver.find_elements('css selector',f'[role=article] a[href*="comment_id={cid}"]')
+        anchor=next((a for a in anchors if parse_qs(urlparse(a.get_attribute('href')).query).get('comment_id')==[cid]),None)
+        if not anchor:
+            raise ValueError('Comentario no visible')
         group=anchor.find_element('xpath','./ancestor::*[@role="article"][1]/../..')
-        for button in group.find_elements('xpath',".//*[@role='button']"):
-            if button.is_displayed() and re.fullmatch(r'Ver (?:[0-9]+ )?respuestas?|View (?:[0-9]+ )?replies',button.text.strip()):
-                button.click()
-                time.sleep(1)
-                break
-        break
+        buttons=group.find_elements('xpath',".//*[@role='button']")
+        button=next((b for b in buttons if b.is_displayed() and re.fullmatch(
+            r'Ver (?:más |otras |[0-9]+ )?respuestas?(?: más)?|View (?:[0-9]+ |more )?repl(?:y|ies)',b.text.strip(),re.I)),None)
+        if not button:
+            break
+        button.click()
+        time.sleep(1)
+    else:
+        raise ValueError('Hilo incompleto')
     items=visible_comments(driver,set())
     relevant=[item for item in items if item[0]==cid or item[1]==cid]
     if not any(item[0]==cid and not item[1] and not item[4] for item in relevant):
@@ -460,6 +484,8 @@ async def public_reconcile(key:str):
             or parse_qs(urlparse(route[0]).query).get('comment_id')!=[cid]
             or row['conversation']!='fb-'+cid or not jobs.is_comment(row)):
         raise HTTPException(409,'No hay enlace público verificado.')
+    with jobs.transaction() as db:
+        db.execute('UPDATE comment_routes SET checked=0 WHERE cid=?',(cid,))
     try:
         await asyncio.wait_for(asyncio.wrap_future(reader.enqueue_read(lambda driver:read_direct(driver,route[0],cid))),45)
     except Exception as exc:
