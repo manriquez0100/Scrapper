@@ -37,6 +37,8 @@ def status():
             FROM customer_requests r LEFT JOIN deep_mail m ON m.id=r.id
             WHERE r.state='received'""").fetchone()
         last = db.execute('SELECT max(sent) FROM pilot_activity').fetchone()[0]
+        from arepo_delivery import metrics
+        hourly=metrics(db)
         stats=dict(db.execute("""SELECT
           (SELECT count(*) FROM search_ready) search_waiting,
           (SELECT count(*) FROM customer_requests r LEFT JOIN local_quotes q ON r.id=q.request
@@ -54,7 +56,7 @@ def status():
           AND responded>=strftime('%s','now')-3600 AND (proof IS NOT NULL OR EXISTS
           (SELECT 1 FROM delivery_links d WHERE d.request=r.id))""").fetchone())
     enabled = os.getenv('AREPO_PILOT') == '1'
-    return dict(**stats,plan=plan(), enabled=enabled, running=running and enabled, busy=busy,
+    return dict(**stats,hourly=hourly,plan=plan(), enabled=enabled, running=running and enabled, busy=busy,
                 smtp=configured(), pending=pending, waiting=waiting, errors=errors,
                 last=last, failure=failure)
 

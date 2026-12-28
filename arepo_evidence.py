@@ -1,5 +1,7 @@
 """Read-only Meta checks. All delivery evidence stays in the local request database."""
 import asyncio
+import logging
+from arepo_public import plain, includes, reject, check_dialog
 import json
 import re
 import sqlite3
@@ -22,14 +24,13 @@ def link(db,row,mid,body,parent=''):
     db.execute("UPDATE customer_requests SET state='sent',responded=?,error='' WHERE id=?",
                (time.time(),row['id']))
     db.execute('DELETE FROM reconciliation WHERE request=?',(row['id'],))
-    db.execute('DELETE FROM delivery_attempts WHERE request=?',(row['id'],))
 
 
 def matches(part,book):
     text=jobs.normalized(part)
     title=jobs.normalized(book['title'].split(':')[0])
     amounts=re.findall(r'\$\s*([\d,]+(?:\.\d+)?)',text)
-    period=f"{book['delivery_from']} a {book['delivery_to']} {jobs.normalized(book['delivery_unit'])}"
+    period=jobs.normalized(jobs.arepo_terms.period(book))
     return (title and title in text and len(amounts)==1
             and float(amounts[0].replace(',',''))==float(book['price']) and period in text)
 
@@ -156,13 +157,29 @@ async def recover_one():
             AND r.origin='messenger' AND r.state IN ('notified','published')
             AND r.public_url IS NOT NULL ORDER BY (c.body LIKE '%See Chat%') DESC,r.received DESC""").fetchall()
     now=time.monotonic()
+    # Alternate with private recovery. Only one thread per turn on the shared browser.
+    if _checked.get('public_lane',0)<=now or not rows:
+        _checked['public_lane']=now+110
+        with jobs.transaction(read=True) as db:
+            target=db.execute("""SELECT r.id FROM delivery_ready r
+              JOIN comment_routes c ON r.conversation='fb-'||c.cid
+              LEFT JOIN public_tracking t ON t.request=r.id
+              WHERE (coalesce(t.checked,0)<? OR (t.reason LIKE '[queue_timeout]%' AND t.checked<strftime('%s','now')-180))
+              ORDER BY coalesce(t.checked,0),r.published LIMIT 1""",
+              (time.time()-3600,)).fetchone()
+        if target:
+            try:
+                await public_reconcile(target['id'])
+            except HTTPException:
+                pass  # reason persisted by public_reconcile
+            return
     for row in rows:
         name=row['customer']
         if not name or _checked.get(name,0)>now: continue
         _checked[name]=now+3600
         try:
             await refresh(row['id'])
-            jobs.reconcile_messages(row['id'],*(await jobs.thread(row['id'])))
+            await jobs.reply(row['id'])
         except HTTPException as exc:
             with jobs.transaction() as db:
                 if jobs.get(db,row['id'])['state']!='sent':
@@ -226,7 +243,7 @@ async def refresh(key,receipt=None,messenger_url=''):
 @router.post('/{key}/reconcile')
 async def check(key:str,messenger_url:str=''):
     await refresh(key,messenger_url=messenger_url)
-    return jobs.reconcile_messages(key,*(await jobs.thread(key)))
+    return await jobs.reply(key)
 
 
 @router.post('/{key}/context')
@@ -243,7 +260,7 @@ async def context(key:str,anchor:str=''):
             or db.execute('SELECT 1 FROM photo_receipts WHERE request=?',(key,)).fetchone()):
             raise HTTPException(409,'No se puede omitir evidencia ni cambios del cliente.')
         db.execute("UPDATE customer_requests SET details=json_set(details,'$.reviewed_anchor',?) WHERE id=?",(anchor,key))
-    return jobs.reconcile_messages(key,*(await jobs.thread(key)))
+    return await jobs.reply(key)
 
 
 def parse_comments(html,limit):
@@ -283,11 +300,7 @@ def save_comments(items):
                 AND (excluded.body!=body AND (excluded.own=0 OR length(excluded.body)>length(body)))""",
                 (cid,parent,author,text,own,time.time()))
             if not own or not parent or cid==parent or not cid.isdigit() or not parent.isdigit(): continue
-            attempt=db.execute("SELECT snapshot FROM delivery_attempts WHERE conversation=?",('fb-'+parent,)).fetchone()
-            if attempt:
-                expected=jobs.normalize_quote_text(json.loads(attempt[0])['text'])
-                if expected not in jobs.normalize_quote_text(text):
-                    continue
+            if jobs.normalized(author)!='los libros de la buena memoria': continue
             if not db.execute("SELECT 1 FROM ad_comments WHERE id=? AND own=1 AND parent=? AND author=?",(cid,parent,author)).fetchone(): continue
             for row in db.execute("""SELECT * FROM customer_requests WHERE origin='messenger'
                 AND state IN ('published','notified') AND json_extract(details,'$.event')=
@@ -318,17 +331,10 @@ def permalink(href):
     return 'https://'+parsed.netloc+parsed.path+'?'+urlencode(keys)
 
 
-def volumes(db,row,source,cid):
+def paired_volumes(db,row,source,cid):
     """Accept only the specific question about both volumes and its affirmative answer."""
     title=jobs.normalized(row['title'])
     replies=db.execute('SELECT * FROM ad_comments WHERE parent=?',(cid,)).fetchall()
-    words=lambda value: ' '.join(re.findall(r'\w+',jobs.normalized(value)))
-    question=' '+words(source['body'])+' '
-    if (words(title) and ' '+words(title)+' ' in question
-        and words(title)==words(json.loads(row['result'])['title'])
-        and all(c['own'] and jobs.acknowledgement(row,dict(role='assistant',content=c['body']))
-                and words(title) in words(c['body']) for c in replies)):
-        return [row]
     match=re.fullmatch(r'(.+?)[,\s]+tomo\s+([12])',title)
     if not match or match[1] not in jobs.normalized(source['body']) or len(replies)!=2:
         return []
@@ -362,6 +368,46 @@ def volumes(db,row,source,cid):
     return items if len({r['book_id'] for r in items})==2 else []
 
 
+def volumes(db,row,source,cid):
+    replies=db.execute('SELECT * FROM ad_comments WHERE parent=?',(cid,)).fetchall()
+    prior=list(db.execute('''SELECT r.book_id,r.title,r.customer,r.public_url,d.message,d.evidence
+        FROM customer_requests r LEFT JOIN delivery_links d ON d.request=r.id AND d.parent=? AND d.channel='facebook'
+        WHERE r.state='sent' AND json_extract(r.details,'$.event') LIKE ?''',(cid,'%:'+cid)))
+    verified=set()
+    for earlier in prior:
+        if (not earlier['message'] or jobs.normalized(earlier['customer'])!=jobs.normalized(row['customer'])
+                or not any(c['own'] and c['id']==earlier['message'] and c['body']==earlier['evidence'] for c in replies)):
+            reject('prior_reply','Hay otra entrega sin vínculo público verificable.')
+        verified.add(earlier['message'])
+    replies=[c for c in replies if c['id'] not in verified]
+    items=[dict(r) for r in db.execute("""SELECT * FROM customer_requests WHERE conversation=?
+        AND origin='messenger' AND state IN ('published','notified') ORDER BY title,id""",(row['conversation'],))]
+    if not items:
+        reject('no_verified_listing','Falta una ficha para responder.')
+    paired=paired_volumes(db,row,source,cid)
+    if not paired:
+        check_dialog(source,replies)
+    seen=set()
+    for item in items:
+        info=json.loads(item['details'])
+        if (jobs.normalized(item['customer'])!=jobs.normalized(source['author'])
+                or info.get('event')!=f'{PAGE_ID}:fb-{cid}:{cid}'
+                or re.findall(r'\bcomment_id\b[\s:=#]*(\d+)\b',info.get('preferences',''))!=[cid]):
+            reject('identity_mismatch','Las fichas no corresponden al mismo comentario y autor.')
+        if (not item['book_id'] or item['book_id'] in seen or item['public_url']!=STORE+item['book_id']+'/'
+                or not db.execute("SELECT 1 FROM publication_outbox WHERE state='verified' AND book_id=?",(item['book_id'],)).fetchone()
+                or db.execute('SELECT 1 FROM photo_receipts WHERE request=?',(item['id'],)).fetchone()):
+            reject('listing_conflict','Comprueba las fichas y los envíos privados anteriores.')
+        book=json.loads(item['result'])
+        if (not paired and not includes(plain(source['body']),item['title'])) or not includes(book['title'],item['title']):
+            reject('title_mismatch','El título no coincide con el comentario y la ficha.')
+        if any(p['book_id']==item['book_id'] or jobs.normalized(p['title'])==jobs.normalized(item['title'])
+               or item['public_url'] in p['evidence'] for p in prior):
+            reject('prior_reply','Esta ficha o título ya se compartió.')
+        seen.add(item['book_id'])
+    return items
+
+
 def public_match(text,book,url):
     if not url or url not in text.split(): return False
     # Pair each price with its own title and link. Ignore trailing link previews.
@@ -375,6 +421,9 @@ def public_match(text,book,url):
             text=text.replace(short,href,1)
     before=text.split(url,1)[0]
     part=re.split(r'https?://\S+',before)[-1]
+    ranges=re.findall(r'\b(?:\d+\s+(?:a|al|y|-)\s+)?\d+\s+dias?\s+(?:habiles|naturales)\b',jobs.normalized(part))
+    if ranges and (len(ranges)!=1 or re.sub(r' (al|y|-) ',' a ',ranges[0])!=jobs.normalized(jobs.arepo_terms.period(book))):
+        return False
     amounts=re.findall(r'\$\s*([\d,]+(?:\.\d+)?)',part.replace(',',''))
     return (jobs.normalized(book['title']) in jobs.normalized(part) and len(amounts)==1
             and float(amounts[0])==float(book['price']))
@@ -394,107 +443,208 @@ def public_step(db,key,profiles,reserve=True):
     source=db.execute("""SELECT c.*,r.url,r.checked FROM ad_comments c JOIN comment_routes r
         ON c.id=r.cid WHERE c.id=? AND own=0 AND parent=''""",(cid,)).fetchone()
     title=jobs.normalized(row['title'])
+    if source and jobs.normalized(source['author'])!=jobs.normalized(row['customer']):
+        reject('identity_mismatch','El autor del comentario no coincide con la solicitud.')
+    if db.execute("SELECT 1 FROM public_claims p JOIN customer_requests r ON r.id=p.request WHERE p.cid=? AND r.state!='sent'",(cid,)).fetchone():
+        reject('reserved_unconfirmed','Reserva previa sin comprobante. Solo se permite conciliar.')
     if (not source or not title or not row['customer'] or not permalink(source['url'])
             or parse_qs(urlparse(source['url']).query)['comment_id']!=[cid]
             or source['checked']<time.time()-300
             or jobs.normalized(source['author'])!=jobs.normalized(row['customer'])
-            or re.search(r'\b(pago|pague|deposito|transferencia|cancelar|gracias|vendido)\b',jobs.normalized(source['body']))):
+            or not plain(source['body'])):
         raise HTTPException(409,'Actualiza y revisa el comentario original.')
+    group=volumes(db,row,source,cid)
     for p in profiles['clients'].values():
         chat=p.get('meta') or {}
         same_name=jobs.normalized(chat.get('name') or '')==jobs.normalized(row['customer'])
         conflict=(p.get('automation_closed') or chat.get('status') in ('paid','closed','sending','delivery_unknown','uncertain','unknown')
                   or p.get('lifecycle',{}).get('stage') in ('Pago confirmado en el chat','Pago reportado por verificar','Envío reportado')
-                  or any(title in jobs.normalized(m.get('content') or '') for m in chat.get('messages',[])))
-        if cid in chat.get('comment_ids',[]) or (same_name and (conflict or any(
-                re.search(r'\b(pago|pague|transferencia|deposito|cancelar|cerrado)\b',
-                          jobs.normalized(m.get('content') or '')) for m in chat.get('messages',[])))):
-            raise HTTPException(409,'Hay contexto privado. Verifica Messenger antes de responder.')
+                  or any(includes(m.get('content') or '',item['title']) or item['public_url'] in (m.get('content') or '') for m in chat.get('messages',[]) for item in group))
+        if cid in chat.get('comment_ids',[]) or (same_name and conflict):
+            reject('private_context','Hay contexto privado. Verifica Messenger antes de responder.')
     if (not row['book_id'] or row['public_url']!=STORE+row['book_id']+'/'
             or not db.execute("SELECT 1 FROM publication_outbox WHERE state='verified' AND book_id=?",(row['book_id'],)).fetchone()
             or db.execute("SELECT 1 FROM photo_receipts WHERE request=?",(key,)).fetchone()
-            or db.execute("SELECT 1 FROM public_claims WHERE cid=?",(cid,)).fetchone()
-            or db.execute("SELECT 1 FROM customer_requests WHERE state='sent' AND json_extract(details,'$.event') LIKE ?",('%:'+cid,)).fetchone()):
+            or db.execute("SELECT 1 FROM public_claims p JOIN customer_requests r ON r.id=p.request WHERE p.cid=? AND r.state!='sent'",(cid,)).fetchone()
+            ):
         raise HTTPException(409,'Comprueba la ficha o la respuesta anterior. No repitas el envío.')
-    group=volumes(db,row,source,cid)
-    if not group:
-        raise HTTPException(409,'Revisa la petición y las respuestas del hilo público.')
-    text='\n\n'.join(jobs.quote_text(json.loads(r['result']),r['public_url'],r['published']) for r in group)
-    text=jobs.offers.partial(db,row,text)
-    token=None
+    text='\n\n'.join(jobs.quote_text(json.loads(r['result']),r['public_url']) for r in group)+jobs.arepo_terms.pending(db,row,group)
     if reserve:
         for child in group:
             jobs.offers.available(db,child)
-        token=jobs.offers.reserve(db,row,dict(step='quote',text=text))['attempt_id']
+    attempt=time.time() if reserve else None
+    if reserve:
         for child in group:
-            db.execute('INSERT INTO public_claims VALUES(?,?,?)',(child['id'],cid,time.time()))
+            db.execute('INSERT INTO public_claims VALUES(?,?,?)',(child['id'],cid,attempt))
             db.execute("INSERT OR REPLACE INTO reconciliation VALUES(?,?)",(child['id'],'Respuesta pública reservada. Comprueba el envío antes de continuar.'))
-    return dict(attempt_id=token,step='quote' if reserve else 'public_review',channel='facebook',comment_id=cid,comment_url=source['url'],
+    return dict(attempt=attempt,step='quote' if reserve else 'public_review',channel='facebook',comment_id=cid,comment_url=source['url'],
                 requires_manual_approval=any('no enviar automaticamente' in jobs.normalized(json.loads(r['details'])['preferences']) for r in group),
                 requests=[r['id'] for r in group],public_urls=[r['public_url'] for r in group],
                 public_url=row['public_url'],text=text)
 
 
+def track(db,key,phase,reason=''):
+    db.execute("""INSERT OR REPLACE INTO public_tracking VALUES(?,?,?,?)""",(key,phase,reason,time.time()))
+
+
+def failure(key,exc,reading=False):
+    from selenium.common.exceptions import TimeoutException, StaleElementReferenceException
+    if isinstance(exc,HTTPException) and exc.detail.startswith('['):
+        problem=exc
+    else:
+        code=('timeout' if isinstance(exc,(TimeoutError,TimeoutException)) else
+              'dom_changed' if isinstance(exc,StaleElementReferenceException) else
+              'context_review' if isinstance(exc,HTTPException) else 'reader_error')
+        message=exc.detail if isinstance(exc,HTTPException) else 'No se confirmó el hilo. No repitas el envío.'
+        problem=HTTPException(409,f'[{code}] {message}',headers={'X-Arepo-Reason':code})
+    with jobs.transaction() as db:
+        row=jobs.get(db,key)
+        if row['state']!='sent':
+            if reading:
+                db.execute('UPDATE comment_routes SET checked=0 WHERE cid=?',(row['conversation'].removeprefix('fb-'),))
+            for item in db.execute('SELECT id FROM delivery_ready WHERE conversation=?',(row['conversation'],)):
+                track(db,item['id'],'review',problem.detail)
+    return problem
+
+
+async def assess_public(key,reserve):
+    try:
+        if not jobs.load_profiles:
+            reject('profiles_unavailable','Falta comprobar el historial privado.')
+        profiles=await jobs.load_profiles()
+        with jobs.transaction() as db:
+            action=public_step(db,key,profiles,reserve=reserve)
+            for child in action.get('requests',[]):
+                track(db,child,'reserved' if reserve else 'ready')
+            return action
+    except Exception as exc:
+        if not isinstance(exc,HTTPException):
+            logging.exception('AREPO public context request=%s',key)
+        raise failure(key,exc)
+
+
 @router.post('/{key}/public-reply')
 async def public_reply(key:str):
-    if not jobs.load_profiles:
-        raise HTTPException(409,'Falta comprobar el historial local.')
-    profiles=await jobs.load_profiles()
-    with jobs.transaction() as db:
-        return public_step(db,key,profiles)
+    return await assess_public(key,True)
 
 
 def read_direct(driver,url,cid):
-    from selenium.webdriver.support.ui import WebDriverWait
-    driver.get(url)
-    WebDriverWait(driver,12).until(lambda d:d.find_elements('css selector',f'[role=article] a[href*="comment_id={cid}"]'))
-    for _ in range(12):
-        anchors=driver.find_elements('css selector',f'[role=article] a[href*="comment_id={cid}"]')
-        anchor=next((a for a in anchors if parse_qs(urlparse(a.get_attribute('href')).query).get('comment_id')==[cid]),None)
-        if not anchor:
-            raise ValueError('Comentario no visible')
-        group=anchor.find_element('xpath','./ancestor::*[@role="article"][1]/../..')
-        buttons=group.find_elements('xpath',".//*[@role='button']")
-        button=next((b for b in buttons if b.is_displayed() and re.fullmatch(
-            r'Ver (?:más |otras |[0-9]+ )?respuestas?(?: más)?|View (?:[0-9]+ |more )?repl(?:y|ies)',b.text.strip(),re.I)),None)
-        if not button:
-            break
-        button.click()
-        time.sleep(1)
-    else:
-        raise ValueError('Hilo incompleto')
-    items=visible_comments(driver,set())
-    relevant=[item for item in items if item[0]==cid or item[1]==cid]
-    if not any(item[0]==cid and not item[1] and not item[4] for item in relevant):
-        raise ValueError('Comentario no visible')
+    from arepo_public import read
+    if not permalink(url) or parse_qs(urlparse(url).query).get('comment_id')!=[cid]:
+        reject('invalid_route','El enlace no identifica este comentario.')
+    canonical=url.replace('https://business.facebook.com/','https://www.facebook.com/')
+    relevant=read(driver,canonical,cid,parse_comments)
+    roots=[i for i in relevant if i[0]==cid and not i[1] and not i[4]]
+    with jobs.transaction(read=True) as db:
+        original=db.execute("SELECT author,body FROM ad_comments WHERE id=? AND own=0",(cid,)).fetchone()
+        if not original or len(roots)!=1 or jobs.normalized(original[0])!=jobs.normalized(roots[0][2]):
+            reject('identity_mismatch','No se confirmó el autor del comentario.')
+        if plain(original[1])!=plain(roots[0][3]):
+            reject('comment_changed','El comentario original cambió. Comprueba la solicitud.')
+        known={r[0] for r in db.execute('SELECT id FROM ad_comments WHERE parent=?',(cid,))}
+        if not known.issubset({r[0] for r in relevant if r[1]==cid}):
+            reject('thread_incomplete','Faltan respuestas anteriores en el hilo.')
     save_comments(relevant)
-    with jobs.transaction() as db:
-        db.execute('UPDATE comment_routes SET checked=? WHERE cid=? AND url=?',(time.time(),cid,url))
+
 
 
 @router.post('/{key}/public-reconcile')
 async def public_reconcile(key:str):
-    with jobs.transaction(read=True) as db:
+    return await verify_public(key)
+
+
+async def verify_public(key,failed_attempt=None):
+    with jobs.transaction() as db:
         row=jobs.get(db,key)
         if row['state']=='sent':
             return dict(step='done',message_id=row['proof'])
         cid=row['conversation'].removeprefix('fb-')
         route=db.execute('SELECT url FROM comment_routes WHERE cid=?',(cid,)).fetchone()
-    if (not reader or not route or not permalink(route[0]) or not cid.isdigit()
-            or parse_qs(urlparse(route[0]).query).get('comment_id')!=[cid]
-            or row['conversation']!='fb-'+cid or not jobs.is_comment(row)):
-        raise HTTPException(409,'No hay enlace público verificado.')
-    with jobs.transaction() as db:
-        db.execute('UPDATE comment_routes SET checked=0 WHERE cid=?',(cid,))
+        if row['conversation']=='fb-'+cid:
+            if db.execute('''SELECT 1 FROM public_tracking t JOIN delivery_ready r ON t.request=r.id
+                    WHERE r.conversation=? AND t.phase='checking' AND t.checked>?''',
+                    (row['conversation'],time.time()-60)).fetchone():
+                reject('read_in_progress','Se está verificando este hilo. Espera el resultado.')
+            db.execute('UPDATE comment_routes SET checked=0 WHERE cid=?',(cid,))
+            track(db,key,'checking')
     try:
-        await asyncio.wait_for(asyncio.wrap_future(reader.enqueue_read(lambda driver:read_direct(driver,route[0],cid))),45)
+        if (not route or not permalink(route[0]) or not cid.isdigit()
+                or parse_qs(urlparse(route[0]).query).get('comment_id')!=[cid]
+                or row['conversation']!='fb-'+cid or not jobs.is_comment(row)):
+            reject('invalid_route','No hay enlace público verificado.')
+        if not reader or (hasattr(reader,'thread') and (not reader.thread or not reader.thread.is_alive())):
+            reject('reader_offline','El lector de Meta está detenido.')
+        queued=reader.enqueue_read(lambda driver:read_direct(driver,route[0],cid))
+        try:
+            await asyncio.wait_for(asyncio.wrap_future(queued),45)
+        except TimeoutError:
+            if queued.cancelled():
+                reject('queue_timeout','El lector de Meta no se liberó a tiempo. Se reintentará la lectura.')
+            raise
     except Exception as exc:
-        raise HTTPException(409,'No se pudo verificar el hilo. No repitas el envío.') from exc
+        logging.exception('AREPO public read request=%s comment=%s',key,cid)
+        raise failure(key,exc,True)
+    with jobs.transaction() as db:
+        row=jobs.get(db,key)
+        if row['state']=='sent':
+            return dict(step='done',message_id=row['proof'])
+        db.execute('UPDATE comment_routes SET checked=? WHERE cid=? AND url=?',(time.time(),cid,route[0]))
+    if failed_attempt is not None:
+        profiles=await jobs.load_profiles()
+        with jobs.transaction() as db:
+            row=jobs.get(db,key)
+            if row['state']=='sent':
+                return dict(step='done',message_id=row['proof'])
+            claims=list(db.execute("SELECT * FROM public_claims WHERE cid=? AND created=?",(cid,failed_attempt)))
+            if key not in {c['request'] for c in claims}:
+                reject('attempt_changed','No coincide la reserva.')
+            # Roll back release if any new reply, context or identity check fails.
+            db.execute('DELETE FROM public_claims WHERE cid=? AND created=?',(cid,failed_attempt))
+            plan=public_step(db,key,profiles,reserve=False)
+            if set(plan['requests'])!={c['request'] for c in claims}:
+                reject('attempt_changed','Cambiaron las fichas del grupo.')
+            for child in plan['requests']:
+                db.execute('DELETE FROM reconciliation WHERE request=?',(child,))
+                track(db,child,'ready')
+            return plan
+    return await assess_public(key,False)
+
+
+@router.post('/{key}/delivery-failed')
+async def failed_before_submit(key:str,body:dict):
+    # A timeout or a missing receipt is NOT a negative acknowledgement.
     with jobs.transaction(read=True) as db:
         row=jobs.get(db,key)
         if row['state']=='sent':
             return dict(step='done',message_id=row['proof'])
-    return dict(step='review',comment_id=cid,comment_url=route[0])
+        if (body.get('failed_before_submit') is not True or not reader
+                or body.get('clicked') or body.get('submitted') or body.get('timeout')
+                or re.search('time.?out|uncertain|unknown|desconocido',str(body.get('reason','')),re.I)):
+            reject('uncertain','Falta evidencia de que la operación se interrumpió antes de enviar.')
+        public=row['conversation'].startswith('fb-')
+        if public:
+            if not db.execute("SELECT 1 FROM public_claims WHERE request=? AND created=?",(key,body.get('attempt'))).fetchone():
+                reject('attempt_changed','Reserva pública diferente.')
+        elif not db.execute("SELECT 1 FROM delivery_fence WHERE request=? AND token=? AND started IS NOT NULL",
+                            (key,body.get('token'))).fetchone():
+            reject('attempt_changed','Reserva privada diferente.')
+    if public:
+        return await verify_public(key,body['attempt'])
+    await refresh(key)
+    messages,status=await jobs.thread(key)
+    with jobs.transaction() as db:
+        current=jobs.get(db,key)
+        if current['state']=='sent':
+            return dict(step='done',message_id=current['proof'])
+        fence=db.execute("SELECT * FROM delivery_fence WHERE request=? AND token=? AND conversation=?",
+                         (key,body['token'],current['conversation'])).fetchone()
+        if not fence or row['details']!=current['details'] or row['result']!=current['result']:
+            reject('attempt_changed','Cambió la solicitud.')
+        db.execute("DELETE FROM delivery_fence WHERE token=?",(body['token'],))
+        plan=jobs.record_quote(db,current,messages,status)
+        if plan['step']!='done' and (plan['step']!=fence['stage'] or plan.get('position',-1)!=fence['position']):
+            reject('attempt_changed','El paso ya cambió.')
+        return plan
 
 
 def visible_comments(driver,seen):
@@ -521,10 +671,10 @@ def visible_comments(driver,seen):
             url=permalink(a['href'])
             if not url: continue
             cid=parse_qs(urlparse(url).query)['comment_id'][0]
-            if cid in ids: routes.append((cid,url,time.time()))
+            if cid in ids: routes.append((cid,url,0))
     if routes:
         with jobs.transaction() as db:
-            db.executemany('INSERT OR REPLACE INTO comment_routes VALUES(?,?,?)',routes)
+            db.executemany('INSERT INTO comment_routes VALUES(?,?,?) ON CONFLICT(cid) DO NOTHING',routes)
     return items
 
 
@@ -544,6 +694,17 @@ def scan_comments(driver,limit):
     more=None
     for _ in range(80 if full else 2):
         if reader and reader.stop_event.is_set(): break
+        if reader and hasattr(reader,'commands') and not reader.commands.empty() and not getattr(reader,'servicing_comments',False):
+            # Preserve the inbox scroll position even if a pending action navigates.
+            original=driver.current_window_handle
+            driver.switch_to.new_window('tab')
+            reader.servicing_comments=True
+            try:
+                reader.process_commands(driver)
+            finally:
+                reader.servicing_comments=False
+                driver.close()
+                driver.switch_to.window(original)
         items=visible_comments(driver,seen)
         if items: save_comments(items)
         previous=len(seen)

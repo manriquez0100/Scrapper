@@ -11,6 +11,8 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Request, Depends
 from pydantic import BaseModel, Field
 import arepo_offers as offers
+import arepo_album
+import arepo_terms
 from arepo_routing import plan
 from product_images import image_urls
 
@@ -26,16 +28,18 @@ def transaction(*, read=False):
         if db.execute('PRAGMA journal_mode').fetchone()[0]!='wal':
             db.execute('PRAGMA journal_mode=WAL')
         with db:
-            if db.execute('PRAGMA user_version').fetchone()[0]>=9:
+            if db.execute('PRAGMA user_version').fetchone()[0]>=12:
                 if read:
                     db.execute('PRAGMA query_only=ON')
                 db.execute('BEGIN' if read else 'BEGIN IMMEDIATE')
                 yield db
                 return
             db.execute('BEGIN IMMEDIATE')
-            if db.execute('PRAGMA user_version').fetchone()[0]>=8:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_attempts'").fetchone():
+                raise RuntimeError('Hay reservas de otra version. Requiere conciliacion antes de migrar.')
+            if db.execute('PRAGMA user_version').fetchone()[0]==11:
                 offers.migrate(db)
-                db.execute('PRAGMA user_version=9')
+                db.execute('PRAGMA user_version=12')
                 yield db
                 return
             if not db.execute('PRAGMA user_version').fetchone()[0]:
@@ -75,8 +79,12 @@ def transaction(*, read=False):
             import arepo_leases
             arepo_leases.migrate(db)
             repair_public(db)
+            import arepo_delivery
+            arepo_delivery.migrate(db)
+            db.execute("CREATE TABLE IF NOT EXISTS public_tracking(request TEXT PRIMARY KEY, phase TEXT, reason TEXT, checked REAL)")
+            db.execute("UPDATE comment_routes SET checked=0")
             offers.migrate(db)
-            db.execute('PRAGMA user_version=9')
+            db.execute("PRAGMA user_version=12")
             yield db
     finally:
         db.close()
@@ -272,6 +280,11 @@ def board():
     with transaction(read=True) as db:
         return [dict(r) for r in db.execute("""SELECT r.id,customer,title,origin,r.state,received,started,
             found,published,responded,public_url,
+            CASE WHEN r.conversation LIKE 'fb-%' THEN CASE
+              WHEN r.state='sent' THEN 'confirmed'
+              WHEN EXISTS(SELECT 1 FROM public_claims WHERE request=r.id) THEN 'reserved'
+              ELSE coalesce((SELECT phase FROM public_tracking WHERE request=r.id),'unchecked') END END AS public_phase,
+            (SELECT reason FROM public_tracking WHERE request=r.id AND r.state!='sent') AS public_reason,
             json_extract(details,'$.preferences') AS inquiry,
             json_extract(details,'$.event') AS source_event,
             (SELECT url FROM comment_routes WHERE cid=substr(r.conversation,4) AND r.conversation LIKE 'fb-%') AS comment_url,
@@ -284,12 +297,6 @@ def board():
             coalesce(nullif(r.error,''),(SELECT reason FROM reconciliation WHERE request=r.id),p.error) AS error,json_extract(result,'$.price') AS price,
             json_extract(result,'$.title') AS book FROM customer_requests r
             LEFT JOIN publication_outbox p ON r.book_id=p.book_id WHERE r.state!='merged' ORDER BY received DESC""")]
-
-
-@router.get('/metrics/weekly')
-def weekly():
-    with transaction(read=True) as db:
-        return offers.weekly(db)
 
 
 @router.get('/{key}')
@@ -305,7 +312,11 @@ def detail(key: str):
             cid=row['conversation'][3:]
             route=db.execute('SELECT url FROM comment_routes WHERE cid=?',(cid,)).fetchone()
             row.update(channel='facebook',comment_id=cid,comment_url=route[0] if route else None)
-        return {**row,'local_quote':local,'search_plan':plan(),'details':json.loads(row['details']), 'result':json.loads(row['result'] or 'null')}
+        pictures=arepo_album.album(json.loads(row['result'] or '{}'))
+        for receipt in db.execute('SELECT position,message,confirmed FROM photo_receipts WHERE request=?',(key,)):
+            if 0<=receipt['position']<len(pictures):
+                pictures[receipt['position']].update(message_id=receipt['message'],confirmed=receipt['confirmed'])
+        return {**row,'photos':pictures,'local_quote':local,'search_plan':plan(),'details':json.loads(row['details']), 'result':json.loads(row['result'] or 'null')}
 
 
 @router.post('/{key}/resume-intake')
@@ -385,20 +396,54 @@ def heartbeat(key:str,body:dict):
         return dict(expires=now+leases.TTL)
 
 
+class QuoteBook(offers.Offer):
+    verified_photo_urls: list[str] | None = Field(default=None,max_length=20)
+
+
 @router.post('/{key}/results')
-def save(key: str, body: offers.Offer):
+def save(key: str, body: QuoteBook, catalog_id: str = ""):
     from firestore_catalog import catalog_document_id
-    observation = body.observation
-    body = body.validated()
+    observation=body.observation
+    body=body.validated()
+    if body.verified_photo_urls is not None:
+        verified=set(body.verified_photo_urls)
+        if not verified.issubset(body.image_urls):
+            raise HTTPException(422,'Cada foto verificada debe pertenecer a la galería.')
+        body=body.model_copy(update={'actual_photo':bool(body.image_urls and body.image_urls[0] in verified),
+                                     'verified_photo_urls':[u for u in body.image_urls if u in verified]})
     payload = body.catalog_payload()
+    payload.pop('verified_photo_urls',None)
     if not all((body.url, body.seller_name, body.author, body.cost)):
         raise HTTPException(422,'Completa proveedor, enlace, costo y autor')
-    bid = catalog_document_id({**payload,'seller_name':'Los libros de la buena memoria'})
+    import arepo_match as match
+    bid = catalog_id or catalog_document_id({**payload,'seller_name':'Los libros de la buena memoria'})
+    if catalog_id:
+        import os
+        from firestore_catalog import catalog_writer
+        if not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}',bid):
+            raise HTTPException(422,'ID de catálogo inválido')
+        try:
+            ref=catalog_writer.db.collection(os.getenv('FIREBASE_CATALOG_COLLECTION','books')).document(bid)
+            doc=ref.get(timeout=10,retry=None).to_dict() or {}
+        except Exception as exc:
+            raise HTTPException(503,'No se pudo consultar la ficha') from exc
+        if (doc.get('availability') is not True or doc.get('priceIncludesShipping') is not True
+            or doc.get('condition')!=body.condition or doc.get('format')!=body.format
+            or doc.get('price')!=body.price or doc.get('stock')!=body.stock
+            or doc.get('delivery')!=payload['delivery_estimate']
+            or match.words(doc.get('title'))!=match.words(body.title)
+            or not match.authors(doc.get('author'),body.author)
+            or (body.isbn and match.isbn(body.isbn)!=match.isbn(doc.get('isbn')))
+            or not match.edition(body.edition,doc.get('edition'),doc.get('editorial'),doc.get('year'))
+            or any(u not in image_urls([doc.get('imageUrl'),doc.get('imageUrls')]) for u in body.image_urls)
+            or (body.actual_photo and (not body.image_urls or doc.get('actualPhotoUrl')!=body.image_urls[0]))):
+            raise HTTPException(409,'Verifica identidad, fotos, disponibilidad y envío de la ficha')
+
     with transaction() as db:
         row = get(db,key)
         if row['state']=='superseded':
             raise HTTPException(409,'Oferta descartada')
-        if row['result'] == body.model_dump_json():
+        if row['result'] == body.model_dump_json() and (not catalog_id or row['book_id']==bid):
             if row['state']=='pending_publication' and time.time()-row['found']>3600:
                 db.execute('UPDATE customer_requests SET found=? WHERE id=?',(time.time(),key))
                 db.execute('UPDATE publication_outbox SET retry=0 WHERE book_id=?',(bid,))
@@ -406,13 +451,12 @@ def save(key: str, body: offers.Offer):
         if row['state'] not in ('received','searching','clarification'):
             raise HTTPException(409,'Solicitud con resultado previo')
         details = json.loads(row['details'])
-        for field in ('isbn','edition'):
-            norm = lambda v: ''.join(c for c in normalized(v) if c.isalnum())
-            expected = norm(details.get(field,''))
-            formats = ('tapadura','tapablanda','rustica','pastaespanola','librofisico')
-            actual = body.format if field=='edition' and expected in formats else getattr(body,field)
-            if expected and expected != norm(actual):
-                raise HTTPException(422,'Comprueba ISBN y edición')
+        if ((details['isbn'] and match.isbn(details['isbn'])!=match.isbn(body.isbn))
+                or not match.requested_edition(details['edition'],body.format,body.edition,body.editorial,body.year)):
+            raise HTTPException(422,'Comprueba ISBN y edición')
+        if catalog_id and ((row['title'] and match.words(row['title'])!=match.words(body.title))
+                or (details.get('author') and not match.authors(details['author'],body.author))):
+            raise HTTPException(409,'Comprueba título y autor de la solicitud')
         if observation:
             db.execute("UPDATE customer_requests SET details=json_set(details,'$.variant',?) WHERE id=?",
                        (observation.variant,key))
@@ -426,9 +470,12 @@ def save(key: str, body: offers.Offer):
             if old['position'] is not None and json.loads(old['result'])['image_urls'][old['position']] in body.image_urls:
                 raise HTTPException(409,'Esta foto ya se envió para la oferta anterior')
         value = json.dumps(payload,sort_keys=True)
-        db.execute('INSERT OR IGNORE INTO publication_outbox(book_id,payload) VALUES(?,?)',(bid,value))
-        existing=db.execute('SELECT payload,state FROM publication_outbox WHERE book_id=?',(bid,)).fetchone()
-        if existing['payload']!=value:
+        db.execute('INSERT OR IGNORE INTO publication_outbox(book_id,payload,state) VALUES(?,?,?)',
+                   (bid,value,'verify' if catalog_id else 'pending'))
+        if db.execute('SELECT payload FROM publication_outbox WHERE book_id=?',(bid,)).fetchone()[0]!=value:
+            if catalog_id:
+                raise HTTPException(409,'Ficha con otros datos. Revalida antes de usarla.')
+            existing=db.execute('SELECT state,payload FROM publication_outbox WHERE book_id=?',(bid,)).fetchone()
             replaces=db.execute('''SELECT 1 FROM replacements JOIN customer_requests ON original=id
                 WHERE alternative=? AND book_id=? AND state='superseded' ''',(key,bid)).fetchone()
             if (not replaces or existing['state']!='verified' or not observation
@@ -463,27 +510,28 @@ load_profiles = None
 
 def normalize_quote_text(text: str) -> str:
     """Meta may omit the three decorative icons rendered as inline images."""
-    text = unicodedata.normalize('NFC', text)
-    text = re.sub(r'(?<=\.)\s+(?:📖|💰|🚚)[\ufe0e\ufe0f]?(?=\s)', ' ', text)
-    return ' '.join(text.split())
+    return arepo_album.clean(text)
 
 
-def quote_text(book, url, published=None, *, legacy=False):
+def legacy_arrival(book,published):
     from datetime import datetime, timezone
     from delivery import delivery_estimate, mexico_date
+    base = mexico_date(datetime.fromtimestamp(published,timezone.utc)) if published else mexico_date()
     period = f"{book['delivery_from']} a {book['delivery_to']} {book['delivery_unit']}"
-    arrival=f"en {period} desde el registro del pedido"
-    if legacy:
-        base=mexico_date(datetime.fromtimestamp(published,timezone.utc)) if published else mexico_date()
-        dates=delivery_estimate(period,base)
-        arrival=dates[0].lower()+dates[1:]
+    dates = delivery_estimate(period,base)
+    return f"🚚 Llegada estimada {dates[0].lower()+dates[1:]}."
+
+
+def quote_text(book, url, published=None, *, historical=False):
+    arrival=legacy_arrival(book,published) if historical else (
+        f"🚚 Llegada estimada en {arepo_terms.period(book)} desde el registro de su pedido.")
     title = ' · '.join(str(book[k]) for k in ('title','author','edition') if book.get(k))
     lines = [f"Le comparto la cotización de {title}.", "",
              f"📖 {book['condition']}, {book['format'].lower()}.",
              f"💰 ${book['price']:,} MXN, con envío a domicilio incluido.",
-             f"🚚 Llegada estimada {arrival}."]
+             arrival]
     if book.get('image_urls'):
-        lines.extend(['','El libro que le mostramos es el que usted recibirá en su domicilio.'])
+        lines.extend(['',arepo_album.disclaimer(book)])
     lines.extend(['','Puede consultar la ficha y la cotización aquí.',url])
     return '\n'.join(lines)
 
@@ -659,6 +707,9 @@ def conversation(row, profiles):
             'Pago confirmado en el chat','Pago reportado por verificar','Envío reportado'):
         raise HTTPException(409,'El cliente ya cerró su solicitud o reportó un pago')
     chat = profile.get('meta',{})
+    from arepo_evidence import PAGE_ID
+    if event[0]==PAGE_ID and (str(chat.get('thread_id'))!=row['conversation'] or str(chat.get('page_id'))!=PAGE_ID):
+        raise HTTPException(409,'Verifica el destinatario en Messenger.')
     if str(chat.get('thread_id',row['conversation']))!=row['conversation'] or str(chat.get('page_id',event[0]))!=event[0]:
         raise HTTPException(409,'La conversación de Meta no corresponde al destinatario')
     messages = chat.get('messages',[])
@@ -724,9 +775,78 @@ def next_step(db,row,messages,status):
             raise HTTPException(409,'Comprueba el orden y el destinatario de las fotos en Meta')
     if len(receipts)<len(photos):
         index = len(receipts)
-        return dict(step='photo',position=index,image_url=photos[index],total=len(photos),
-                    actual_photo=index==0 and book.get('actual_photo',False))
-    return dict(step='quote',public_url=row['public_url'],text=quote_text(book,row['public_url'],row['published']))
+        return dict(step='photo',position=index,total=len(photos),**arepo_album.album(book)[index])
+    return dict(step='quote',public_url=row['public_url'],text=quote_text(book,row['public_url'])+arepo_terms.pending(db,row,[row]))
+
+
+def brief_quote(book,expected,url):
+    arrival=next(line for line in expected.splitlines() if 'Llegada estimada' in line)
+    lines=[f"{book['title']} · ${book['price']:,} MXN con envío incluido.",arrival]
+    if book.get('image_urls'):
+        lines.append(arepo_album.disclaimer(book))
+    return '\n'.join([*lines,url])
+
+
+def quote_matches(text,expected,row):
+    # Previously issued receipts used the old image disclaimer. Never generate it for stock photos.
+    old='El libro que le mostramos es el que usted recibirá en su domicilio.'
+    ref='Las imágenes son de referencia de la edición.'
+    book=json.loads(row['result'])
+    text=normalize_quote_text(text)
+    base=quote_text(book,row['public_url'])
+    if text in {normalize_quote_text(base),normalize_quote_text(expected),normalize_quote_text(expected.replace(ref,old)),
+                 normalize_quote_text(brief_quote(book,expected,row['public_url']))}:
+        return True
+    from arepo_evidence import matches
+    url=row['public_url']
+    if row.get('book_id') and url.endswith('/libro/'+row['book_id']+'/'):
+        if arepo_terms.essential(text,row,book):
+            return True
+        if row['published'] and re.search(r'(?:llegada estimada|entrega) del ',normalized(text)):
+            historical=quote_text(book,url,row['published'],historical=True)
+            if (text in {normalize_quote_text(historical),normalize_quote_text(historical.replace(arepo_album.disclaimer(book),old)),
+                         normalize_quote_text(brief_quote(book,historical,url))}
+                    or arepo_album.dated_receipt(text,historical,row,book)):
+                return True
+    part=normalized(text.partition(url)[0])
+    return (re.findall(r'https?://\S+',text)==[url] and text.strip().endswith(url)
+            and matches(part,book) and normalized(book['title']) in part
+            and all(normalized(book[k]) in part for k in ('author','edition','condition') if book.get(k))
+            and 'envio a domicilio incluido' in part and 'plazo estimado' in part
+            and not re.search(r'\b(?:agotado|no disponible|cancelado|sin existencia)\b',part))
+
+
+def recover_snapshot(db,row,messages,plan):
+    """Recover an uninterrupted, complete historical sequence, never an isolated image."""
+    from arepo_evidence import PAGE_ID,STORE
+    if plan['step']!='photo' or len(messages)!=plan['total']+1:
+        return False
+    info=json.loads(row['details'])
+    last=messages[-1]
+    ids=[m.get('id','') for m in messages]
+    if (not info['event'].startswith(PAGE_ID+':'+row['conversation']+':')
+            or row['public_url']!=STORE+row['book_id']+'/'
+            or not db.execute("SELECT 1 FROM publication_outbox WHERE book_id=? AND state='verified'",(row['book_id'],)).fetchone()
+            or last.get('role')!='assistant' or not all(re.fullmatch(r'mid\.\S+',m or '') for m in ids)
+            or len(set(ids))!=len(ids) or any(m.get('role') not in ('assistant','attachment')
+                or not m.get('image_attachment') for m in messages[:-1])):
+        return False
+    expected=quote_text(json.loads(row['result']),row['public_url'],row['published'])
+    if not quote_matches(last.get('content') or '',expected,row):
+        return False
+    db.execute('SAVEPOINT snapshot')
+    try:
+        for i in range(plan['position'],plan['total']):
+            db.execute('INSERT INTO photo_receipts VALUES(?,?,?,?,?)',(row['id'],i,row['conversation'],ids[i],time.time()))
+        db.execute("UPDATE customer_requests SET state='sent',responded=?,proof=?,error='' WHERE id=?",
+                   (time.time(),ids[-1],row['id']))
+        db.execute('DELETE FROM reconciliation WHERE request=?',(row['id'],))
+    except sqlite3.IntegrityError:
+        db.execute('ROLLBACK TO snapshot')
+        return False
+    finally:
+        db.execute('RELEASE snapshot')
+    return True
 
 
 def record_quote(db,row,messages,status,receipt=None):
@@ -739,25 +859,44 @@ def record_quote(db,row,messages,status,receipt=None):
             raise HTTPException(409,'El comprobante no coincide con el envío registrado')
         return {'step':'done'}
     count=db.execute('SELECT count(*) FROM photo_receipts WHERE request=?',(key,)).fetchone()[0]
-    attempt=db.execute('SELECT * FROM delivery_attempts WHERE request=?',(key,)).fetchone()
-    historical=len(messages)>count and messages[count].get('role')=='assistant'
-    plan=next_step(db,row,messages[:count+1] if historical else messages,status)
-    if plan['step']=='quote':
-        if attempt and attempt['step']=='quote':
-            plan=json.loads(attempt['snapshot'])
-        elif not historical:
-            plan['text']=offers.partial(db,row,plan['text'])
+    book=json.loads(row['result'] or '{}')
+    # Truncate only AFTER a proven outbound message. Earlier changes of intent
+    # still reach the normal context and photo-order checks.
+    expected=quote_text(book,row['public_url'])
+    for i,item in enumerate(messages):
+        if (i>=count and item.get('role')=='assistant'
+                and sum(m.get('id')==item.get('id') for m in messages)==1 and re.fullmatch(r'mid\.\S+',item.get('id') or '')
+                and (not receipt or receipt.message_id==item['id'])
+                and quote_matches(item.get('content') or '',expected,row)):
+            messages=[m for m in messages[:i+1] if not (
+                m.get('role')=='user' and re.fullmatch(r'mid\.\S+',m.get('id') or '')
+                and not m.get('image_attachment') and normalized(m.get('content') or '').strip(' .!¡') in
+                ('hola','buenos dias','buen dia','buenas tardes','buenas noches'))]
+            break
+    question=False
+    if count==len(arepo_album.album(book)):
+        messages,question=arepo_album.context(messages,count,book)
+    plan=next_step(db,row,messages,status)
+    if not receipt and recover_snapshot(db,row,messages,plan):
+        return {'step':'done'}
     if not receipt and len(messages)==count:
+        if question and not db.execute("SELECT 1 FROM publication_outbox WHERE book_id=? AND state='verified'",(row['book_id'],)).fetchone():
+            raise HTTPException(409,'Comprueba la vigencia de la ficha antes de responder.')
+        if db.execute('SELECT 1 FROM delivery_fence WHERE request=? AND started IS NOT NULL',(key,)).fetchone():
+            raise HTTPException(409,'Envío incierto. Comprueba el MID en Meta antes de continuar.')
+        if question:
+            plan['text']=brief_quote(book,plan['text'],row['public_url'])+arepo_terms.pending(db,row,[row])
+            plan['follow_up']=True
         db.execute('DELETE FROM reconciliation WHERE request=?',(key,))
         return plan
     item=messages[count] if len(messages)>count else {}
     mid=item.get('id')
-    if (plan['step']!='quote' or item.get('role')!='assistant'
-            or not isinstance(mid,str) or not re.fullmatch(r'mid\.\S+',mid) or (receipt and mid!=receipt.message_id)
-            or sum(m.get('id')==mid for m in messages)!=1
-            or (normalize_quote_text(item.get('content') or '')!=normalize_quote_text(plan['text'])
-                and (attempt or normalize_quote_text(item.get('content') or '')!=normalize_quote_text(
-                    quote_text(json.loads(row['result']),row['public_url'],row['published'],legacy=True))))):
+    from arepo_evidence import PAGE_ID
+    production=json.loads(row['details'])['event'].startswith(PAGE_ID+':')
+    if (production and not re.fullmatch(r'mid\.\S+',str(mid)) or plan['step']!='quote' or len(messages)!=count+1 or item.get('role')!='assistant'
+            or not isinstance(mid,str) or not mid.strip() or (receipt and mid!=receipt.message_id)
+            or any(m.get('id')==mid for m in messages[:count])
+            or not quote_matches(item.get('content') or '',plan['text'],row)):
         raise HTTPException(409,'Verifica el orden de las fotos y la cotización enviada en Meta' if receipt
                             else 'Hay mensajes sin conciliar. Verifica el envío antes de repetirlo')
     try:
@@ -766,7 +905,6 @@ def record_quote(db,row,messages,status,receipt=None):
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409,'Comprobante utilizado por otra solicitud') from exc
     db.execute('DELETE FROM reconciliation WHERE request=?',(key,))
-    db.execute('DELETE FROM delivery_attempts WHERE request=?',(key,))
     return {'step':'done'}
 
 
@@ -790,7 +928,11 @@ def reconcile_profiles(profiles):
     for row in rows:
         try:
             reconcile_messages(row['id'],*conversation(row,profiles))
-        except HTTPException as error:
+        except (HTTPException,ValueError,KeyError,TypeError,AttributeError) as error:
+            if not isinstance(error,HTTPException):
+                import logging
+                logging.exception('AREPO: datos de entrega inválidos en %s',row['id'])
+                error=HTTPException(409,'Revisa los datos de esta cotización.')
             with transaction() as db:
                 current=get(db,row['id'])
                 if current['state']=='sent': continue
@@ -813,15 +955,53 @@ async def reply(key: str):
         if public['checked']<time.time()-300:
             return dict(channel='facebook',step='public_reconcile',comment_id=row['conversation'][3:],
                         instruction='Actualiza el comentario con POST /public-reconcile antes de reservar.')
-        from arepo_evidence import public_step
-        profiles=await load_profiles()
+        from arepo_evidence import assess_public
+        return await assess_public(key,False)
+    return reconcile_messages(key,*(await thread(key)))
+
+
+@router.post('/{key}/delivery-claim')
+async def delivery_claim(key:str):
+    return await private_action(key,None)
+
+
+@router.post('/{key}/delivery-start')
+async def delivery_start(key:str,body:dict):
+    return await private_action(key, str(body.get('token','')))
+
+
+async def private_action(key,token):
+    from arepo_delivery import reserve
+    with transaction(read=True) as db:
+        row=get(db,key)
+        if row['state']=='sent':
+            return dict(step='done')
+        if row['conversation'].startswith('fb-'):
+            raise HTTPException(409,'Usa la reserva pública.')
+    if token is not None:
         with transaction(read=True) as db:
-            return public_step(db,key,profiles,reserve=False)
+            if not db.execute('SELECT 1 FROM delivery_fence WHERE request=? AND token=? AND started IS NULL AND expires>?',
+                              (key,token,time.time())).fetchone():
+                raise HTTPException(409,'Reserva no vigente. No repitas el envío.')
+        from arepo_evidence import refresh
+        await refresh(key)
+    from arepo_evidence import PAGE_ID
+    if json.loads(row['details'])['event'].startswith(PAGE_ID+':'):
+        import os
+        flags=json.loads(Path(__file__).with_name('meta_monitor.json').read_text(encoding='utf8'))
+        if (os.getenv('AREPO_PILOT')!='1' or not flags.get('enabled') or not flags.get('auto_send_enabled')
+                or row['conversation'] in flags.get('excluded_thread_ids',[])
+                or 'no enviar' in normalized(json.loads(row['details']).get('preferences',''))):
+            raise HTTPException(409,'Envío automático pausado o requiere revisión individual.')
     messages,status=await thread(key)
     with transaction() as db:
-        row=get(db,key)
-        plan=record_quote(db,row,messages,status)
-        return plan if plan['step']=='done' else offers.reserve(db,row,plan)
+        current=get(db,key)
+        if any(row[k]!=current[k] for k in ('conversation','details','public_url','result')):
+            raise HTTPException(409,'La solicitud cambió. Actualiza la conversación.')
+        plan=record_quote(db,current,messages,status)
+        if plan['step']!='done':
+            offers.available(db,current)
+        return reserve(db,current,plan,token)
 
 
 @router.post('/{key}/photo-sent')
@@ -836,18 +1016,19 @@ async def confirm_photo(key:str,receipt:PhotoReceipt):
         previous = db.execute('SELECT message FROM photo_receipts WHERE request=? AND position=?',
                               (key,receipt.position)).fetchone()
         if previous and previous[0]==receipt.message_id:
-            return {'ok':True}
-        plan = next_step(db,row,messages[:receipt.position+1],status)
+            return {'ok':True,'position':receipt.position,'actual_photo':arepo_album.album(json.loads(row['result']))[receipt.position]['actual_photo']}
+        plan = next_step(db,row,messages,status)
         item = messages[receipt.position] if len(messages)>receipt.position else {}
-        if (not re.fullmatch(r'mid\.\S+',receipt.message_id) or plan.get('position')!=receipt.position or item.get('id')!=receipt.message_id
+        from arepo_evidence import PAGE_ID
+        if (json.loads(row['details'])['event'].startswith(PAGE_ID+':') and not re.fullmatch(r'mid\.\S+',receipt.message_id)
+                or plan.get('position')!=receipt.position or item.get('id')!=receipt.message_id
                 or item.get('role') not in ('assistant','attachment') or not item.get('image_attachment')):
             raise HTTPException(409,'Falta comprobar la imagen en la conversación de Meta')
         saved = db.execute('INSERT OR IGNORE INTO photo_receipts VALUES(?,?,?,?,?)',
             (key,receipt.position,receipt.conversation,receipt.message_id,time.time()))
         if not saved.rowcount:
             raise HTTPException(409,'Esta foto ya se registró en otro envío')
-        db.execute("DELETE FROM delivery_attempts WHERE request=? AND step='photo'",(key,))
-        return {'ok':True}
+        return {'ok':True,'position':receipt.position,'actual_photo':plan['actual_photo']}
 
 
 @router.post('/{key}/response-sent')
@@ -899,11 +1080,19 @@ def mail_result(key, state):
         db.execute('UPDATE deep_mail SET state=? WHERE id=?',(state,key))
 
 
+@router.get('/metrics/weekly')
+def weekly():
+    with transaction(read=True) as db:
+        return offers.weekly(db)
+
+
 def editable(db,key):
     row=get(db,key)
+    db.execute('DELETE FROM delivery_fence WHERE started IS NULL AND expires<=?',(time.time(),))
     if (row['state'] not in ('published','notified') or row['proof']
-        or db.execute('SELECT 1 FROM public_claims WHERE request=?',(key,)).fetchone()
-        or db.execute('SELECT 1 FROM delivery_attempts WHERE conversation=?',(row['conversation'],)).fetchone()
+        or db.execute('''SELECT 1 FROM public_claims pc JOIN customer_requests cr ON cr.id=pc.request
+            WHERE cr.conversation=? AND cr.state!='sent' ''',(row['conversation'],)).fetchone()
+        or db.execute('SELECT 1 FROM delivery_fence WHERE conversation=?',(row['conversation'],)).fetchone()
         or row['error']=='Verificar entrega de correo'
         or db.execute('SELECT 1 FROM delivery_links WHERE request=?',(key,)).fetchone()):
         raise HTTPException(409,'Revisa el envío o la reserva pendiente')
@@ -929,7 +1118,7 @@ def reject(key:str):
 
 
 @router.post('/{key}/revalidate')
-def revalidate(key:str,body:offers.Offer):
+def revalidate(key:str,body:QuoteBook):
     with transaction() as db:
         row=editable(db,key)
         # Persist the block even when the new observation cannot be accepted.
@@ -938,9 +1127,14 @@ def revalidate(key:str,body:offers.Offer):
     if not body.observation:
         raise HTTPException(422,'Adjunta la comprobación actual del proveedor')
     payload=book.catalog_payload()
+    payload.pop('verified_photo_urls',None)
+    from firestore_catalog import catalog_document_id
+    if catalog_document_id({**payload,'seller_name':'Los libros de la buena memoria'})!=row['book_id']:
+        raise HTTPException(409,'La ficha externa debe actualizarse en su origen')
     with transaction() as db:
         current=editable(db,key)
         old=json.loads(row['result'])
+        old.setdefault('verified_photo_urls',None)
         mutable={'price','cost','shipping','stock','delivery_from','delivery_to','delivery_unit'}
         if (current['found'] is not None or current['result']!=row['result']
                 or any(v!=old.get(k) for k,v in book.model_dump(mode='json').items() if k not in mutable)
@@ -963,45 +1157,18 @@ def revalidate(key:str,body:offers.Offer):
         return get(db,key)
 
 
-class Failure(BaseModel):
-    model_config={'extra':'forbid'}
-    attempt_id: str
-    reason: Literal['composer_missing','attachment_not_loaded','button_disabled']
-    clicked: Literal[False]
-
-
-@router.post('/{key}/delivery-failed')
-def delivery_failed(key:str,body:Failure):
-    with transaction() as db:
-        row=get(db,key)
-        attempt=db.execute('SELECT * FROM delivery_attempts WHERE request=? AND token=?',
-                           (key,body.attempt_id)).fetchone()
-        if not attempt or row['state'] not in ('published','notified'):
-            raise HTTPException(409,'Reserva desconocida o ya confirmada')
-        if db.execute("SELECT 1 FROM reconciliation WHERE request=? AND reason NOT LIKE 'Respuesta pública reservada.%'",(key,)).fetchone():
-            raise HTTPException(409,'Hay mensajes pendientes de conciliar')
-        if row['conversation'].startswith('fb-'):
-            cid=row['conversation'][3:]
-            if db.execute("""SELECT 1 FROM ad_comments WHERE parent=? AND observed>=?
-                UNION SELECT 1 FROM public_claims JOIN customer_requests ON request=id
-                WHERE cid=? AND state='sent'""",(cid,attempt['created'],cid)).fetchone():
-                raise HTTPException(409,'Actualiza el hilo antes de continuar')
-            db.execute('DELETE FROM reconciliation WHERE request IN (SELECT request FROM public_claims WHERE cid=?)',(cid,))
-            db.execute('DELETE FROM public_claims WHERE cid=?',(cid,))
-        db.execute('DELETE FROM delivery_attempts WHERE request=?',(key,))
-        return {'released':True}
-
-
 @router.get('/queues/ready')
 def queues():
     """Read-only hints. The delivery endpoints repeat validation under a write lock."""
     with transaction(read=True) as db:
         rows=db.execute("""SELECT r.id,r.conversation,r.found,r.error,p.state AS publication,
-            c.reason,a.request AS active,pc.request AS reserved
+            c.reason,a.request AS active,pc.request AS reserved,t.phase,t.reason AS public_issue
             FROM delivery_ready r LEFT JOIN publication_outbox p ON p.book_id=r.book_id
             LEFT JOIN reconciliation c ON c.request=r.id
-            LEFT JOIN delivery_attempts a ON a.conversation=r.conversation
+            LEFT JOIN delivery_fence a ON a.conversation=r.conversation
+              AND (a.started IS NOT NULL OR a.expires>CAST(strftime('%s','now') AS REAL))
             LEFT JOIN public_claims pc ON pc.request=r.id
+            LEFT JOIN public_tracking t ON t.request=r.id
             ORDER BY r.published,r.received,r.id""")
         result={'delivery':[], 'verification':[], 'reserved':[]}
         seen=set()
@@ -1010,6 +1177,7 @@ def queues():
             if row['active'] or row['reserved']:
                 result['reserved'].append(row['id'])
             elif (row['reason'] or row['error'] or row['publication']!='verified'
+                  or (row['conversation'].startswith('fb-') and row['phase']!='ready')
                   or not row['found'] or not 0 <= now-row['found'] <= 3600):
                 result['verification'].append(row['id'])
             elif row['conversation'] not in seen:

@@ -9,7 +9,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 
+_connect=socket.socket.connect
+
+
 def offline(*args, **kwargs):
+    # On Windows asyncio uses a temporary local TCP pair to wake its own event loop.
+    if (sys.platform=='win32' and sys._getframe(1).f_code is socket.socketpair.__code__
+            and args[1][0] in ('127.0.0.1','::1')):
+        return _connect(*args, **kwargs)
     raise AssertionError("Network disabled during AREPO tests")
 
 
@@ -24,7 +31,7 @@ if __name__ == '__main__':
             import firestore_catalog
         import arepo_requests
         import arepo_publisher
-        logging.disable(logging.CRITICAL)
+        firestore_catalog.catalog_writer.db=None
         arepo_requests.DB = Path(folder)/'requests.db'
         arepo_publisher.__file__ = str(Path(folder)/'arepo_publisher.py')
         suite = unittest.defaultTestLoader.loadTestsFromNames([

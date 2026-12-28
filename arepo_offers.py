@@ -12,9 +12,6 @@ from manual_catalog import ManualBook
 
 
 def migrate(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS delivery_attempts(
-        conversation TEXT PRIMARY KEY, request TEXT UNIQUE, token TEXT UNIQUE,
-        step TEXT, snapshot TEXT, created REAL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS replacements(
         original TEXT PRIMARY KEY, alternative TEXT UNIQUE)""")
 
@@ -39,11 +36,11 @@ def is_amazon(url,seller):
 
 
 class Offer(ManualBook):
-    observation: Observation | None = None
+    observation: Observation | None = Field(default=None,exclude=True)
 
     def validated(self):
         from product_images import image_urls
-        book = ManualBook(**self.model_dump(exclude={'observation'}))
+        book = self.model_copy(update={'observation':None})
         photos = image_urls(book.image_urls)
         if photos != list(dict.fromkeys(book.image_urls)):
             raise HTTPException(422, 'Revisa las fotos de la variante exacta')
@@ -67,28 +64,6 @@ def available(db,row):
     if not db.execute("SELECT 1 FROM publication_outbox WHERE book_id=? AND state='verified'",
                       (row['book_id'],)).fetchone():
         raise HTTPException(409,'Ficha pendiente de verificación')
-
-
-def reserve(db,row,plan):
-    available(db,row)
-    token=uuid.uuid4().hex
-    if not db.execute("INSERT OR IGNORE INTO delivery_attempts VALUES(?,?,?,?,?,?)",
-                      (row['conversation'],row['id'],token,plan['step'],json.dumps(plan),time.time())).rowcount:
-        raise HTTPException(409,'Ya hay una reserva en esta conversación. Concilia antes de continuar')
-    return {**plan,'attempt_id':token}
-
-
-def partial(db,row,text):
-    pending=[r[0] for r in db.execute("""SELECT DISTINCT title FROM customer_requests
-        WHERE conversation=? AND origin=? AND json_extract(details,'$.event')=? AND id!=?
-        AND state IN ('received','searching','clarification','pending_publication')
-        AND trim(title)!='' ORDER BY title""",
-        (row['conversation'],row['origin'],json.loads(row['details'])['event'],row['id']))]
-    if not pending:
-        return text
-    if any(re.search(r'https?://|\$|[\r\n]',t,re.I) for t in pending):
-        raise HTTPException(409,'Revisa los títulos pendientes')
-    return text+'\n\nSeguimos buscando: '+', '.join(pending)+'.'
 
 
 def weekly(db):

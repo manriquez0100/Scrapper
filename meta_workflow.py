@@ -973,6 +973,12 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
                 raise HTTPException(404, 'Conversación no encontrada.')
             profile = data['clients'][key]
             state = profile['meta']
+            if auto and monitor_path is None:
+                import arepo_requests as deliveries
+                with deliveries.transaction(read=True) as pending:
+                    if pending.execute('SELECT 1 FROM delivery_fence WHERE conversation=? AND (started IS NOT NULL OR expires>?)',
+                                       (thread_id,datetime.now(timezone.utc).timestamp())).fetchone():
+                        raise HTTPException(409,'AREPO está verificando la entrega en este chat.')
             if auto:
                 if (not load_settings()['auto_send_enabled'] or closed_conversation(profile, state)
                         or not state.get('auto_send_eligible') or state.get('status') != 'ready'

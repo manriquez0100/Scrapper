@@ -31,6 +31,7 @@ def verify(url, book):
         driver.set_page_load_timeout(35)
         driver.get(url)
         from arepo_requests import normalized
+        import arepo_match as match
         price=WebDriverWait(driver,20).until(lambda d:d.find_element(By.CSS_SELECTOR,'.purchase-card .book-price strong').text)
         title=driver.find_element(By.CSS_SELECTOR,'.detail-copy h1').text
         author=driver.find_element(By.CSS_SELECTOR,'.detail-copy h2 a').text.removesuffix('↗')
@@ -40,8 +41,8 @@ def verify(url, book):
         if any(value and normalized(fields.get(label,''))!=normalized(value) for label,value in
                [('Formato',book['format']),('Condición',book['condition']),('ISBN',book['isbn']),('Edición',book['edition'])]):
             return False
-        return (driver.current_url.rstrip('/')==url.rstrip('/') and normalized(title)==normalized(book['title'])
-                and normalized(author)==normalized(book['author'])
+        return (driver.current_url.rstrip('/')==url.rstrip('/') and match.words(title)==match.words(book['title'])
+                and match.authors(author,book['author'])
                 and card.get_attribute('data-delivery')==book['delivery_estimate']
                 and card.get_attribute('data-stock')==str(book['stock'])
                 and json.loads(card.get_attribute('data-images'))==book['image_urls']
@@ -59,10 +60,7 @@ def remind_pending():
     from arepo_email_trigger import configured
     if not configured():
         return
-    config=Path(__file__).with_name('meta_monitor.json')
-    if not config.is_file():
-        return
-    flags=json.loads(config.read_text(encoding='utf8'))
+    flags=json.loads(Path(__file__).with_name('meta_monitor.json').read_text(encoding='utf8'))
     if not (flags.get('enabled') and flags.get('auto_send_enabled')):
         return
     now=time.time()
@@ -74,19 +72,27 @@ def remind_pending():
         pending=db.execute("""SELECT r.id,r.conversation FROM delivery_ready r
             JOIN publication_outbox p ON p.book_id=r.book_id AND p.state='verified'
             WHERE r.state='notified' AND r.published<? AND r.proof IS NULL AND r.error=''
-            AND r.found>=? AND NOT EXISTS(SELECT 1 FROM delivery_attempts WHERE conversation=r.conversation)
-            AND NOT EXISTS(SELECT 1 FROM reconciliation WHERE request=r.id)
             AND lower(r.details) NOT LIKE '%no enviar%'
+            AND (r.conversation NOT LIKE 'fb-%' OR EXISTS(
+              SELECT 1 FROM public_tracking t WHERE t.request=r.id AND t.phase='ready' AND t.checked>strftime('%s','now')-300))
             AND NOT EXISTS(SELECT 1 FROM delivery_links WHERE request=r.id)
             AND NOT EXISTS(SELECT 1 FROM public_claims WHERE request=r.id)
-            AND NOT EXISTS(SELECT 1 FROM delivery_reminders WHERE request=r.id)
-            ORDER BY r.published LIMIT 5""",(now-1800,now-3600)).fetchall()
+            AND NOT EXISTS(SELECT 1 FROM delivery_fence f WHERE f.conversation=r.conversation
+                AND (f.started IS NOT NULL OR f.expires>strftime('%s','now')))
+            AND NOT EXISTS(SELECT 1 FROM delivery_reminders d JOIN customer_requests b ON b.id=d.request
+                WHERE b.conversation=r.conversation AND (d.status='uncertain'
+                    OR d.reserved>strftime('%s','now')-3600
+                    OR (d.status='notified' AND b.id=r.id AND r.conversation NOT LIKE 'fb-%')))
+            AND NOT EXISTS(SELECT 1 FROM public_claims pc JOIN customer_requests cr ON pc.request=cr.id WHERE cr.state!='sent' AND pc.cid=substr(r.conversation,4) AND r.conversation LIKE 'fb-%')
+            AND NOT EXISTS(SELECT 1 FROM reconciliation WHERE request=r.id)
+            GROUP BY r.conversation HAVING min(r.published) IS NOT NULL
+            ORDER BY r.published LIMIT 5""",(now-1800,)).fetchall()
         if not pending:
             return
         batch=[dict(request=r['id'],channel='facebook' if r['conversation'].startswith('fb-') else 'messenger') for r in pending]
-        db.executemany("INSERT INTO delivery_reminders VALUES(?,?,'uncertain')",[(r['id'],now) for r in pending])
+        db.executemany("INSERT INTO delivery_reminders VALUES(?,?,'uncertain') ON CONFLICT(request) DO UPDATE SET status='uncertain',reserved=excluded.reserved",[(r['id'],now) for r in pending])
     try:
-        ok=send_trigger(dict(id='delivery-review:'+','.join(r['id'] for r in pending),delivery_batch=batch))
+        ok=send_trigger(dict(id=f'delivery-review-v3:{int(now//3600)}:'+','.join(r['id'] for r in pending),delivery_batch=batch))
     except DeliveryUncertain:
         return
     except Exception:
@@ -115,7 +121,7 @@ def tick(lane=None):
         else:
             mail = db.execute("""SELECT id,book_id,public_url,conversation,result FROM delivery_ready
                 WHERE state='published' AND error='' AND found>=?
-                AND NOT EXISTS(SELECT 1 FROM delivery_attempts a WHERE a.conversation=delivery_ready.conversation)
+                AND NOT EXISTS(SELECT 1 FROM delivery_fence a WHERE a.conversation=delivery_ready.conversation)
                 AND NOT EXISTS(SELECT 1 FROM reconciliation WHERE request=delivery_ready.id)
                 ORDER BY published,received LIMIT 1""",(now-3600,)).fetchone()
             if mail:
