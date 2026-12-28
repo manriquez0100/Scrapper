@@ -150,7 +150,9 @@ async def recover_one():
     with jobs.transaction(read=True) as db:
         rows=db.execute("""SELECT r.id,r.customer,c.body FROM customer_requests r
             JOIN ad_comments c ON r.conversation='fb-'||c.id AND c.own=0
-            WHERE r.origin='messenger' AND r.state IN ('notified','published')
+            WHERE NOT EXISTS(SELECT 1 FROM public_claims WHERE request=r.id)
+            AND (c.body LIKE '%See Chat%' OR NOT EXISTS(SELECT 1 FROM comment_routes WHERE cid=c.id))
+            AND r.origin='messenger' AND r.state IN ('notified','published')
             AND r.public_url IS NOT NULL ORDER BY (c.body LIKE '%See Chat%') DESC,r.received DESC""").fetchall()
     now=time.monotonic()
     for row in rows:
@@ -246,13 +248,17 @@ async def context(key:str,anchor:str=''):
 def parse_comments(html,limit):
     found={}
     for node in BeautifulSoup(html,'html.parser').select('[role=article] a[href*="comment_id"]'):
-        params=parse_qs(urlparse(node['href']).query)
+        href=urlparse(node['href'])
+        if href.netloc and href.netloc not in ('www.facebook.com','facebook.com','m.facebook.com'): continue
+        params=parse_qs(href.query)
         if params.get('id')!=['100064161546206']: continue
         article=node.find_parent(attrs={'role':'article'})
         parent=params.get('comment_id',[''])[0]
         reply=params.get('reply_comment_id',[''])[0]
         cid=reply or parent
         if not parent.isdigit() or not cid.isdigit() or cid in found: continue
+        article=BeautifulSoup(str(article),'html.parser').select_one('[role=article]')
+        for child in article.select('[role=article]'): child.decompose()
         text=article.get_text(' ',strip=True)
         for a in article.select('a[href]'):
             url=urlparse(a['href'])
@@ -271,17 +277,134 @@ def save_comments(items):
     with jobs.transaction() as db:
         for cid,parent,author,text,own in items:
             db.execute("""INSERT INTO ad_comments VALUES(?,?,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE length(excluded.body)>length(body)""",
+                ON CONFLICT(id) DO UPDATE SET body=excluded.body,observed=excluded.observed
+                WHERE excluded.author=author AND excluded.parent=parent AND excluded.own=own
+                AND (excluded.body!=body AND (excluded.own=0 OR length(excluded.body)>length(body)))""",
                 (cid,parent,author,text,own,time.time()))
             if not own or not parent or cid==parent: continue
+            if not db.execute("SELECT 1 FROM ad_comments WHERE id=? AND own=1 AND parent=? AND author=?",(cid,parent,author)).fetchone(): continue
             for row in db.execute("""SELECT * FROM customer_requests WHERE origin='messenger'
                 AND state IN ('published','notified') AND json_extract(details,'$.event')=
                 ?||':'||conversation||':'||?""",(PAGE_ID,parent)):
                 book=json.loads(row['result'])
+                if row['conversation'].startswith('fb-'):
+                    original=db.execute("SELECT author FROM ad_comments WHERE id=? AND own=0",(parent,)).fetchone()
+                    if (row['conversation']!='fb-'+parent or not original
+                        or jobs.normalized(original[0])!=jobs.normalized(row['customer'])
+                        or row['public_url']!=STORE+str(row['book_id'])+'/'
+                        or not db.execute("SELECT 1 FROM publication_outbox WHERE state='verified' AND book_id=?",(row['book_id'],)).fetchone()):
+                        continue
                 if (row['public_url'] and row['public_url'] in text.split()
                         and jobs.normalized(book['title']) in jobs.normalized(text)
                         and re.findall(r'\$\s*([\d,]+(?:\.\d+)?)',text.replace(',',''))==[str(int(book['price']))] and float(book['price']).is_integer()):
                     link(db,row,cid,text,parent)
+
+
+def permalink(href):
+    parsed=urlparse(href)
+    params=parse_qs(parsed.query)
+    if (parsed.scheme!='https' or parsed.netloc not in ('www.facebook.com','facebook.com','m.facebook.com')
+            or params.get('id')!=['100064161546206'] or 'reply_comment_id' in params
+            or not re.fullmatch(r'/permalink\.php|/story\.php|/[\w.]+/posts/[\w.-]+/?',parsed.path)
+            or not re.fullmatch(r'\d+',params.get('comment_id',[''])[0])
+            or len(params['comment_id'])!=1):
+        return None
+    from urllib.parse import urlencode
+    keys={k:params[k][0] for k in ('id','story_fbid','comment_id') if k in params}
+    return 'https://www.facebook.com'+parsed.path+'?'+urlencode(keys)
+
+
+def public_step(db,key,profiles):
+    row=jobs.get(db,key)
+    if row['state']=='sent':
+        return dict(step='done')
+    info=json.loads(row['details'])
+    cid=row['conversation'].removeprefix('fb-')
+    if (not cid.isdigit() or row['conversation']!='fb-'+cid or row['origin']!='messenger'
+            or row['state'] not in ('published','notified')
+            or info.get('event')!=f'{PAGE_ID}:fb-{cid}:{cid}'
+            or re.findall(r'\bcomment_id\b[\s:=#]*(\d+)\b',info.get('preferences',''))!=[cid]):
+        raise HTTPException(409,'Comprueba el origen de la solicitud pública.')
+    source=db.execute("""SELECT c.*,r.url,r.checked FROM ad_comments c JOIN comment_routes r
+        ON c.id=r.cid WHERE c.id=? AND own=0 AND parent=''""",(cid,)).fetchone()
+    title=jobs.normalized(row['title'])
+    if (not source or not title or not row['customer'] or not permalink(source['url'])
+            or parse_qs(urlparse(source['url']).query)['comment_id']!=[cid]
+            or source['checked']<time.time()-300
+            or jobs.normalized(source['author'])!=jobs.normalized(row['customer'])
+            or title not in jobs.normalized(source['body'])
+            or re.search(r'\b(pago|pague|deposito|transferencia|cancelar|gracias|vendido)\b',jobs.normalized(source['body']))):
+        raise HTTPException(409,'Actualiza y revisa el comentario original.')
+    for p in profiles['clients'].values():
+        chat=p.get('meta') or {}
+        same_name=jobs.normalized(chat.get('name') or '')==jobs.normalized(row['customer'])
+        conflict=(p.get('automation_closed') or chat.get('status') in ('paid','closed','sending','delivery_unknown','uncertain','unknown')
+                  or p.get('lifecycle',{}).get('stage') in ('Pago confirmado en el chat','Pago reportado por verificar','Envío reportado')
+                  or any(title in jobs.normalized(m.get('content') or '') for m in chat.get('messages',[])))
+        if cid in chat.get('comment_ids',[]) or (same_name and conflict):
+            raise HTTPException(409,'Hay contexto privado. Verifica Messenger antes de responder.')
+    if (not row['book_id'] or row['public_url']!=STORE+row['book_id']+'/'
+            or not db.execute("SELECT 1 FROM publication_outbox WHERE state='verified' AND book_id=?",(row['book_id'],)).fetchone()
+            or db.execute("SELECT 1 FROM ad_comments WHERE parent=?",(cid,)).fetchone()
+            or db.execute("SELECT 1 FROM photo_receipts WHERE request=?",(key,)).fetchone()
+            or db.execute("SELECT 1 FROM public_claims WHERE cid=?",(cid,)).fetchone()
+            or db.execute("SELECT 1 FROM customer_requests WHERE state='sent' AND json_extract(details,'$.event') LIKE ?",('%:'+cid,)).fetchone()):
+        raise HTTPException(409,'Comprueba la ficha o la respuesta anterior. No repitas el envío.')
+    text=jobs.quote_text(json.loads(row['result']),row['public_url'],row['published'])
+    db.execute('INSERT INTO public_claims VALUES(?,?,?)',(key,cid,time.time()))
+    db.execute("INSERT OR REPLACE INTO reconciliation VALUES(?,?)",(key,'Respuesta pública reservada. Comprueba el envío antes de continuar.'))
+    return dict(step='quote',channel='facebook',comment_id=cid,comment_url=source['url'],
+                public_url=row['public_url'],text=text)
+
+
+@router.post('/{key}/public-reply')
+async def public_reply(key:str):
+    if not jobs.load_profiles:
+        raise HTTPException(409,'Falta comprobar el historial local.')
+    profiles=await jobs.load_profiles()
+    with jobs.transaction() as db:
+        return public_step(db,key,profiles)
+
+
+def read_direct(driver,url,cid):
+    from selenium.webdriver.support.ui import WebDriverWait
+    driver.get(url)
+    WebDriverWait(driver,12).until(lambda d:d.find_elements('css selector',f'[role=article] a[href*="comment_id={cid}"]'))
+    for anchor in driver.find_elements('css selector',f'[role=article] a[href*="comment_id={cid}"]'):
+        if parse_qs(urlparse(anchor.get_attribute('href')).query).get('comment_id')!=[cid]: continue
+        group=anchor.find_element('xpath','./ancestor::*[@role="article"][1]/../..')
+        for button in group.find_elements('xpath',".//*[@role='button']"):
+            if button.is_displayed() and re.fullmatch(r'Ver (?:[0-9]+ )?respuestas?|View (?:[0-9]+ )?replies',button.text.strip()):
+                button.click()
+                time.sleep(1)
+                break
+        break
+    items=visible_comments(driver,set())
+    relevant=[item for item in items if item[0]==cid or item[1]==cid]
+    if not any(item[0]==cid for item in relevant):
+        raise ValueError('Comentario no visible')
+    save_comments(relevant)
+
+
+@router.post('/{key}/public-reconcile')
+async def public_reconcile(key:str):
+    with jobs.transaction(read=True) as db:
+        row=jobs.get(db,key)
+        if row['state']=='sent':
+            return dict(step='done',message_id=row['proof'])
+        cid=row['conversation'].removeprefix('fb-')
+        route=db.execute('SELECT url FROM comment_routes WHERE cid=?',(cid,)).fetchone()
+    if not reader or not route or not permalink(route[0]) or not cid.isdigit():
+        raise HTTPException(409,'No hay enlace público verificado.')
+    try:
+        await asyncio.wait_for(asyncio.wrap_future(reader.enqueue_read(lambda driver:read_direct(driver,route[0],cid))),45)
+    except Exception as exc:
+        raise HTTPException(409,'No se pudo verificar el hilo. No repitas el envío.') from exc
+    with jobs.transaction(read=True) as db:
+        row=jobs.get(db,key)
+        if row['state']=='sent':
+            return dict(step='done',message_id=row['proof'])
+    return dict(step='review',comment_id=cid,comment_url=route[0])
 
 
 def visible_comments(driver,seen):
@@ -298,7 +421,19 @@ def visible_comments(driver,seen):
         }
         return fragments.join('');
     """,list(seen))
-    return parse_comments(html,10000)
+    items=parse_comments(html,10000)
+    ids={item[0] for item in items if not item[1] and not item[4]}
+    routes=[]
+    if ids:
+        for a in BeautifulSoup(html,'html.parser').select('[role=article] a[href*="comment_id"]'):
+            url=permalink(a['href'])
+            if not url: continue
+            cid=parse_qs(urlparse(url).query)['comment_id'][0]
+            if cid in ids: routes.append((cid,url,time.time()))
+    if routes:
+        with jobs.transaction() as db:
+            db.executemany('INSERT OR REPLACE INTO comment_routes VALUES(?,?,?)',routes)
+    return items
 
 
 def scan_comments(driver,limit):

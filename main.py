@@ -1088,7 +1088,10 @@ sales_router = SalesRouter(llm_provider, {
     "patricksrarebooks": search_patricks,
     "porrua": search_porrua,
 }, partial(persist_catalog_books, queue_index=True), generate_catalog_images, get_pricing_config, extract_query_fallback, learned_business_context,
-   catalog_lookup=catalog_matches, source_enabled=catalog_jobs.enabled)
+   catalog_lookup=catalog_matches, source_enabled=catalog_jobs.enabled, fast_quotes=True)
+
+
+arepo_requests.local_router=sales_router
 
 
 async def generate_meta_draft(name, messages, latest, report=None):

@@ -22,6 +22,25 @@ class Pilot(unittest.TestCase):
         self.key=self.c.post(self.path,json=self.body).json()['id']
         self.url=self.path+'/'+self.key
 
+    def test_queue_idempotent(self):
+        import os,asyncio
+        from unittest.mock import AsyncMock
+        async def run():
+            stop=asyncio.Event()
+            async def lookup(criteria):
+                self.assertEqual(criteria['query'],'Un libro')
+                stop.set()
+                return {'books':[{'title':'Un libro'}]}
+            with patch.object(a,'local_router') as router, patch.dict(os.environ,AREPO_PILOT='1'):
+                router.find_quote=AsyncMock(side_effect=lookup)
+                self.c.post(self.url+'/claim')
+                for _ in range(2):
+                    self.assertEqual(self.c.post(self.url+'/local-quote').json()['state'],'queued')
+                await asyncio.wait_for(a.quote_worker(stop),3)
+                self.assertEqual(self.c.post(self.url+'/local-quote').json()['state'],'candidate')
+                router.find_quote.assert_awaited_once()
+        asyncio.run(run())
+
     def test_duplicates(self):
         self.assertEqual(self.c.post(self.path,json=self.body).json()['id'],self.key)
         self.assertEqual(self.c.post(self.url+'/claim').status_code,200)
@@ -147,6 +166,45 @@ class Pilot(unittest.TestCase):
                 details=json_set(details,'$.event',?,'$.conversation','fb-123') WHERE id=?""",(event,key))
             db.execute("UPDATE events SET event=? WHERE request=?",(event,key))
         return url,chat,profiles,event
+
+    def test_delivery_priority_and_metric(self):
+        import arepo_publisher as publisher
+        import arepo_service as service
+        url,chat,profiles,event=self.synthetic_comment()
+        key=url.split('/')[-1]
+        with a.transaction() as db:
+            db.execute("UPDATE customer_requests SET state='published',error='' WHERE id=?",(key,))
+            db.execute("INSERT INTO publication_outbox(book_id,payload) VALUES('waiting','{}')")
+            db.execute("UPDATE customer_requests SET state='pending_publication',book_id='waiting',found=? WHERE id=?",(a.time.time(),self.key))
+        with patch.object(publisher,'send_trigger',return_value=True) as send, patch.object(publisher,'publish') as publish:
+            publisher.tick('delivery')
+            send.assert_called_once()
+            publish.assert_not_called()
+        self.assertEqual(service.status()['delivered_last_hour'],0)
+        self.assertEqual(self.c.get(url).json()['state'],'notified')
+
+    def test_public_delivery_without_messenger(self):
+        import arepo_evidence as e
+        url,chat,profiles,event=self.synthetic_comment()
+        key=url.split('/')[-1]
+        route='https://www.facebook.com/permalink.php?story_fbid=112&id=100064161546206&comment_id=123'
+        self.assertIsNone(e.permalink(route.replace('www.facebook.com','example.org')))
+        with a.transaction() as db:
+            db.execute("INSERT INTO comment_routes VALUES('123',?,?)",(route,a.time.time()))
+            with self.assertRaises(a.HTTPException):
+                e.public_step(db,key,profiles)
+            step=e.public_step(db,key,dict(clients={}))
+            self.assertEqual(step['channel'],'facebook')
+            with self.assertRaises(a.HTTPException):
+                e.public_step(db,key,dict(clients={}))
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        e.save_comments([('344','123','Los libros de la buena memoria',step['text'].replace('$400','$399'),1)])
+        self.assertNotEqual(self.c.get(url).json()['state'],'sent')
+        item=('345','123','Los libros de la buena memoria',step['text'],1)
+        e.save_comments([item])
+        e.save_comments([item])
+        self.assertEqual(self.c.get(url).json()['proof'],'345')
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
 
     def test_recover_synthetic(self):
         url,chat,profiles,event=self.synthetic_comment()

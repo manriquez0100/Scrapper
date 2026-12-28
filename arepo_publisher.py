@@ -43,21 +43,24 @@ def record_sent(db):
     db.execute('INSERT OR REPLACE INTO pilot_activity VALUES(1,?)', (time.time(),))
 
 
-def tick():
+def tick(lane=None):
     now = time.time()
     with transaction() as db:
-        db.execute("""UPDATE publication_outbox SET state='verify',retry=0
+        if lane!='delivery':
+            db.execute("""UPDATE publication_outbox SET state='verify',retry=0
             WHERE state='verified' AND EXISTS (SELECT 1 FROM customer_requests r
             WHERE r.book_id=publication_outbox.book_id AND r.state='pending_publication')""")
-        row = db.execute("""SELECT p.*,max(r.found) checked FROM publication_outbox p
+        row = None if lane=='delivery' else db.execute("""SELECT p.*,max(r.found) checked FROM publication_outbox p
             JOIN customer_requests r ON p.book_id=r.book_id WHERE r.state='pending_publication' AND p.state IN ('pending','verify')
             AND p.retry<=? GROUP BY p.book_id ORDER BY p.retry LIMIT 1""",(now,)).fetchone()
         if row:
             bid = row['book_id']
             db.execute('UPDATE publication_outbox SET retry=?,attempts=attempts+1 WHERE book_id=?',(now+300,bid))
+        elif lane=='publication':
+            return
         else:
-            mail = db.execute("""SELECT id,book_id,public_url,conversation,result FROM customer_requests
-                WHERE state='published' AND origin='messenger' AND error='' LIMIT 1""").fetchone()
+            mail = db.execute("""SELECT id,book_id,public_url,conversation,result FROM delivery_ready
+                WHERE state='published' AND error='' ORDER BY published,received LIMIT 1""").fetchone()
             if mail:
                 db.execute("UPDATE customer_requests SET error='Verificar entrega de correo' WHERE id=?",(mail['id'],))
     if not row and not mail:

@@ -26,7 +26,7 @@ def transaction(*, read=False):
         if db.execute('PRAGMA journal_mode').fetchone()[0]!='wal':
             db.execute('PRAGMA journal_mode=WAL')
         with db:
-            if db.execute('PRAGMA user_version').fetchone()[0]>=4:
+            if db.execute('PRAGMA user_version').fetchone()[0]>=6:
                 if read:
                     db.execute('PRAGMA query_only=ON')
                 db.execute('BEGIN' if read else 'BEGIN IMMEDIATE')
@@ -58,7 +58,16 @@ def transaction(*, read=False):
                 message TEXT NOT NULL, parent TEXT, channel TEXT NOT NULL, evidence TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS ad_comments(id TEXT PRIMARY KEY,parent TEXT,
                 author TEXT,body TEXT,own INTEGER,observed REAL)""")
-            db.execute('PRAGMA user_version=4')
+            db.execute('CREATE INDEX IF NOT EXISTS requests_queue ON customer_requests(state,received)')
+            db.execute('CREATE INDEX IF NOT EXISTS comment_thread ON ad_comments(parent,own)')
+            db.execute('CREATE TABLE IF NOT EXISTS comment_routes(cid TEXT PRIMARY KEY,url TEXT,checked REAL)')
+            db.execute('CREATE TABLE IF NOT EXISTS public_claims(request TEXT PRIMARY KEY,cid TEXT,created REAL)')
+            # Live queues share the transaction that changes request state.
+            db.execute("CREATE VIEW IF NOT EXISTS search_ready AS SELECT * FROM customer_requests WHERE state='received'")
+            db.execute("CREATE VIEW IF NOT EXISTS delivery_ready AS SELECT * FROM customer_requests WHERE state IN ('published','notified') AND origin='messenger' AND public_url IS NOT NULL")
+            db.execute("""CREATE TABLE IF NOT EXISTS local_quotes(request TEXT PRIMARY KEY,
+                criteria TEXT,created REAL,state TEXT DEFAULT 'queued',result TEXT DEFAULT '{}',checked REAL)""")
+            db.execute('PRAGMA user_version=6')
             yield db
     finally:
         db.close()
@@ -208,6 +217,8 @@ def board():
             found,published,responded,public_url,
             json_extract(details,'$.preferences') AS inquiry,
             json_extract(details,'$.event') AS source_event,
+            (SELECT url FROM comment_routes WHERE cid=substr(r.conversation,4) AND r.conversation LIKE 'fb-%') AS comment_url,
+            (SELECT state FROM local_quotes WHERE request=r.id) AS local_status,
             (SELECT a.id FROM ad_comments a WHERE a.own=1 AND a.parent!=''
                 AND json_extract(r.details,'$.event') LIKE '%:'||a.parent
                 AND instr(a.body,r.public_url)>0 LIMIT 1) AS public_reply,
@@ -248,6 +259,63 @@ def triage(key:str,body:dict):
             raise HTTPException(409,'Ya está en atención')
         db.execute("UPDATE customer_requests SET state='review',error=? WHERE id=?",(reason,key))
         return get(db,key)
+
+
+# Claiming a search does not publish a book. AREPO verifies the candidate first.
+local_router=None
+
+
+@router.post('/{key}/local-quote')
+def local_quote(key:str):
+    with transaction() as db:
+        row=get(db,key)
+        if row['state']!='searching' or not local_router:
+            raise HTTPException(409,'Revisa el estado de atención y el buscador local.')
+        details=json.loads(row['details'])
+        query=(row['title'] or details.get('isbn') or details.get('author') or '').strip()
+        if not query:
+            raise HTTPException(422,'Primero identifica título, autor o ISBN.')
+        data=dict(query=query,author=details.get('author',''),edition=details.get('edition',''),
+                  language=details.get('language',''),isbn=details.get('isbn',''),
+                  target='title' if row['title'] or details.get('isbn') else 'author')
+        db.execute("INSERT OR IGNORE INTO local_quotes(request,criteria,created) VALUES(?,?,?)",
+                   (key,json.dumps(data),time.time()))
+        queued=db.execute('SELECT * FROM local_quotes WHERE request=?',(key,)).fetchone()
+        return dict(state=queued['state'],result=json.loads(queued['result']),checked=queued['checked'])
+
+
+async def quote_worker(stop):
+    import asyncio,os,logging
+    while not stop.is_set():
+        job=None
+        try:
+            if local_router and os.getenv('AREPO_PILOT')=='1':
+                with transaction() as db:
+                    job=db.execute("""SELECT q.* FROM local_quotes q JOIN customer_requests r ON r.id=q.request
+                       WHERE r.state='searching' AND q.state='queued'
+                       AND NOT EXISTS(SELECT 1 FROM local_quotes x WHERE x.state='running' AND x.criteria=q.criteria)
+                       ORDER BY q.created LIMIT 1""").fetchone()
+                    if job:
+                        db.execute("UPDATE local_quotes SET state='running' WHERE request=?",(job['request'],))
+            if job:
+                result=await local_router.find_quote(json.loads(job['criteria']))
+                payload=json.dumps(result,default=str)
+                with transaction() as db:
+                    db.execute("""UPDATE local_quotes SET state=?,result=?,checked=?
+                               WHERE criteria=? AND state IN ('running','queued')
+                               AND request IN (SELECT id FROM customer_requests WHERE state='searching')""",
+                               ('candidate' if result['books'] else 'review',payload,time.time(),job['criteria']))
+                    db.execute("UPDATE local_quotes SET state='obsolete' WHERE request=? AND state='running'",(job['request'],))
+                continue
+        except Exception:
+            logging.exception('Error en búsqueda local AREPO')
+            if job:
+                with transaction() as db:
+                    db.execute("UPDATE local_quotes SET state='review',checked=? WHERE request=?",(time.time(),job['request']))
+        try:
+            await asyncio.wait_for(stop.wait(),timeout=2)
+        except asyncio.TimeoutError:
+            pass
 
 
 @router.post('/{key}/claim')
@@ -460,6 +528,8 @@ def recover_comment(row,profiles):
         raise HTTPException(409,'Hay un envío pendiente de confirmación.')
     with transaction() as db:
         current=get(db,row['id'])
+        if db.execute('SELECT 1 FROM public_claims WHERE request=?',(row['id'],)).fetchone():
+            raise HTTPException(409,'Envío público pendiente de comprobar.')
         if current['conversation']!=synthetic or current['state'] not in ('published','notified'):
             raise HTTPException(409,'La solicitud cambió. Vuelve a consultar.')
         if db.execute('SELECT 1 FROM photo_receipts WHERE request=?',(row['id'],)).fetchone():
@@ -625,6 +695,13 @@ def reconcile_profiles(profiles):
             reconcile_messages(row['id'],*conversation(row,profiles))
         except HTTPException as error:
             with transaction() as db:
+                current=get(db,row['id'])
+                if current['state']=='sent': continue
+                if current['conversation'].startswith('fb-') and db.execute(
+                    "SELECT 1 FROM comment_routes WHERE cid=?",(current['conversation'][3:],)).fetchone():
+                    # A missing private thread is not a public delivery failure.
+                    db.execute("DELETE FROM reconciliation WHERE request=? AND reason LIKE 'Sin vínculo único%'",(row['id'],))
+                    continue
                 db.execute("""INSERT INTO reconciliation VALUES(?,?) ON CONFLICT(request)
                   DO UPDATE SET reason=excluded.reason WHERE reason!=excluded.reason""",(row['id'],error.detail))
 

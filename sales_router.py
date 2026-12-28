@@ -95,6 +95,12 @@ def price_value(book):
 
 
 def relevance(book, request):
+    if request.get('isbn'):
+        code=lambda s:re.sub('[^0-9X]','',str(s).upper())
+        wanted=code(request['isbn'])
+        if len(wanted) not in (10,13) or code(book.get('isbn',''))!=wanted:
+            return 0
+        return 2
     if request.get('target') == 'author':
         author = normalized(book.get('author', ''))
         wanted_author = normalized(request.get('author') or request.get('query', ''))
@@ -183,7 +189,7 @@ def catalog_matches(request):
             price = float(promotional_price(b))
         except (ValueError, TypeError, ArithmeticError):
             price = 0
-        books.append({k: b.get(k) for k in ('title','author','source','url','editorial','format',
+        books.append({k: b.get(k) for k in ('title','author','source','url','editorial','format','isbn','edition',
                                             'condition','currency','availability','stock')})
         if not isinstance(b.get('stock'), (int, float)) or b['stock'] <= 0:
             books[-1]['availability'] = False
@@ -194,10 +200,14 @@ def catalog_matches(request):
 
 
 class SalesRouter:
-    def __init__(self, llm, sources, persist, catalog, pricing, fallback, insights=None, catalog_lookup=None, source_enabled=None):
+    def __init__(self, llm, sources, persist, catalog, pricing, fallback, insights=None, catalog_lookup=None, source_enabled=None, fast_quotes=False):
         self.llm, self.sources, self.persist, self.catalog = llm, sources, persist, catalog
         self.pricing, self.fallback = pricing, fallback
-        self.browser_slots = asyncio.Semaphore(2)
+        self.fast_quotes=fast_quotes
+        self.inflight={}
+        self.book_slots=asyncio.Semaphore(3)
+        self.provider_slots={name:asyncio.Semaphore(1) for name in sources}
+        self.browser_slots = asyncio.Semaphore(3 if fast_quotes else 2)
         self.model = os.getenv('LM_STUDIO_ROUTER_MODEL', 'google/gemma-4-e4b')
         self.insights = insights or (lambda: '')
         self.catalog_lookup = catalog_lookup
@@ -334,12 +344,20 @@ class SalesRouter:
             if request.get('intent') == 'clarify' and re.search(r'\b(?:libro|foto|portada|imagen)\b', normalized(latest)):
                 return f'Hola, {name}. ¿Me comparte el título, el autor o el ISBN por escrito para buscar el ejemplar correcto?', [], []
             return f'Hola, {name}. ¿Qué título o autor desea que busquemos?', [], []
+        return await self._quote(request,report,name)
+
+    async def find_quote(self,request):
+        async def noop(**updates):
+            pass
+        return await self._quote(request,noop,None)
+
+    async def _quote(self,request,report,name):
         query = ' '.join(p for p in (request['query'], request['language']) if p)
         await report(stage='searching', query=query, message='Buscando opciones en las librerías')
         margin = (await self.pricing())['ganancia_envio']
         source_status, all_books = {}, []
         async def search(source, searcher):
-            async with self.browser_slots:
+            async with self.provider_slots[source], self.browser_slots:
                 if not self.source_enabled(source):
                     return
                 source_status[source] = {'status': 'running', 'count': 0}
@@ -381,9 +399,47 @@ class SalesRouter:
             finally:
                 await report(sources=dict(source_status))
 
-        # Consult the store together with the first pair, including BuscaLibre.
-        # A live stock or shipping contradiction always supersedes a saved offer.
-        catalog, *_ = await asyncio.gather(check_catalog(), *(search(*pair) for pair in ordered[:2]))
+        async def first_verified():
+            async with self.book_slots:
+                candidates=await check_catalog()
+                def verified(items):
+                    return [b for b in select_books(items,request)
+                            if all(not request.get(k) or normalized(str(b.get(k) or ''))==normalized(request[k])
+                                   for k in ('edition',))
+                            and re.search(r'[0-9]|hoy|mañana',str(b.get('delivery_estimate') or '').lower())
+                            and not re.search('no disponible|por confirmar',str(b.get('delivery_estimate')).lower()) and (b.get('edition') or b.get('editorial') or b.get('isbn'))][:1]
+                winner=verified(candidates)
+                if winner:
+                    return winner,source_status
+                remaining=list(ordered)
+                while remaining:
+                    # Prefer a free provider to waiting behind a slow browser.
+                    index=next((i for i,(source,_) in enumerate(remaining)
+                                if not self.provider_slots[source].locked()),0)
+                    await search(*remaining.pop(index))
+                    winner=verified(all_books)
+                    if winner:
+                        return winner,source_status
+                if candidates or all_books:
+                    source_status['review']=dict(error='Plazo o edición pendiente',count=0,rejected={})
+                return [],source_status
+
+        if self.fast_quotes:
+            signature=tuple(normalized(str(request.get(k) or '')) for k in
+                            ('isbn','query','author','edition','language','target'))
+            task=self.inflight.get(signature)
+            if task is None:
+                task=asyncio.create_task(first_verified())
+                self.inflight[signature]=task
+                task.add_done_callback(lambda _:self.inflight.pop(signature,None))
+            selected,summary=await asyncio.shield(task)
+            source_status=dict(summary)
+            await report(sources=source_status)
+            all_books=list(selected)
+            catalog=[]
+            ordered=[]
+        else:
+            catalog, *_ = await asyncio.gather(check_catalog(), *(search(*pair) for pair in ordered[:2]))
         def combined():
             blocked = {urlsplit(b['url'])._replace(query='', fragment='').geturl() for b in all_books
                        if b.get('url') and (b.get('availability') is False or str(b.get('stock')) == '0'
@@ -395,6 +451,8 @@ class SalesRouter:
             await asyncio.gather(*(search(*pair) for pair in ordered[index:index + 2]))
         all_books = combined()
         chosen = select_books(all_books, request)
+        if name is None:
+            return dict(books=chosen,sources=source_status)
         await report(stage='drafting', count=len(chosen), message=f'Preparando {len(chosen)} opciones verificadas')
         if not chosen:
             if any(s['error'] or s['count'] > s['rejected'].get('title_or_author', 0) for s in source_status.values()):

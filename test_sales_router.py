@@ -132,6 +132,44 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         request = await router.interpret([{'role': 'user', 'content': message}], message)
         self.assertEqual(request['action'], 'search')
 
+    async def test_max_parallel_books(self):
+        active=set()
+        peak=0
+        async def lookup(provider,query,**kwargs):
+            nonlocal peak
+            self.assertNotIn(provider,active)
+            active.add(provider)
+            peak=max(peak,len(active))
+            await asyncio.sleep(.06)
+            active.remove(provider)
+            return {'results':[book(1,title=query,edition='Primera',delivery_estimate='5 dias')]}
+        from functools import partial
+        sources={k:partial(lookup,k) for k in ('buscalibre','amazon','gandhi','porrua')}
+        router=SalesRouter(Mock(),sources,Mock(),Mock(),AsyncMock(return_value={'ganancia_envio':200}),str,fast_quotes=True)
+        replies=await asyncio.gather(*(router.find_quote(dict(query='Libro especial '+word,author='',language='',target='title'))
+                                       for word in ('uno','dos','tres','cuatro','cinco','seis')))
+        self.assertEqual(peak,3)
+        self.assertTrue(all(r['books'] for r in replies))
+
+    async def test_shared_first_verified(self):
+        item=book(1,edition='Primera',delivery_estimate='5 dias')
+        async def source(*args,**kwargs):
+            await asyncio.sleep(.05)
+            return dict(results=[item])
+        first=AsyncMock(side_effect=source)
+        slow=AsyncMock()
+        router=SalesRouter(Mock(),{'buscalibre':first,'amazon':slow},Mock(),Mock(return_value=[]),
+            AsyncMock(return_value={'ganancia_envio':200}),str,catalog_lookup=lambda req:[],fast_quotes=True)
+        router.interpret=AsyncMock(return_value=dict(action='search',query=TITLE,language='',author='',target='title'))
+        async def run():
+            return await router.run('Test',[],TITLE,AsyncMock())
+        replies=await asyncio.gather(run(),run())
+        self.assertTrue(all(len(r[2])==1 for r in replies))
+        router.catalog_lookup=lambda req:[dict(item,catalog_id='abc')]
+        self.assertEqual(len((await run())[2]),1)
+        first.assert_awaited_once()
+        slow.assert_not_awaited()
+
     async def test_four_sources_partial_failure_and_factual_three_book_reply(self):
         llm = Mock(generate=AsyncMock(side_effect=[f'{{"action":"search","query":"{TITLE}"}}', 'Hola, Fili. Estas son las opciones que encontramos:']))
         sources = {name: AsyncMock(return_value={'results': [book(i)]}) for i, name in enumerate(['buscalibre', 'mercadolibre', 'abebooks', 'amazon'], 1)}

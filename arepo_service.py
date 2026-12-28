@@ -37,8 +37,24 @@ def status():
             FROM customer_requests r LEFT JOIN deep_mail m ON m.id=r.id
             WHERE r.state='received'""").fetchone()
         last = db.execute('SELECT max(sent) FROM pilot_activity').fetchone()[0]
+        stats=dict(db.execute("""SELECT
+          (SELECT count(*) FROM search_ready) search_waiting,
+          (SELECT count(*) FROM customer_requests r LEFT JOIN local_quotes q ON r.id=q.request
+           WHERE r.state='searching' AND q.request IS NULL) claimed_only,
+          (SELECT count(*) FROM local_quotes q JOIN customer_requests r ON q.request=r.id
+           WHERE r.state='searching' AND q.state='queued') local_waiting,
+          (SELECT count(DISTINCT criteria) FROM local_quotes q JOIN customer_requests r ON q.request=r.id
+           WHERE r.state='searching' AND q.state='running') local_running,
+          (SELECT count(*) FROM local_quotes q JOIN customer_requests r ON q.request=r.id
+           WHERE r.state='searching' AND q.state='candidate') candidates_ready,
+          (SELECT count(*) FROM delivery_ready) delivery_waiting,
+          (SELECT count(*) FROM publication_outbox WHERE state IN ('pending','verify')) publishing,
+          count(*) delivered_last_hour
+          FROM customer_requests r WHERE origin='messenger' AND state='sent'
+          AND responded>=strftime('%s','now')-3600 AND (proof IS NOT NULL OR EXISTS
+          (SELECT 1 FROM delivery_links d WHERE d.request=r.id))""").fetchone())
     enabled = os.getenv('AREPO_PILOT') == '1'
-    return dict(plan=plan(), enabled=enabled, running=running and enabled, busy=busy,
+    return dict(**stats,plan=plan(), enabled=enabled, running=running and enabled, busy=busy,
                 smtp=configured(), pending=pending, waiting=waiting, errors=errors,
                 last=last, failure=failure)
 
@@ -71,6 +87,21 @@ async def run(stop):
     global running, busy, failure
     next_sync = 0
     recovery = None
+    async def deliveries():
+        while not stop.is_set():
+            if os.getenv('AREPO_PILOT')=='1':
+                try:
+                    await asyncio.to_thread(arepo_publisher.tick,'delivery')
+                except Exception:
+                    logging.exception('Error al notificar cotización')
+            try:
+                await asyncio.wait_for(stop.wait(),timeout=2)
+            except asyncio.TimeoutError:
+                pass
+    with arepo_requests.transaction() as db:
+        db.execute("UPDATE local_quotes SET state='queued' WHERE state='running'")
+    workers=[asyncio.create_task(arepo_requests.quote_worker(stop)) for _ in range(3)]
+    delivery=asyncio.create_task(deliveries())
     running = True
     try:
         while not stop.is_set():
@@ -91,7 +122,7 @@ async def run(stop):
                                 await asyncio.to_thread(arepo_requests.reconcile_profiles, profiles)
                             except Exception:
                                 logging.exception('Error al conciliar las solicitudes con Meta')
-                    await asyncio.to_thread(arepo_publisher.tick)
+                    await asyncio.to_thread(arepo_publisher.tick,'publication')
                     failure = ''
                 except Exception as exc:
                     failure = type(exc).__name__
@@ -103,6 +134,9 @@ async def run(stop):
             except asyncio.TimeoutError:
                 pass
     finally:
+        for task in [delivery,*workers]:
+            task.cancel()
+        await asyncio.gather(delivery,*workers,return_exceptions=True)
         if recovery:
             recovery.cancel()
             await asyncio.gather(recovery,return_exceptions=True)
