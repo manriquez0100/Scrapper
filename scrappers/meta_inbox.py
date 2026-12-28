@@ -153,7 +153,17 @@ def parse_conversation(html, url, allow_empty=False, expected_name=None):
         raise ValueError("Meta todavía no mostró mensajes legibles en este chat.")
     if any(m["role"] == "unknown" for m in messages):
         raise ValueError("Meta no identificó quién escribió un mensaje. Revisa este chat antes de responder.")
+    references=set()
+    for link in region.select('a[href*="comment_id"]'):
+        target=urlsplit(link['href'])
+        params=parse_qs(target.query)
+        if (target.hostname in ('facebook.com','www.facebook.com','m.facebook.com')
+                and link.get_text(' ',strip=True).casefold() in ('ver comentario','view comment','see comment')
+                and not link.find_parent(attrs={'data-message-id':True})
+                and params.get('id')==['100064161546206']):
+            references.update(i for i in params.get('comment_id',[]) if i.isdigit())
     return {"thread_id": thread_id, "page_id": PAGE_ID, "name": name,
+            **({'comment_ids':sorted(references)} if references else {}),
             "profile_url": profile_link.get("href", "") if profile_link else "",
             "url": url, "messages": messages}
 
@@ -239,10 +249,13 @@ class MetaInboxReader:
         self.folder_positions = {}
         self.history_checkpoints = {}
         self.poll_seconds = max(30, min(300, int(os.getenv('META_MONITOR_POLL_SECONDS', '60'))))
+        self.archive_cursor = 0
+        self.recent_window = 100
         self.recent_limit = max(1, min(30, int(os.getenv('META_MONITOR_RECENT_THREADS', '12'))))
         self.backlog_limit = max(0, min(20, int(os.getenv('META_MONITOR_BACKLOG_THREADS', '3'))))
         self.backlog_offset = 0
         self.recent_baselined = False
+        self.window_offset = 0
         self.recent_deadline = 0
         self.history_monitor = None
         self.live_new_ids = set()
@@ -261,17 +274,20 @@ class MetaInboxReader:
         examined = 0
         seen_surfaces = set()
         skipped = {'empty_name': 0, 'click_failed': 0, 'excluded': 0}
-        for _ in range(5):
+        offset = self.window_offset
+        for _ in range(self.recent_window + 1):
             position = self.list_position(driver)
             rows = self.list_rows(driver)
             for surface, name, row_url, ordinal in rows:
-                if self.stop_event.is_set() or len(found) >= self.recent_limit:
+                if self.stop_event.is_set() or len(found) >= self.recent_limit or examined >= self.recent_window:
                     break
                 row_key = (surface, name.strip())
                 if row_key in seen_surfaces:
                     continue
                 seen_surfaces.add(row_key)
                 examined += 1
+                if examined <= offset:
+                    continue
                 self.process_commands(driver)
                 if not name.strip():
                     skipped['empty_name'] += 1
@@ -347,13 +363,16 @@ class MetaInboxReader:
                     callback({'thread_id': identifier, 'page_id': PAGE_ID, 'name': name.strip(),
                               'profile_url': '', 'url': url, 'messages': [], 'discovered_only': True,
                               'source_folder': 'Principal'})
-            if self.stop_event.is_set() or len(found) >= self.recent_limit:
+            if self.stop_event.is_set() or len(found) >= self.recent_limit or examined >= self.recent_window:
                 break
             self.list_position(driver, position['top'])
             next_position = self.list_position(driver, position['top'] + max(180, position['height'] * .8))
             if next_position['top'] <= position['top'] + 1:
                 break
             self.stop_event.wait(.3)
+        self.window_offset = examined if examined < self.recent_window and len(found) >= self.recent_limit else 0
+        if offset and not found:
+            return self.scan_recent(driver,callback) if not self.stop_event.is_set() else []
         known_ids = {validate_url(url) for url in self.get_urls()}
         if any(validate_url(url) not in known_ids for url in found):
             self.update_urls(self.get_urls() + found)
@@ -736,6 +755,14 @@ class MetaInboxReader:
         with self._urls_lock:
             return list(self._urls)
 
+    def enqueue_read(self, read):
+        if not self.thread or not self.thread.is_alive() or self.stop_event.is_set():
+            raise RuntimeError('Escáner inactivo')
+        future=Future()
+        self.commands.put((future,read))
+        self.wake_event.set()
+        return future
+
     def enqueue_send(self, url, text, expected_customer_id, expected_name):
         validate_url(url)
         if not self.thread or not self.thread.is_alive() or self.stop_event.is_set():
@@ -844,8 +871,11 @@ class MetaInboxReader:
         self.state.update(status='scanning_recent', watch_interval_seconds=self.poll_seconds,
                           last_recent_attempt_at=time.time())
         try:
+            backfill = self.window_offset > 0
             delivered_inline = set()
             def ingest_visible(snapshot):
+                if backfill and snapshot.get('recent_inbox'):
+                    snapshot['window_backfill']=True
                 callback(snapshot)
                 if snapshot.get('recent_inbox'):
                     identifier = snapshot['thread_id']
@@ -875,6 +905,7 @@ class MetaInboxReader:
                     snapshot['recent_inbox'] = True
                     if identifier in self.live_new_ids:
                         snapshot['live_new_thread'] = True
+                    if backfill: snapshot['window_backfill']=True
                     callback(snapshot)
                     delivered += 1
                     self.live_new_ids.discard(identifier)
@@ -928,7 +959,18 @@ class MetaInboxReader:
             try:
                 if future.set_running_or_notify_cancel():
                     try:
-                        future.set_result(self.send_approved_text(driver, *arguments))
+                        if len(arguments)==1 and callable(arguments[0]):
+                            # A receipt check runs on the driver thread in its own read-only tab.
+                            original=driver.current_window_handle
+                            driver.switch_to.new_window('tab')
+                            try:
+                                value=arguments[0](driver)
+                            finally:
+                                driver.close()
+                                driver.switch_to.window(original)
+                            future.set_result(value)
+                        else:
+                            future.set_result(self.send_approved_text(driver, *arguments))
                     except Exception as error:
                         future.set_exception(error)
             finally:
@@ -940,6 +982,7 @@ class MetaInboxReader:
         self.update_urls(urls)
         self.stop_event.clear()
         self.recent_baselined = False
+        self.window_offset = 0
         self.live_new_ids.clear()
         self.state = {"started_at":time.time(), "status": "starting", "error": "", "imported": 0, "conversation_errors": {}}
         self.thread = threading.Thread(target=self.run, args=(callback,), daemon=True)
@@ -1026,6 +1069,18 @@ class MetaInboxReader:
                 errors = {}
                 self.history_monitor = None
                 recent = self.monitor_recent(driver, callback, errors) if self.auto_discover else []
+                if self.auto_discover and not self.stop_event.is_set() and getattr(self,'comment_scan',None):
+                    try:
+                        original=driver.current_window_handle
+                        driver.switch_to.new_window('tab')
+                        try:
+                            count=self.comment_scan(driver,self.recent_window)
+                            self.state.update(comment_count=count,comment_checked=time.time(),comment_error='')
+                        finally:
+                            driver.close()
+                            driver.switch_to.window(original)
+                    except Exception as exc:
+                        self.state['comment_error']=type(exc).__name__
                 if self.auto_discover:
                     failed_cycles=failed_cycles+1 if self.state.get('recent_scan_error') else 0
                     if failed_cycles>=3:
@@ -1048,6 +1103,14 @@ class MetaInboxReader:
                     priority.append(self.priority_history.get_nowait())
                 if full_scan:
                     batch = self.get_urls()
+                elif self.auto_discover:
+                    # Rotate over the saved inbox separately, never promote old reads to live sends.
+                    saved=self.get_urls()
+                    offset=self.archive_cursor % max(1,len(saved))
+                    batch=saved[offset:offset+self.recent_limit]
+                    self.archive_cursor=(offset+len(batch)) % max(1,len(saved))
+                    self.state.update(archive_cursor=self.archive_cursor,archive_total=len(saved))
+                    if batch: self.history_monitor=(callback,errors)
                 else:
                     batch, self.backlog_offset = watch_batch(self.get_urls(), recent, self.backlog_offset,
                                                                self.backlog_limit)
@@ -1077,6 +1140,8 @@ class MetaInboxReader:
                         if snapshot is None:
                             break
                         if url in self.get_urls():
+                            if self.auto_discover and identifier not in recent_ids and identifier not in self.attention_ids:
+                                snapshot['historical_import']=True
                             if identifier in recent_ids or identifier in self.attention_ids:
                                 snapshot['recent_inbox'] = True
                             if identifier in self.live_new_ids:

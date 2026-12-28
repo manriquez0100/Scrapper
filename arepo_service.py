@@ -70,6 +70,7 @@ def configure(key, body):
 async def run(stop):
     global running, busy, failure
     next_sync = 0
+    recovery = None
     running = True
     try:
         while not stop.is_set():
@@ -79,6 +80,11 @@ async def run(stop):
                     now=asyncio.get_running_loop().time()
                     if now>=next_sync and arepo_requests.load_profiles:
                         next_sync=now+60
+                        if recovery is None or recovery.done():
+                            import arepo_evidence
+                            if recovery and not recovery.cancelled() and recovery.exception():
+                                logging.warning('Recuperación de comentarios pendiente: %s',type(recovery.exception()).__name__)
+                            recovery=asyncio.create_task(arepo_evidence.recover_one())
                         if await asyncio.to_thread(arepo_requests.pending_threads):
                             try:
                                 profiles=await arepo_requests.load_profiles()
@@ -97,4 +103,7 @@ async def run(stop):
             except asyncio.TimeoutError:
                 pass
     finally:
+        if recovery:
+            recovery.cancel()
+            await asyncio.gather(recovery,return_exceptions=True)
         running = False

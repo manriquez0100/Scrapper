@@ -9,6 +9,17 @@ def html(ids):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_recent_limit_rotates_and_wraps(self):
+        reader=MetaInboxReader()
+        reader.recent_limit=2
+        reader.recent_window=3
+        reader.list_position=Mock(return_value={'top':0,'height':100})
+        urls=[DEFAULT_URL.replace('100017556138096',str(100017556138100+i)) for i in range(5)]
+        reader.list_rows=Mock(return_value=[('row',str(i),url,i) for i,url in enumerate(urls)])
+        with patch('scrappers.meta_inbox.WebDriverWait'):
+            for expected in (urls[:2],urls[2:3],urls[:2]):
+                self.assertEqual(reader.scan_recent(Mock(),Mock()),expected)
+
     def test_recent_selection_reuses_verified_page_and_reopens_ambiguous_one(self):
         for inline in (True,False):
             reader = MetaInboxReader()

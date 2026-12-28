@@ -213,6 +213,19 @@ class MetaWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(profile['meta']['draft_kind'], 'welcome')
         reader.enqueue_send.assert_not_called()
 
+    async def test_edit_queued_without_automatic_delivery(self):
+        thread=self.snapshot['thread_id']
+        self.data['clients']['sample']={'meta':dict(self.snapshot,status='queued',fingerprint='abc')}
+        app=FastAPI()
+        app.include_router(self.router)
+        with TestClient(app) as client:
+            url='/facebook/meta/draft/'+thread
+            self.assertEqual(client.put(url,json={'fingerprint':'old','response':'Texto'}).status_code,409)
+            self.assertEqual(client.put(url,json={'fingerprint':'abc','response':'Texto'}).status_code,200)
+            state=self.data['clients']['sample']['meta']
+            self.assertEqual(state['status'],'reviewed')
+            self.assertFalse(state['auto_send_eligible'])
+
     async def test_automation_switches_default_to_drafts_only_and_persist(self):
         app = FastAPI()
         app.include_router(self.router)

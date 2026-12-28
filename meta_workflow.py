@@ -84,6 +84,7 @@ class AutomationInput(BaseModel):
 
 
 class ScanSettingsInput(BaseModel):
+    recent_window: int = Field(default=100, ge=1, le=100)
     batch_clients: int = Field(ge=1, le=30)
     interval_minutes: int = Field(ge=1, le=60)
 
@@ -122,6 +123,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             settings = {"urls": [], "enabled": False, 'auto_discover': True, 'history_loaded': []}
         settings.setdefault('assistant_enabled', True)
         settings.setdefault('auto_send_enabled', False)
+        settings.setdefault('recent_window',100)
         settings.setdefault('batch_clients', max(1, min(30, int(os.getenv('META_MONITOR_RECENT_THREADS', '12')))))
         settings.setdefault('interval_minutes', max(1, min(60, int(os.getenv('META_MONITOR_POLL_MINUTES', '5')))))
         return settings
@@ -151,10 +153,14 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             await queue_recent_pending()
         delivery_task = asyncio.create_task(delivery_loop())
         email_task = asyncio.create_task(outbox.run())
+        intake_task = asyncio.create_task(recover_pending()) if monitor_path is None else None
         try:
             yield
         finally:
             delivery_task.cancel()
+            if intake_task:
+                intake_task.cancel()
+                await asyncio.gather(intake_task,return_exceptions=True)
             email_task.cancel()
             await asyncio.gather(delivery_task, email_task, return_exceptions=True)
             reader.stop()
@@ -198,6 +204,25 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
         if re.search(r'\b(?:ya (?:lo |la )?(?:compre|recibi|encontre)|ya no (?:lo |la )?necesito|no gracias|no me interesa)\b', latest):
             return True
         return bool(re.fullmatch(r'(?:ok|okay|gracias|muchas gracias|listo|perfecto|entendido|eso es todo|hasta luego|ya no necesito nada)[.! ]*', latest))
+
+    async def recover_pending():
+        import meta_intake
+        until=0
+        while True:
+            try:
+                settings=load_settings()
+                if settings['enabled'] and os.getenv('AREPO_PILOT')=='1':
+                    now=asyncio.get_running_loop().time()
+                    if now>=until:
+                        async with lock:
+                            data=await load()
+                            settings=load_settings()
+                        await asyncio.to_thread(meta_intake.recover,data,settings,closed_conversation)
+                        until=now+120
+                    await asyncio.to_thread(meta_intake.deliver)
+            except Exception:
+                logger.exception('Revisión local de solicitudes pendiente')
+            await asyncio.sleep(60)
 
     def ensure_due(state):
         marker = f"{state.get('fingerprint')}:{state.get('draft_kind')}"
@@ -349,6 +374,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
     def run_reader(urls):
         loop = asyncio.get_running_loop()
         settings = load_settings()
+        reader.recent_window = settings['recent_window']
         reader.recent_limit = settings['batch_clients']
         reader.poll_seconds = settings['interval_minutes'] * 60
         reader.auto_discover = settings.get('auto_discover', True)
@@ -364,15 +390,6 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
         reader.resume_discovery = bool(checkpoint)
         reader.discovery_checkpoint = checkpoint
         reader.history_checkpoints = settings.get('history_checkpoints', {})
-        if os.getenv('AREPO_PILOT')=='1':
-            from arepo_requests import pending_threads
-            from scrappers.meta_inbox import DEFAULT_URL
-            by_id={validate_url(url):url for url in urls}
-            for thread_id in pending_threads():
-                if thread_id.isdigit() and thread_id not in reader.excluded_ids:
-                    by_id.setdefault(thread_id,DEFAULT_URL.replace('100017556138096',thread_id))
-                    reader.priority_history.put(thread_id)
-            urls=list(by_id.values())
         reader.start(urls, lambda snapshot: asyncio.run_coroutine_threadsafe(ingest(snapshot), loop).result(timeout=30))
 
     def view():
@@ -408,6 +425,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
     async def scan_settings(body: ScanSettingsInput):
         async with lock:
             settings = load_settings()
+            reader.recent_window = settings['recent_window'] = body.recent_window
+            reader.window_offset = 0
             settings['batch_clients'] = body.batch_clients
             settings['interval_minutes'] = body.interval_minutes
             save_settings(settings)
@@ -568,6 +587,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
         recent_inbox = snapshot.pop('recent_inbox', False)
         if not incoming and not (discovered_only or historical_import):
             return
+        window_backfill = snapshot.pop('window_backfill',False)
         fingerprint = hashlib.sha256(incoming[-1]["id"].encode()).hexdigest() if incoming else ''
         async with lock:
             data = await load()
@@ -575,6 +595,11 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
                 "name": snapshot["name"], "first_seen": now(), "conversation_ids": [],
             })
             previous = profile.get("meta", {})
+            if snapshot.get('receipt_only'):
+                if not previous: raise HTTPException(409,'No existe historial local')
+                previous['messages']=merge_messages(previous.get('messages',[]), snapshot['messages'])
+                await save(data)
+                return
             # A recent scan often returns the same conversations for hours.
             # Keep the old values of this one client, including delivery receipts,
             # so a no-op scan need not rewrite the entire local archive.
@@ -593,6 +618,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             if fingerprint != previous.get("fingerprint") and fingerprint in processed:
                 fingerprint = previous.get("fingerprint", fingerprint)
             changed = previous.get("fingerprint") != fingerprint
+            if window_backfill and (not previous.get('fingerprint') or (not changed and previous.get('status')=='history')):
+                historical_import = True
             profile.update(name=snapshot["name"], profile_url=snapshot["profile_url"] or profile.get('profile_url', ''),
                            last_seen=now(),
                            channel_identifiers={"page_id": snapshot["page_id"], "thread_id": snapshot["thread_id"]})
@@ -677,6 +704,11 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
                     # by an archive scan. Only promote it on a live inbox read.
                     live_pending = recent_inbox and last_is_user and previous.get('status') == 'history'
                     outbox.observe(settings, profile, snapshot, changed or live_pending)
+                    if monitor_path is None and os.getenv('AREPO_PILOT')=='1':
+                        event=next((e for e in settings.get('arepo_email_pending',[]) if e['thread_id']==snapshot['thread_id']),None)
+                        if event:
+                            import meta_intake
+                            await asyncio.to_thread(meta_intake.live,event,state['messages'])
             if not any(validate_url(url) == snapshot['thread_id'] for url in settings['urls']):
                 settings['urls'].append(snapshot['url'])
             if snapshot.get('history_complete'):
@@ -717,7 +749,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
     @router.post('/resume')
     async def resume():
         result = await activate([], 'resume')
-        reader.discovery_requested.set()
+        reader.window_offset = 0
         reader.wake_event.set()
         return result
 
@@ -732,7 +764,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
     @router.post('/sync')
     async def sync():
         result = await activate([])
-        reader.discovery_requested.set()
+        reader.window_offset = 0
         reader.wake_event.set()
         return result
 
@@ -843,10 +875,15 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             profile = next((p for p in data["clients"].values() if p.get("meta",{}).get("thread_id") == thread_id), None)
             if not profile:
                 raise HTTPException(404, "Conversación no encontrada.")
-            if profile["meta"]["status"] not in ("ready", "reviewed"):
+            state = profile["meta"]
+            if closed_conversation(profile,state) or not body.response.strip() or (state.get("delivery") or {}).get("status") in ("sending","unknown"):
+                raise HTTPException(409,"Revisa el texto y el estado del chat.")
+            if state["status"] not in ("ready", "reviewed", "queued"):
                 raise HTTPException(409, "Espera a que termine el procesamiento.")
             if profile["meta"]["fingerprint"] != body.fingerprint:
                 raise HTTPException(409, "Llegó otro mensaje del cliente. Revisa el nuevo borrador antes de editarlo.")
+            if state["status"]=="queued":
+                state.update(draft_kind="results" if state.get("results") else "reply",auto_send_eligible=False)
             profile["meta"].update(response=body.response, status="reviewed")
             await save(data)
         return {"status": "reviewed"}

@@ -969,7 +969,7 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    catalog_jobs.recover(auto_resume=True)
+    catalog_jobs.recover(auto_resume=False)
     await search_queue.start()
     async def publish_catalog_directory():
         from public_catalog_index import refresh_and_publish
@@ -1125,6 +1125,11 @@ meta_router, meta_reader, ingest_meta_conversation = create_meta_workflow(
     load_conversations, save_conversations, generate_meta_draft, event_db=getattr(catalog_writer, "db", None)
 )
 app.include_router(meta_router)
+import arepo_evidence
+meta_reader.comment_scan = arepo_evidence.scan_comments
+arepo_evidence.reader = meta_reader
+arepo_evidence.ingest = ingest_meta_conversation
+app.include_router(arepo_evidence.router)
 app.include_router(messenger_router(load_conversations, save_conversations))
 
 app.add_middleware(

@@ -5,7 +5,7 @@ import sqlite3
 import time
 import uuid
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Literal
 from fastapi import APIRouter, HTTPException, Request, Depends
@@ -26,7 +26,7 @@ def transaction(*, read=False):
         if db.execute('PRAGMA journal_mode').fetchone()[0]!='wal':
             db.execute('PRAGMA journal_mode=WAL')
         with db:
-            if db.execute('PRAGMA user_version').fetchone()[0]>=3:
+            if db.execute('PRAGMA user_version').fetchone()[0]>=4:
                 if read:
                     db.execute('PRAGMA query_only=ON')
                 db.execute('BEGIN' if read else 'BEGIN IMMEDIATE')
@@ -54,7 +54,11 @@ def transaction(*, read=False):
                          PRIMARY KEY(event,signature))""")
             db.execute("CREATE TABLE IF NOT EXISTS merged_events(id TEXT PRIMARY KEY, event TEXT, target TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS reconciliation(request TEXT PRIMARY KEY, reason TEXT)")
-            db.execute('PRAGMA user_version=3')
+            db.execute("""CREATE TABLE IF NOT EXISTS delivery_links(request TEXT PRIMARY KEY,
+                message TEXT NOT NULL, parent TEXT, channel TEXT NOT NULL, evidence TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS ad_comments(id TEXT PRIMARY KEY,parent TEXT,
+                author TEXT,body TEXT,own INTEGER,observed REAL)""")
+            db.execute('PRAGMA user_version=4')
             yield db
     finally:
         db.close()
@@ -78,7 +82,11 @@ def get(db, key):
     row = db.execute('SELECT * FROM customer_requests WHERE id=?', (key,)).fetchone()
     if not row:
         raise HTTPException(404, 'Solicitud desconocida')
-    return dict(row)
+    result=dict(row)
+    if result['state']=='sent' and not result['proof']:
+        link=db.execute('SELECT message FROM delivery_links WHERE request=?',(key,)).fetchone()
+        if link: result['proof']=link[0]
+    return result
 
 
 def normalized(text):
@@ -99,6 +107,18 @@ class BookIntent(BaseModel):
 
 
 def register_one(db, body):
+    # A public comment can initially lack the Messenger profile ID.
+    if body.origin=='messenger' and 'comment_id' in body.preferences:
+        cid=body.event.split(':')[-1]
+        if cid.isdigit():
+            alias=db.execute("SELECT event,request FROM events WHERE origin='messenger' AND event=?",
+                (body.event.split(':')[0]+':fb-'+cid+':'+cid,)).fetchone()
+            if alias:
+                linked=get(db,alias['request'])
+                canonical=json.loads(linked['details'])['event']
+                if body.conversation not in ('fb-'+cid,linked['conversation']) and linked['conversation']!='fb-'+cid:
+                    raise HTTPException(409,'Comentario vinculado a otro destinatario')
+                body=body.model_copy(update={'conversation':linked['conversation'],'event':canonical})
     existing = db.execute('SELECT request FROM events WHERE origin=? AND event=?',
                           (body.origin,body.event)).fetchone()
     if existing:
@@ -186,6 +206,11 @@ def board():
     with transaction(read=True) as db:
         return [dict(r) for r in db.execute("""SELECT r.id,customer,title,origin,r.state,received,started,
             found,published,responded,public_url,
+            json_extract(details,'$.preferences') AS inquiry,
+            json_extract(details,'$.event') AS source_event,
+            (SELECT a.id FROM ad_comments a WHERE a.own=1 AND a.parent!=''
+                AND json_extract(r.details,'$.event') LIKE '%:'||a.parent
+                AND instr(a.body,r.public_url)>0 LIMIT 1) AS public_reply,
             json_array_length(result,'$.image_urls') AS photo_count,
             (SELECT count(*) FROM photo_receipts WHERE request=r.id) AS photos_sent,r.attempts+coalesce(p.attempts,0) AS retries,
             coalesce(nullif(r.error,''),(SELECT reason FROM reconciliation WHERE request=r.id),p.error) AS error,json_extract(result,'$.price') AS price,
@@ -198,6 +223,31 @@ def detail(key: str):
     with transaction(read=True) as db:
         row = get(db,key)
         return {**row,'search_plan':plan(),'details':json.loads(row['details']), 'result':json.loads(row['result'] or 'null')}
+
+
+@router.post('/{key}/resume-intake')
+def resume_intake(key:str):
+    import meta_intake
+    with transaction() as db:
+        meta_intake.setup(db)
+        row=get(db,key)
+        if row['state']!='review' or row['origin']!='messenger' or row['public_url'] or row['result']:
+            raise HTTPException(409,'Revisa el estado de la solicitud.')
+        if not db.execute("UPDATE meta_intake SET status='pending',retry=0 WHERE request=? AND status='review'",(key,)).rowcount:
+            raise HTTPException(409,'No se puede repetir este aviso.')
+        db.execute("UPDATE customer_requests SET state='received',error='' WHERE id=?",(key,))
+    return {'ok':True}
+
+
+@router.post('/{key}/triage')
+def triage(key:str,body:dict):
+    reason=str(body.get('reason') or '').strip()[:300]
+    if not reason: raise HTTPException(422,'Falta el motivo')
+    with transaction() as db:
+        if get(db,key)['state']!='received':
+            raise HTTPException(409,'Ya está en atención')
+        db.execute("UPDATE customer_requests SET state='review',error=? WHERE id=?",(reason,key))
+        return get(db,key)
 
 
 @router.post('/{key}/claim')
@@ -283,6 +333,74 @@ def quote_text(book, url, published=None):
     return '\n'.join(lines)
 
 
+def is_comment(row):
+    return 'comment_id' in json.loads(row['details']).get('preferences','')
+
+
+def check_comment(db,row):
+    from scrappers.meta_inbox import PAGE_ID
+    data=json.loads(row['details'])
+    event=data['event'].split(':',2)
+    ids=re.findall(r'\bcomment_id\b[\s:=#]*(\d+)\b',data['preferences'])
+    thread=row['conversation']
+    if (len(ids)!=1 or not thread.isdigit() or thread==ids[0]
+            or event!=[PAGE_ID,thread,ids[0]]):
+        raise HTTPException(409,'Falta vincular el comentario con un destinatario de Messenger.')
+    comment=db.execute('SELECT * FROM ad_comments WHERE id=? AND own=0',(ids[0],)).fetchone()
+    name=normalized(row['customer'])
+    if not comment or not name or normalized(comment['author'])!=name:
+        raise HTTPException(409,'No coincide el autor del comentario con el destinatario.')
+    if not db.execute("SELECT 1 FROM publication_outbox WHERE book_id=? AND state='verified'",
+                      (row['book_id'],)).fetchone() or not row['public_url'].endswith('/libro/'+row['book_id']+'/'):
+        raise HTTPException(409,'Comprueba la publicación de la ficha.')
+    for reply in db.execute('SELECT body,own FROM ad_comments WHERE parent=?',(ids[0],)):
+        if not reply['own'] or re.search(r'https?://|\$|\b(?:mxn|pesos|pago|deposito|transferencia)\b',normalized(reply['body'])):
+            raise HTTPException(409,'Revisa la respuesta pública y el importe antes de continuar.')
+    if db.execute("""SELECT 1 FROM customer_requests WHERE id!=? AND state='sent'
+                    AND (conversation=? OR json_extract(details,'$.event') LIKE ?)
+                    AND book_id=?""",(row['id'],thread,'%:'+ids[0],row['book_id'])).fetchone():
+        raise HTTPException(409,'Ya existe un envío confirmado de esta ficha.')
+    return comment
+
+
+def bind_inbound(row,chat,connection=None):
+    from scrappers.meta_inbox import PAGE_ID,validate_url
+    thread=row['conversation']
+    try:
+        matches_url=validate_url(chat.get('url',''))==thread
+    except ValueError:
+        matches_url=False
+    if (not matches_url or chat.get('thread_id')!=thread or chat.get('page_id')!=PAGE_ID
+            or normalized(chat.get('name',''))!=normalized(row['customer'])
+            or chat.get('status') in ('closed','paid','sending','delivery_unknown','unknown','uncertain')):
+        raise HTTPException(409,'Comprueba la identidad y el estado de Messenger.')
+    with (nullcontext(connection) if connection is not None else transaction()) as db:
+        current=get(db,row['id'])
+        comment=check_comment(db,current)
+        data=json.loads(current['details'])
+        title=normalized(current['title'])
+        def refers(text):
+            return bool(title and re.search(r'(?<!\w)'+re.escape(title)+r'(?!\w)',normalized(text)))
+        public=normalized(comment['body'])
+        hits=[m for m in chat['messages'] if m.get('role')=='user' and refers(m.get('content',''))
+              and normalized(m['content']).strip(' .!?¡¿') in public]
+        if any(m.get('role')=='assistant' and current['public_url'] in m.get('content','')
+               for m in chat['messages'][:chat['messages'].index(hits[0]) if hits else 0]):
+            raise HTTPException(409,'Ya se compartió la ficha en Messenger.')
+        if len(hits)!=1 or not re.fullmatch(r'mid\.\S+',hits[0].get('id','')):
+            raise HTTPException(409,'Falta un mensaje entrante inequívoco del mismo libro.')
+        mid=hits[0]['id']
+        incoming=normalized(hits[0]['content']).strip(' .!?¡¿')
+        if (not refers(public)
+                or re.search(r'\b(?:pague|pago|compre|cancelar|transferencia|deposito|no quiero|ya no)\b',incoming)
+                or data.get('messenger_mid',mid)!=mid):
+            raise HTTPException(409,'Verifica el título y la vigencia de la solicitud en ambos canales.')
+        if 'messenger_mid' not in data:
+            db.execute("UPDATE customer_requests SET details=json_set(details,'$.messenger_mid',?) WHERE id=?",
+                       (mid,row['id']))
+        return mid
+
+
 async def thread(key):
     if not load_profiles:
         raise HTTPException(409,'Sin conexión a Meta')
@@ -290,10 +408,94 @@ async def thread(key):
         row = get(db,key)
     if row['origin']!='messenger' or row['state'] not in ('published','notified','sent') or not row['public_url']:
         raise HTTPException(409,'La ficha todavía no está verificada para Messenger')
+    if row['state']=='sent':
+        return [],'sent'
     return conversation(row, await load_profiles())
 
 
+def acknowledgement(row,message):
+    if message.get('role')!='assistant':
+        return False
+    content = message.get('content','').casefold()
+    if is_comment(row) and re.search(r'\d|\b(pesos|pago|transferencia|deposito|disponible|precio|importe|total)\b',normalized(content)):
+        return False
+    if (is_comment(row) and 'comenzando una busqueda' in normalized(content)
+            and 'le damos respuesta' in normalized(content)
+            and not message.get('image_attachment') and not any(w in content for w in ('http','$','mxn'))):
+        return True
+    if (message.get('image_attachment') or any(word in content for word in ('http','$','mxn'))
+            or not (any(word in content for word in ('comenzaremos','iniciaremos','comenzará','buscaremos','estamos buscando'))
+                or (is_comment(row) and 'le ayudaremos a localizar' in content
+                    and normalized(row['title']) in normalized(content)))):
+        return False
+    return True
+
+
+def recover_comment(row,profiles):
+    """Match the original comment with one known Messenger profile. Never send."""
+    from scrappers.meta_inbox import PAGE_ID
+    page,synthetic,cid=json.loads(row['details'])['event'].split(':',2)
+    if page!=PAGE_ID or synthetic!='fb-'+cid or synthetic!=row['conversation'] or not cid.isdigit():
+        raise HTTPException(409,'La referencia de Facebook no corresponde al comentario.')
+    with transaction(read=True) as db:
+        source=db.execute('SELECT author FROM ad_comments WHERE id=? AND own=0',(cid,)).fetchone()
+    if not source or normalized(source[0])!=normalized(row['customer']):
+        raise HTTPException(409,'Falta verificar el autor del comentario.')
+    matches=[]
+    for k,profile in profiles['clients'].items():
+        chat=profile.get('meta') or {}
+        thread=chat.get('thread_id','')
+        if (isinstance(thread,str) and thread.isdigit() and k==f'meta:{page}:{thread}'
+                and cid in chat.get('comment_ids',[])
+                and normalized(chat.get('name',''))==normalized(source[0])):
+            matches.append((thread,profile))
+    if len(matches)!=1:
+        raise HTTPException(409,'Sin vínculo único entre el comentario y Messenger. Revisa el chat en Meta.')
+    thread,profile=matches[0]
+    chat=profile['meta']
+    if profile.get('automation_closed') or profile.get('lifecycle',{}).get('stage') in (
+            'Pago confirmado en el chat','Pago reportado por verificar','Envío reportado'):
+        raise HTTPException(409,'El cliente ya cerró su solicitud o reportó un pago')
+    if any(r.get('status') in ('sending','unknown') for r in profile.get('outbound',{}).values()):
+        raise HTTPException(409,'Hay un envío pendiente de confirmación.')
+    with transaction() as db:
+        current=get(db,row['id'])
+        if current['conversation']!=synthetic or current['state'] not in ('published','notified'):
+            raise HTTPException(409,'La solicitud cambió. Vuelve a consultar.')
+        if db.execute('SELECT 1 FROM photo_receipts WHERE request=?',(row['id'],)).fetchone():
+            raise HTTPException(409,'Hay comprobantes previos. Revisa la conversación.')
+        event=f'{page}:{thread}:{cid}'
+        if db.execute("SELECT 1 FROM events WHERE origin='messenger' AND event=? AND request!=?",(event,row['id'])).fetchone():
+            raise HTTPException(409,'El comentario ya está asignado a otra solicitud.')
+        db.execute("""UPDATE customer_requests SET conversation=?,
+            details=json_set(details,'$.original_event',json_extract(details,'$.event'),
+            '$.conversation',?,'$.event',?) WHERE id=?""",(thread,thread,event,row['id']))
+        current=get(db,row['id'])
+        mid=bind_inbound(current,chat,db)
+        messages=chat['messages']
+        after=messages[next(i for i,m in enumerate(messages) if m['id']==mid)+1:]
+        if any(not acknowledgement(current,m) for m in after):
+            raise HTTPException(409,'Hay actividad posterior a la petición. Verifica Meta antes de responder.')
+        original=json.loads(row['details'])['event']
+        # The same private message must not become a second search on the next scan.
+        private=f'{page}:{thread}:{mid}'
+        other=db.execute("SELECT request FROM events WHERE origin='messenger' AND event=?",(private,)).fetchone()
+        if other and other[0]!=row['id']:
+            prior=get(db,other[0])
+            if json.loads(prior['details']).get('original_event')!=original:
+                raise HTTPException(409,'Existe otra solicitud para este mensaje. Verifica el historial.')
+        db.execute("INSERT OR IGNORE INTO events VALUES('messenger',?,?)",(private,row['id']))
+        db.execute("INSERT OR IGNORE INTO events VALUES('messenger',?,?)",(event,row['id']))
+        db.execute("INSERT OR IGNORE INTO event_books SELECT ?,signature,request FROM event_books WHERE event=? AND request=?",
+                   (event,original,row['id']))
+        db.execute("INSERT OR IGNORE INTO event_books SELECT ?,signature,request FROM event_books WHERE event=? AND request=?",
+                   (private,original,row['id']))
+        return get(db,row['id'])
+
+
 def conversation(row, profiles):
+    if row['conversation'].startswith('fb-') and is_comment(row):
+        row=recover_comment(row,profiles)
     event = json.loads(row['details'])['event'].split(':',2)
     profile = profiles['clients'].get(f"meta:{event[0]}:{row['conversation']}",{})
     if profile.get('automation_closed') or profile.get('lifecycle',{}).get('stage') in (
@@ -305,8 +507,9 @@ def conversation(row, profiles):
     messages = chat.get('messages',[])
     if len(event)!=3 or event[1]!=row['conversation']:
         raise HTTPException(409,'Verifica la identidad del chat')
-    start = next((i for i,m in enumerate(messages) if m.get('id')==event[2] and m.get('role') in ('user','attachment')),None)
-    if start is None and messages:
+    inbound=bind_inbound(row,chat) if is_comment(row) else event[2]
+    start = next((i for i,m in enumerate(messages) if m.get('id')==inbound and m.get('role') in ('user','attachment')),None)
+    if start is None and messages and not is_comment(row):
         # Legacy imports used a fingerprint instead of a Meta message ID.
         text=normalized(json.loads(row['details']).get('preferences',''))
         hits=[i for i,m in enumerate(messages) if text and m.get('role')=='user' and normalized(m.get('content',''))==text]
@@ -320,21 +523,21 @@ def conversation(row, profiles):
             start=hits[0]
     if start is None:
         raise HTTPException(409,'Actualiza la conversación de Meta antes de continuar')
+    anchor=json.loads(row['details']).get('reviewed_anchor')
+    if anchor:
+        start=next((i for i,m in enumerate(messages) if i>start and m.get('role')=='user' and m.get('id')==anchor),None)
+        if start is None: raise HTTPException(409,'Actualiza el contexto autorizado')
     after = messages[start+1:]
     # Only remove confirmed sibling receipts for this exact incoming message.
     with transaction(read=True) as db:
-        known={m[0] for m in db.execute("""SELECT proof FROM customer_requests WHERE conversation=? AND id!=?
+        known={m[0] for m in db.execute("""SELECT coalesce(proof,(SELECT message FROM delivery_links WHERE request=id)) FROM customer_requests WHERE conversation=? AND id!=?
             AND json_extract(details,'$.event')=? AND state='sent'
             UNION SELECT message FROM photo_receipts JOIN customer_requests ON request=id
             WHERE customer_requests.conversation=? AND id!=? AND json_extract(details,'$.event')=? AND state='sent'""",
             (row['conversation'],row['id'],':'.join(event))*2) if m[0]}
     after=[m for m in after if m.get('id') not in known or m.get('role')=='user']
     # An earlier acknowledgement is allowed before the first image, never an earlier quote.
-    while after and after[0].get('role')=='assistant':
-        content = after[0].get('content','').casefold()
-        if (after[0].get('image_attachment') or any(word in content for word in ('http','$','mxn'))
-                or not any(word in content for word in ('comenzaremos','iniciaremos','comenzará','buscaremos','estamos buscando'))):
-            break
+    while after and acknowledgement(row,after[0]):
         after = after[1:]
     return after,chat.get('status')
 
@@ -344,6 +547,10 @@ def next_step(db,row,messages,status):
         return {'step':'done'}
     if row['state'] not in ('published','notified') or status in ('closed','paid','sending','delivery_unknown','uncertain','unknown'):
         raise HTTPException(409,'Revisa la conversación antes de continuar')
+    if is_comment(row):
+        check_comment(db,row)
+        if not json.loads(row['details']).get('messenger_mid'):
+            raise HTTPException(409,'Falta comprobar el mensaje entrante.')
     book = json.loads(row['result'])
     photos = image_urls(book.get('image_urls',[]))
     receipts=db.execute('SELECT position,conversation,message FROM photo_receipts WHERE request=? ORDER BY position',
@@ -408,6 +615,8 @@ def pending_threads():
 
 
 def reconcile_profiles(profiles):
+    from arepo_evidence import reconcile_bundles
+    reconcile_bundles(profiles)
     with transaction(read=True) as db:
         rows=[dict(r) for r in db.execute("""SELECT * FROM customer_requests WHERE origin='messenger'
               AND state IN ('published','notified') AND public_url IS NOT NULL ORDER BY received""")]
@@ -427,6 +636,8 @@ async def reply(key: str):
 
 @router.post('/{key}/photo-sent')
 async def confirm_photo(key:str,receipt:PhotoReceipt):
+    from arepo_evidence import refresh
+    await refresh(key,receipt)
     messages,status = await thread(key)
     with transaction() as db:
         row = get(db,key)
@@ -450,6 +661,8 @@ async def confirm_photo(key:str,receipt:PhotoReceipt):
 
 @router.post('/{key}/response-sent')
 async def confirm(key: str, receipt: Receipt):
+    from arepo_evidence import refresh
+    await refresh(key,receipt)
     messages,status = await thread(key)
     with transaction() as db:
         row = get(db,key)

@@ -99,6 +99,116 @@ class Pilot(unittest.TestCase):
             worker.tick()
         return url,messages
 
+    def linked_comment(self,photos):
+        from scrappers.meta_inbox import PAGE_ID,DEFAULT_URL
+        url,messages=self.published_chat(photos)
+        key=url.split('/')[-1]
+        event=f'{PAGE_ID}:42:123'
+        with a.transaction() as db:
+            data=dict(event=event,preferences='comment_id 123',conversation='42',origin='messenger',title='Un libro')
+            db.execute("UPDATE customer_requests SET title='Un libro',details=? WHERE id=?",(a.json.dumps(data),key))
+            db.execute("INSERT INTO ad_comments VALUES('123','','Test','Test · Un libro de Autor',0,0)")
+        messages[:]=[dict(id='mid.old',role='user',content='¿Tienen un libro de Autor?'),
+                     dict(id='mid.in',role='user',content='Un libro de Autor'),
+                     dict(id='mid.ack',role='assistant',content='Con gusto le ayudaremos a localizar Un libro.')]
+        chat=dict(thread_id='42',page_id=PAGE_ID,url=DEFAULT_URL.replace('100017556138096','42'),
+                  name='Test',messages=messages,status='history')
+        profiles={'clients':{f'meta:{PAGE_ID}:42':{'meta':chat}}}
+        a.load_profiles.return_value=profiles
+        return url,chat,profiles
+
+    def test_comment_to_messenger(self):
+        url,chat,profiles=self.linked_comment(['https://example.org/photo.jpg'])
+        a.reconcile_profiles(profiles)
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'photo')
+        details=self.c.get(url).json()['details']
+        self.assertEqual(details['messenger_mid'],'mid.in')
+        self.assertTrue(details['event'].endswith(':123'))
+        photo=dict(conversation='42',position=0,message_id='mid.photo',verified_outgoing=True)
+        self.assertEqual(self.c.post(url+'/photo-sent',json=photo).status_code,409)
+        chat['messages'].append(dict(role='attachment',id='mid.photo',image_attachment=True))
+        self.assertEqual(self.c.post(url+'/photo-sent',json=photo).status_code,200)
+        quote=self.c.get(url+'/reply').json()
+        self.assertEqual(quote['step'],'quote')
+        chat['messages'].append(dict(role='assistant',id='mid.quote',content=quote['text']))
+        a.reconcile_profiles(profiles)
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
+        self.assertEqual(self.c.get(url).json()['proof'],'mid.quote')
+        receipt=dict(conversation='42',message_id='mid.quote',public_url=quote['public_url'])
+        self.assertEqual(self.c.post(url+'/response-sent',json=receipt).json()['state'],'sent')
+
+    def synthetic_comment(self):
+        url,chat,profiles=self.linked_comment(['https://example.org/photo.jpg'])
+        key=url.split('/')[-1]
+        chat['comment_ids']=['123']
+        event=chat['page_id']+':fb-123:123'
+        with a.transaction() as db:
+            db.execute("""UPDATE customer_requests SET conversation='fb-123',
+                details=json_set(details,'$.event',?,'$.conversation','fb-123') WHERE id=?""",(event,key))
+            db.execute("UPDATE events SET event=? WHERE request=?",(event,key))
+        return url,chat,profiles,event
+
+    def test_recover_synthetic(self):
+        url,chat,profiles,event=self.synthetic_comment()
+        a.reconcile_profiles(profiles)
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'photo')
+        result=self.c.get(url).json()
+        self.assertEqual(result['conversation'],'42')
+        self.assertEqual(result['details']['original_event'],event)
+        self.assertEqual(result['details']['messenger_mid'],'mid.in')
+        body=dict(origin='messenger',conversation='fb-123',event=event,preferences='comment_id 123')
+        self.assertEqual(self.c.post(self.path,json=body).json()['id'],result['id'])
+
+    def test_recovery_preserves_safety(self):
+        url,chat,profiles,event=self.synthetic_comment()
+        for field,value in [('status','paid'),('status','closed'),('name','Other'),('comment_ids',['999']),('comment_ids',[])]:
+            old=chat[field]
+            chat[field]=value
+            with self.subTest(field=field,value=value):
+                self.assertEqual(self.c.get(url+'/reply').status_code,409)
+                self.assertEqual(self.c.get(url).json()['conversation'],'fb-123')
+            chat[field]=old
+        for _ in range(3):
+            a.reconcile_profiles(profiles)
+            self.assertEqual(self.c.get(url+'/reply').json()['step'],'photo')
+            self.assertEqual(self.c.get(url).json()['details']['original_event'],event)
+
+    def test_recovery_rolls_back(self):
+        url,chat,profiles,event=self.synthetic_comment()
+        cases=[('assistant','Ya está disponible por $479'),('user','Ya pagué'),('attachment','imagen')]
+        for role,text in cases:
+            chat['messages'].append(dict(id='mid.later',role=role,content=text))
+            self.assertEqual(self.c.get(url+'/reply').status_code,409)
+            chat['messages'].pop()
+        profiles['clients']['meta:'+chat['page_id']+':43']={'meta':dict(chat,thread_id='43')}
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        row=self.c.get(url).json()
+        self.assertEqual(row['conversation'],'fb-123')
+        self.assertNotIn('messenger_mid',row['details'])
+        self.assertEqual(row['details']['event'],event)
+
+    def test_comment_guards(self):
+        url,chat,_=self.linked_comment([])
+        for field,value in [('status','paid'),('status','closed'),('name','Otra persona'),('thread_id','77')]:
+            old=chat[field]
+            chat[field]=value
+            self.assertEqual(self.c.get(url+'/reply').status_code,409)
+            chat[field]=old
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'quote')
+        for role,text in [('user','Ahora otro libro'),('assistant','Le ayudaremos a localizar Un libro por $499')]:
+            chat['messages'].append(dict(role=role,content=text,id='mid.more'))
+            self.assertEqual(self.c.get(url+'/reply').status_code,409)
+            chat['messages'].pop()
+        chat['messages'][1]['id']='mid.changed'
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        chat['messages'][1]['id']='mid.in'
+        with a.transaction() as db:
+            db.execute("INSERT INTO ad_comments VALUES('456','123','Librería','Un libro $499',1,0)")
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        with a.transaction() as db:
+            db.execute('DELETE FROM ad_comments')
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+
     def test_photos_before_quote(self):
         photos=['https://example.org/a.jpg','https://example.org/b.jpg']
         url,messages=self.published_chat(photos+[photos[0]])
