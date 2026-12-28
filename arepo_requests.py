@@ -26,7 +26,7 @@ def transaction(*, read=False):
         if db.execute('PRAGMA journal_mode').fetchone()[0]!='wal':
             db.execute('PRAGMA journal_mode=WAL')
         with db:
-            if db.execute('PRAGMA user_version').fetchone()[0]>=6:
+            if db.execute('PRAGMA user_version').fetchone()[0]>=8:
                 if read:
                     db.execute('PRAGMA query_only=ON')
                 db.execute('BEGIN' if read else 'BEGIN IMMEDIATE')
@@ -67,7 +67,10 @@ def transaction(*, read=False):
             db.execute("CREATE VIEW IF NOT EXISTS delivery_ready AS SELECT * FROM customer_requests WHERE state IN ('published','notified') AND origin='messenger' AND public_url IS NOT NULL")
             db.execute("""CREATE TABLE IF NOT EXISTS local_quotes(request TEXT PRIMARY KEY,
                 criteria TEXT,created REAL,state TEXT DEFAULT 'queued',result TEXT DEFAULT '{}',checked REAL)""")
-            db.execute('PRAGMA user_version=6')
+            import arepo_leases
+            arepo_leases.migrate(db)
+            repair_public(db)
+            db.execute('PRAGMA user_version=8')
             yield db
     finally:
         db.close()
@@ -115,7 +118,55 @@ class BookIntent(BaseModel):
     language: str = ''
 
 
+def public_origin(body):
+    from scrappers.meta_inbox import PAGE_ID
+    if body.origin!='messenger':
+        return body
+    parts=body.event.split(':')
+    if len(parts)!=3 or parts[0]!=PAGE_ID or not parts[2].isdigit():
+        return body
+    cid=parts[2]
+    if parts[1]!=body.conversation or body.conversation not in (cid,'fb-'+cid):
+        return body
+    ids=re.findall(r'\bcomment_id\b[\s:=#]*(\d+)\b',body.preferences)
+    if ids and ids!=[cid]:
+        raise HTTPException(409,'Identificadores públicos contradictorios.')
+    if not ids and body.conversation==cid:
+        return body
+    return body.model_copy(update=dict(event=f'{PAGE_ID}:fb-{cid}:{cid}',conversation='fb-'+cid,
+        preferences=body.preferences if ids else f'comment_id {cid}; '+body.preferences))
+
+
+def repair_public(db):
+    # A legacy import used the same numeric ID as both the conversation and the event.
+    rows=db.execute("""SELECT r.* FROM customer_requests r JOIN ad_comments a ON a.id=r.conversation
+        WHERE r.origin='messenger' AND a.own=0 AND r.state IN ('received','searching','pending_publication','published','notified')
+        AND r.proof IS NULL AND json_extract(r.details,'$.messenger_mid') IS NULL
+        AND NOT EXISTS(SELECT 1 FROM photo_receipts WHERE request=r.id)
+        AND NOT EXISTS(SELECT 1 FROM delivery_links WHERE request=r.id)
+        AND NOT EXISTS(SELECT 1 FROM public_claims WHERE request=r.id)""").fetchall()
+    for row in rows:
+        d=json.loads(row['details'])
+        old=Intake(**d)
+        new=public_origin(old)
+        if old.event==new.event or old.conversation!=row['conversation']: continue
+        source=db.execute('SELECT author FROM ad_comments WHERE id=?',(old.conversation,)).fetchone()
+        if not row['customer'] or normalized(source[0])!=normalized(row['customer']): continue
+        if db.execute("""SELECT 1 FROM event_books a JOIN event_books b ON a.signature=b.signature
+            WHERE a.request=? AND b.event=? AND b.request!=a.request""",(row['id'],new.event)).fetchone():
+            continue
+        existing=db.execute("SELECT r.conversation FROM events e JOIN customer_requests r ON e.request=r.id WHERE e.event=? AND e.origin='messenger'",(new.event,)).fetchone()
+        if existing and existing[0]!=new.conversation: continue
+        db.execute("INSERT OR IGNORE INTO events VALUES('messenger',?,?)",(new.event,row['id']))
+        db.execute("""INSERT OR IGNORE INTO event_books SELECT ?,signature,request FROM event_books
+            WHERE event=? AND request=?""",(new.event,old.event,row['id']))
+        d.update(event=new.event,conversation=new.conversation,legacy_event=old.event)
+        db.execute("UPDATE customer_requests SET conversation=?,details=? WHERE id=?",
+                   (new.conversation,json.dumps(d),row['id']))
+
+
 def register_one(db, body):
+    body=public_origin(body)
     # A public comment can initially lack the Messenger profile ID.
     if body.origin=='messenger' and 'comment_id' in body.preferences:
         cid=body.event.split(':')[-1]
@@ -233,7 +284,16 @@ def board():
 def detail(key: str):
     with transaction(read=True) as db:
         row = get(db,key)
-        return {**row,'search_plan':plan(),'details':json.loads(row['details']), 'result':json.loads(row['result'] or 'null')}
+        job=db.execute('SELECT * FROM local_quotes WHERE request=?',(key,)).fetchone()
+        local=dict(state=job['state'],checked=job['checked'],result=json.loads(job['result'])) if job else None
+        if local:
+            local['sources']=[dict(p,books=json.loads(p['books'])) for p in db.execute(
+                'SELECT provider,state,books,error,updated FROM source_progress WHERE request=?',(key,))]
+        if row['conversation'].startswith('fb-'):
+            cid=row['conversation'][3:]
+            route=db.execute('SELECT url FROM comment_routes WHERE cid=?',(cid,)).fetchone()
+            row.update(channel='facebook',comment_id=cid,comment_url=route[0] if route else None)
+        return {**row,'local_quote':local,'search_plan':plan(),'details':json.loads(row['details']), 'result':json.loads(row['result'] or 'null')}
 
 
 @router.post('/{key}/resume-intake')
@@ -271,61 +331,46 @@ def local_quote(key:str):
         row=get(db,key)
         if row['state']!='searching' or not local_router:
             raise HTTPException(409,'Revisa el estado de atención y el buscador local.')
-        details=json.loads(row['details'])
-        query=(row['title'] or details.get('isbn') or details.get('author') or '').strip()
-        if not query:
+        import arepo_leases
+        data=arepo_leases.criteria(row)
+        if not data:
             raise HTTPException(422,'Primero identifica título, autor o ISBN.')
-        data=dict(query=query,author=details.get('author',''),edition=details.get('edition',''),
-                  language=details.get('language',''),isbn=details.get('isbn',''),
-                  target='title' if row['title'] or details.get('isbn') else 'author')
+        db.execute("DELETE FROM quote_leases WHERE request=? AND owner='arepo'",(key,))
+        db.execute("DELETE FROM quote_notices WHERE request=? AND state!='uncertain' AND NOT EXISTS(SELECT 1 FROM local_quotes WHERE request=?)",(key,key))
         db.execute("INSERT OR IGNORE INTO local_quotes(request,criteria,created) VALUES(?,?,?)",
                    (key,json.dumps(data),time.time()))
         queued=db.execute('SELECT * FROM local_quotes WHERE request=?',(key,)).fetchone()
-        return dict(state=queued['state'],result=json.loads(queued['result']),checked=queued['checked'])
+        sources=[dict(s) for s in db.execute('SELECT provider,state,error,updated FROM source_progress WHERE request=?',(key,))]
+        return dict(state=queued['state'],result=json.loads(queued['result']),checked=queued['checked'],sources=sources)
 
 
 async def quote_worker(stop):
-    import asyncio,os,logging
-    while not stop.is_set():
-        job=None
-        try:
-            if local_router and os.getenv('AREPO_PILOT')=='1':
-                with transaction() as db:
-                    job=db.execute("""SELECT q.* FROM local_quotes q JOIN customer_requests r ON r.id=q.request
-                       WHERE r.state='searching' AND q.state='queued'
-                       AND NOT EXISTS(SELECT 1 FROM local_quotes x WHERE x.state='running' AND x.criteria=q.criteria)
-                       ORDER BY q.created LIMIT 1""").fetchone()
-                    if job:
-                        db.execute("UPDATE local_quotes SET state='running' WHERE request=?",(job['request'],))
-            if job:
-                result=await local_router.find_quote(json.loads(job['criteria']))
-                payload=json.dumps(result,default=str)
-                with transaction() as db:
-                    db.execute("""UPDATE local_quotes SET state=?,result=?,checked=?
-                               WHERE criteria=? AND state IN ('running','queued')
-                               AND request IN (SELECT id FROM customer_requests WHERE state='searching')""",
-                               ('candidate' if result['books'] else 'review',payload,time.time(),job['criteria']))
-                    db.execute("UPDATE local_quotes SET state='obsolete' WHERE request=? AND state='running'",(job['request'],))
-                continue
-        except Exception:
-            logging.exception('Error en búsqueda local AREPO')
-            if job:
-                with transaction() as db:
-                    db.execute("UPDATE local_quotes SET state='review',checked=? WHERE request=?",(time.time(),job['request']))
-        try:
-            await asyncio.wait_for(stop.wait(),timeout=2)
-        except asyncio.TimeoutError:
-            pass
+    import arepo_leases
+    await arepo_leases.worker(stop)
 
 
 @router.post('/{key}/claim')
 def claim(key: str):
+    import arepo_leases as leases
     with transaction() as db:
-        if get(db,key)['state'] not in ('received','clarification'):
+        if get(db,key)['state'] not in ('received','clarification') or db.execute(
+                "SELECT 1 FROM local_quotes WHERE request=?",(key,)).fetchone():
             raise HTTPException(409,'Ya está en atención')
+        now=time.time()
+        token=leases.grant(db,key,'arepo',now)
         db.execute("UPDATE customer_requests SET state='searching',started=?,attempts=attempts+1 WHERE id=?",
-                   (time.time(),key))
-        return {**get(db,key), 'search_plan':plan()}
+                   (now,key))
+        return {**get(db,key), 'search_plan':plan(),'lease_token':token,'expires':now+leases.TTL}
+
+
+@router.post('/{key}/heartbeat')
+def heartbeat(key:str,body:dict):
+    import arepo_leases as leases
+    with transaction() as db:
+        now=time.time()
+        if not leases.pulse(db,key,str(body.get('lease_token','')),now):
+            raise HTTPException(409,'Reserva vencida. Revisa el avance antes de retomar.')
+        return dict(expires=now+leases.TTL)
 
 
 @router.post('/{key}/results')
@@ -708,6 +753,18 @@ def reconcile_profiles(profiles):
 
 @router.get('/{key}/reply')
 async def reply(key: str):
+    with transaction(read=True) as db:
+        row=get(db,key)
+        public=(row['state'] in ('published','notified') and row['conversation'].startswith('fb-')
+                and db.execute('SELECT checked FROM comment_routes WHERE cid=?',(row['conversation'][3:],)).fetchone())
+    if public:
+        if public['checked']<time.time()-300:
+            return dict(channel='facebook',step='public_reconcile',comment_id=row['conversation'][3:],
+                        instruction='Actualiza el comentario con POST /public-reconcile antes de reservar.')
+        from arepo_evidence import public_step
+        profiles=await load_profiles()
+        with transaction(read=True) as db:
+            return public_step(db,key,profiles,reserve=False)
     return reconcile_messages(key,*(await thread(key)))
 
 

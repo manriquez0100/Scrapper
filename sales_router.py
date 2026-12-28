@@ -346,12 +346,12 @@ class SalesRouter:
             return f'Hola, {name}. ¿Qué título o autor desea que busquemos?', [], []
         return await self._quote(request,report,name)
 
-    async def find_quote(self,request):
+    async def find_quote(self,request,progress=None):
         async def noop(**updates):
             pass
-        return await self._quote(request,noop,None)
+        return await self._quote(request,noop,None,progress)
 
-    async def _quote(self,request,report,name):
+    async def _quote(self,request,report,name,progress=None):
         query = ' '.join(p for p in (request['query'], request['language']) if p)
         await report(stage='searching', query=query, message='Buscando opciones en las librerías')
         margin = (await self.pricing())['ganancia_envio']
@@ -360,6 +360,8 @@ class SalesRouter:
             async with self.provider_slots[source], self.browser_slots:
                 if not self.source_enabled(source):
                     return
+                if progress:
+                    progress.save(source,'running',[])
                 source_status[source] = {'status': 'running', 'count': 0}
                 await report(sources=dict(source_status))
                 found = []
@@ -368,6 +370,8 @@ class SalesRouter:
                         return
                     item = {**book, 'source': source}
                     found.append(item)
+                    if progress:
+                        progress.save(source,'running',found)
                 try:
                     extra = {'title_query': request['query'], 'author': request['author']} if source == 'abebooks' else {}
                     if not self.source_enabled(source):
@@ -379,6 +383,9 @@ class SalesRouter:
                 except Exception as error:
                     error_text = f'{type(error).__name__}: {str(error)[:180]}'
                 found = list({b.get('url') or id(b): b for b in found}.values())
+                if progress:
+                    state=('partial' if found else 'technical_error') if error_text else ('results' if found else 'empty')
+                    progress.save(source,state,found,error_text)
                 source_status[source] = diagnostics(found, request, error_text)
                 all_books.extend(found)
                 await report(sources=dict(source_status))
@@ -401,7 +408,15 @@ class SalesRouter:
 
         async def first_verified():
             async with self.book_slots:
-                candidates=await check_catalog()
+                previous=progress.previous if progress else {}
+                if 'catalog' in previous and not progress.partial and previous['catalog']['state'] in ('results','empty'):
+                    candidates=json.loads(previous['catalog']['books'])
+                    source_status['catalog']=diagnostics(candidates,request)
+                else:
+                    candidates=await check_catalog()
+                    if progress and self.catalog_lookup:
+                        error=source_status['catalog'].get('error','')
+                        progress.save('catalog','technical_error' if error else 'results' if candidates else 'empty',candidates,error)
                 def verified(items):
                     return [b for b in select_books(items,request)
                             if all(not request.get(k) or normalized(str(b.get(k) or ''))==normalized(request[k])
@@ -411,7 +426,23 @@ class SalesRouter:
                 winner=verified(candidates)
                 if winner:
                     return winner,source_status
-                remaining=list(ordered)
+                completed=set()
+                for source,record in previous.items():
+                    if source=='catalog': continue
+                    books=json.loads(record['books'])
+                    all_books.extend(books)
+                    source_status[source]=diagnostics(books,request,record['error'])
+                    if record['state']=='partial':
+                        source_status[source]['partial']=True
+                    if record['state'] in ('empty','partial','results'):
+                        completed.add(source)
+                winner=verified(all_books)
+                if winner:
+                    return winner,source_status
+                remaining=[pair for pair in ordered if pair[0] not in completed
+                           and not (progress and pair[0] in progress.busy)]
+                if not ordered and not source_status:
+                    source_status['providers']=dict(error='Sin fuentes habilitadas',count=0,rejected={})
                 while remaining:
                     # Prefer a free provider to waiting behind a slow browser.
                     index=next((i for i,(source,_) in enumerate(remaining)
@@ -432,7 +463,8 @@ class SalesRouter:
                 task=asyncio.create_task(first_verified())
                 self.inflight[signature]=task
                 task.add_done_callback(lambda _:self.inflight.pop(signature,None))
-            selected,summary=await asyncio.shield(task)
+            # A durable worker must not leave a detached scraper alive after losing its lease.
+            selected,summary=await task if progress else await asyncio.shield(task)
             source_status=dict(summary)
             await report(sources=source_status)
             all_books=list(selected)

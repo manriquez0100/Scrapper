@@ -137,6 +137,8 @@ class CatalogJobs:
     def view(self, job):
         checkpoint = read_checkpoint(job['progress_file'])
         progress = progress_view(checkpoint)
+        if job['status'] in ('failed','interrupted') and progress['saved']:
+            progress['outcome']='partial'
         candidates = checkpoint.get('seller_candidates', []) if job['kind'] in SELLER_ONLY else None
         error=job.get('error','')
         if job['status']=='failed' and (not error or error.startswith('Quedan consultas pendientes')):

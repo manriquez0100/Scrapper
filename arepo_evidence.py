@@ -249,7 +249,7 @@ def parse_comments(html,limit):
     found={}
     for node in BeautifulSoup(html,'html.parser').select('[role=article] a[href*="comment_id"]'):
         href=urlparse(node['href'])
-        if href.netloc and href.netloc not in ('www.facebook.com','facebook.com','m.facebook.com'): continue
+        if href.netloc and href.netloc not in ('www.facebook.com','facebook.com','m.facebook.com','business.facebook.com'): continue
         params=parse_qs(href.query)
         if params.get('id')!=['100064161546206']: continue
         article=node.find_parent(attrs={'role':'article'})
@@ -259,13 +259,13 @@ def parse_comments(html,limit):
         if not parent.isdigit() or not cid.isdigit() or cid in found: continue
         article=BeautifulSoup(str(article),'html.parser').select_one('[role=article]')
         for child in article.select('[role=article]'): child.decompose()
-        text=article.get_text(' ',strip=True)
         for a in article.select('a[href]'):
             url=urlparse(a['href'])
             target=parse_qs(url.query).get('u',[''])[0] if url.hostname in ('l.facebook.com','lm.facebook.com') else a['href']
             dest=urlparse(target)
             if target.startswith(STORE) and re.fullmatch('/libro/[a-zA-Z0-9_-]+/',dest.path):
-                text+=' '+STORE+dest.path.split('/')[2]+'/'
+                a.replace_with(' '+STORE+dest.path.split('/')[2]+'/ ')
+        text=article.get_text(' ',strip=True)
         author=text.split('·')[0].strip()[:100]
         own=author.casefold()=='los libros de la buena memoria' and 'Autor' in text[:150]
         found[cid]=(cid,parent if reply else '',author,text,int(own))
@@ -294,16 +294,14 @@ def save_comments(items):
                         or row['public_url']!=STORE+str(row['book_id'])+'/'
                         or not db.execute("SELECT 1 FROM publication_outbox WHERE state='verified' AND book_id=?",(row['book_id'],)).fetchone()):
                         continue
-                if (row['public_url'] and row['public_url'] in text.split()
-                        and jobs.normalized(book['title']) in jobs.normalized(text)
-                        and re.findall(r'\$\s*([\d,]+(?:\.\d+)?)',text.replace(',',''))==[str(int(book['price']))] and float(book['price']).is_integer()):
+                if public_match(text,book,row['public_url']):
                     link(db,row,cid,text,parent)
 
 
 def permalink(href):
     parsed=urlparse(href)
     params=parse_qs(parsed.query)
-    if (parsed.scheme!='https' or parsed.netloc not in ('www.facebook.com','facebook.com','m.facebook.com')
+    if (parsed.scheme!='https' or parsed.netloc not in ('www.facebook.com','facebook.com','m.facebook.com','business.facebook.com')
             or params.get('id')!=['100064161546206'] or 'reply_comment_id' in params
             or not re.fullmatch(r'/permalink\.php|/story\.php|/[\w.]+/posts/[\w.-]+/?',parsed.path)
             or not re.fullmatch(r'\d+',params.get('comment_id',[''])[0])
@@ -311,10 +309,67 @@ def permalink(href):
         return None
     from urllib.parse import urlencode
     keys={k:params[k][0] for k in ('id','story_fbid','comment_id') if k in params}
-    return 'https://www.facebook.com'+parsed.path+'?'+urlencode(keys)
+    return 'https://'+parsed.netloc+parsed.path+'?'+urlencode(keys)
 
 
-def public_step(db,key,profiles):
+def volumes(db,row,source,cid):
+    """Accept only the specific question about both volumes and its affirmative answer."""
+    title=jobs.normalized(row['title'])
+    replies=db.execute('SELECT * FROM ad_comments WHERE parent=?',(cid,)).fetchall()
+    if not replies and title in jobs.normalized(source['body']):
+        return [row]
+    match=re.fullmatch(r'(.+?)[,\s]+tomo\s+([12])',title)
+    if not match or match[1] not in jobs.normalized(source['body']) or len(replies)!=2:
+        return []
+    ack=[jobs.normalized(c['body']) for c in replies if c['own']]
+    buyer=[jobs.normalized(c['body']) for c in replies if not c['own']
+           and jobs.normalized(c['author'])==jobs.normalized(row['customer'])]
+    if len(ack)!=1 or len(buyer)!=1 or match[1] not in ack[0] or 'buscaremos' not in ack[0]:
+        return []
+    if not re.search(r'primer tomo.{0,20}segundo.{0,10}ambos',ack[0]):
+        return []
+    if re.search(r'https?://|\$|\b(pague|pago|deposito|transferencia|cancelar|mxn|pesos|vendido|cerrado)\b',ack[0]+buyer[0]):
+        return []
+    response=buyer[0].split('los libros de la buena memoria')[-1].split('me gusta responder')[0].strip(' .!')
+    if response not in ('me encantaria los 2','los 2','ambos','los dos','ambos tomos'):
+        return []
+    items=[dict(r) for r in db.execute("""SELECT * FROM customer_requests WHERE conversation=?
+        AND origin='messenger' AND state IN ('published','notified') ORDER BY title""",(row['conversation'],))]
+    expected={match[1]+', tomo 1',match[1]+', tomo 2'}
+    if len(items)!=2 or {jobs.normalized(r['title']) for r in items}!=expected:
+        return []
+    for child in items:
+        d=json.loads(child['details'])
+        if (jobs.normalized(child['customer'])!=jobs.normalized(row['customer'])
+            or d['event']!=json.loads(row['details'])['event']
+            or re.findall(r'\bcomment_id\b[\s:=#]*(\d+)\b',d['preferences'])!=[cid]
+            or not child['book_id'] or child['public_url']!=STORE+child['book_id']+'/'
+            or jobs.normalized(json.loads(child['result'])['title'])!=jobs.normalized(child['title'])
+            or not db.execute("SELECT 1 FROM publication_outbox WHERE book_id=? AND state='verified'",(child['book_id'],)).fetchone()
+            or db.execute('SELECT 1 FROM photo_receipts WHERE request=?',(child['id'],)).fetchone()):
+            return []
+    return items if len({r['book_id'] for r in items})==2 else []
+
+
+def public_match(text,book,url):
+    if not url or url not in text.split(): return False
+    # Pair each price with its own title and link. Ignore trailing link previews.
+    # Old snapshots placed the full hrefs after the preview, in DOM order.
+    short=STORE.split('/libro/')[0]+'/...'
+    if short in text:
+        links=list(dict.fromkeys(re.findall(re.escape(STORE)+r'[a-zA-Z0-9_-]+/',text)))
+        if len(links)!=text.count(short) or text.find(STORE)<text.rfind(short):
+            return False
+        for href in links:
+            text=text.replace(short,href,1)
+    before=text.split(url,1)[0]
+    part=re.split(r'https?://\S+',before)[-1]
+    amounts=re.findall(r'\$\s*([\d,]+(?:\.\d+)?)',part.replace(',',''))
+    return (jobs.normalized(book['title']) in jobs.normalized(part) and len(amounts)==1
+            and float(amounts[0])==float(book['price']))
+
+
+def public_step(db,key,profiles,reserve=True):
     row=jobs.get(db,key)
     if row['state']=='sent':
         return dict(step='done')
@@ -332,7 +387,6 @@ def public_step(db,key,profiles):
             or parse_qs(urlparse(source['url']).query)['comment_id']!=[cid]
             or source['checked']<time.time()-300
             or jobs.normalized(source['author'])!=jobs.normalized(row['customer'])
-            or title not in jobs.normalized(source['body'])
             or re.search(r'\b(pago|pague|deposito|transferencia|cancelar|gracias|vendido)\b',jobs.normalized(source['body']))):
         raise HTTPException(409,'Actualiza y revisa el comentario original.')
     for p in profiles['clients'].values():
@@ -345,15 +399,21 @@ def public_step(db,key,profiles):
             raise HTTPException(409,'Hay contexto privado. Verifica Messenger antes de responder.')
     if (not row['book_id'] or row['public_url']!=STORE+row['book_id']+'/'
             or not db.execute("SELECT 1 FROM publication_outbox WHERE state='verified' AND book_id=?",(row['book_id'],)).fetchone()
-            or db.execute("SELECT 1 FROM ad_comments WHERE parent=?",(cid,)).fetchone()
             or db.execute("SELECT 1 FROM photo_receipts WHERE request=?",(key,)).fetchone()
             or db.execute("SELECT 1 FROM public_claims WHERE cid=?",(cid,)).fetchone()
             or db.execute("SELECT 1 FROM customer_requests WHERE state='sent' AND json_extract(details,'$.event') LIKE ?",('%:'+cid,)).fetchone()):
         raise HTTPException(409,'Comprueba la ficha o la respuesta anterior. No repitas el envío.')
-    text=jobs.quote_text(json.loads(row['result']),row['public_url'],row['published'])
-    db.execute('INSERT INTO public_claims VALUES(?,?,?)',(key,cid,time.time()))
-    db.execute("INSERT OR REPLACE INTO reconciliation VALUES(?,?)",(key,'Respuesta pública reservada. Comprueba el envío antes de continuar.'))
-    return dict(step='quote',channel='facebook',comment_id=cid,comment_url=source['url'],
+    group=volumes(db,row,source,cid)
+    if not group:
+        raise HTTPException(409,'Revisa la petición y las respuestas del hilo público.')
+    text='\n\n'.join(jobs.quote_text(json.loads(r['result']),r['public_url'],r['published']) for r in group)
+    if reserve:
+        for child in group:
+            db.execute('INSERT INTO public_claims VALUES(?,?,?)',(child['id'],cid,time.time()))
+            db.execute("INSERT OR REPLACE INTO reconciliation VALUES(?,?)",(child['id'],'Respuesta pública reservada. Comprueba el envío antes de continuar.'))
+    return dict(step='quote' if reserve else 'public_review',channel='facebook',comment_id=cid,comment_url=source['url'],
+                requires_manual_approval=any('no enviar automaticamente' in jobs.normalized(json.loads(r['details'])['preferences']) for r in group),
+                requests=[r['id'] for r in group],public_urls=[r['public_url'] for r in group],
                 public_url=row['public_url'],text=text)
 
 
@@ -381,9 +441,11 @@ def read_direct(driver,url,cid):
         break
     items=visible_comments(driver,set())
     relevant=[item for item in items if item[0]==cid or item[1]==cid]
-    if not any(item[0]==cid for item in relevant):
+    if not any(item[0]==cid and not item[1] and not item[4] for item in relevant):
         raise ValueError('Comentario no visible')
     save_comments(relevant)
+    with jobs.transaction() as db:
+        db.execute('UPDATE comment_routes SET checked=? WHERE cid=? AND url=?',(time.time(),cid,url))
 
 
 @router.post('/{key}/public-reconcile')
@@ -394,7 +456,9 @@ async def public_reconcile(key:str):
             return dict(step='done',message_id=row['proof'])
         cid=row['conversation'].removeprefix('fb-')
         route=db.execute('SELECT url FROM comment_routes WHERE cid=?',(cid,)).fetchone()
-    if not reader or not route or not permalink(route[0]) or not cid.isdigit():
+    if (not reader or not route or not permalink(route[0]) or not cid.isdigit()
+            or parse_qs(urlparse(route[0]).query).get('comment_id')!=[cid]
+            or row['conversation']!='fb-'+cid or not jobs.is_comment(row)):
         raise HTTPException(409,'No hay enlace público verificado.')
     try:
         await asyncio.wait_for(asyncio.wrap_future(reader.enqueue_read(lambda driver:read_direct(driver,route[0],cid))),45)
@@ -416,7 +480,9 @@ def visible_comments(driver,seen):
             const id=params.get('reply_comment_id')||params.get('comment_id');
             if(!id || known.has(id))continue;
             const article=anchor.closest('[role=article]');
-            fragments.push(article.outerHTML);
+            const clone=article.cloneNode(true);
+            for(const link of clone.querySelectorAll('a[href]'))link.href=new URL(link.getAttribute('href'),document.baseURI).href;
+            fragments.push(clone.outerHTML);
             known.add(id);
         }
         return fragments.join('');

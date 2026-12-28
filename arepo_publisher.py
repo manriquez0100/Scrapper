@@ -43,6 +43,45 @@ def record_sent(db):
     db.execute('INSERT OR REPLACE INTO pilot_activity VALUES(1,?)', (time.time(),))
 
 
+def remind_pending():
+    """One catch-up per undelivered quote. Never resubmit an ambiguous SMTP delivery."""
+    from pathlib import Path
+    from arepo_email_trigger import configured
+    if not configured():
+        return
+    flags=json.loads(Path(__file__).with_name('meta_monitor.json').read_text(encoding='utf8'))
+    if not (flags.get('enabled') and flags.get('auto_send_enabled')):
+        return
+    now=time.time()
+    with transaction() as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS delivery_reminders(
+            request TEXT PRIMARY KEY, reserved REAL, status TEXT)""")
+        if db.execute("SELECT 1 FROM delivery_reminders WHERE reserved>?",(now-120,)).fetchone():
+            return
+        pending=db.execute("""SELECT r.id,r.conversation FROM delivery_ready r
+            JOIN publication_outbox p ON p.book_id=r.book_id AND p.state='verified'
+            WHERE r.state='notified' AND r.published<? AND r.proof IS NULL AND r.error=''
+            AND lower(r.details) NOT LIKE '%no enviar%'
+            AND NOT EXISTS(SELECT 1 FROM delivery_links WHERE request=r.id)
+            AND NOT EXISTS(SELECT 1 FROM public_claims WHERE request=r.id)
+            AND NOT EXISTS(SELECT 1 FROM delivery_reminders WHERE request=r.id)
+            ORDER BY r.published LIMIT 5""",(now-1800,)).fetchall()
+        if not pending:
+            return
+        batch=[dict(request=r['id'],channel='facebook' if r['conversation'].startswith('fb-') else 'messenger') for r in pending]
+        db.executemany("INSERT INTO delivery_reminders VALUES(?,?,'uncertain')",[(r['id'],now) for r in pending])
+    try:
+        ok=send_trigger(dict(id='delivery-review:'+','.join(r['id'] for r in pending),delivery_batch=batch))
+    except DeliveryUncertain:
+        return
+    except Exception:
+        ok=False
+    with transaction() as db:
+        db.executemany("UPDATE delivery_reminders SET status=? WHERE request=?",
+                       [('notified' if ok else 'failed',r['id']) for r in pending])
+    return True
+
+
 def tick(lane=None):
     now = time.time()
     with transaction() as db:
@@ -64,6 +103,9 @@ def tick(lane=None):
             if mail:
                 db.execute("UPDATE customer_requests SET error='Verificar entrega de correo' WHERE id=?",(mail['id'],))
     if not row and not mail:
+        if lane=='delivery':
+            import arepo_leases
+            if arepo_leases.notify(): return
         from arepo_requests import deep_notice, mail_result
         from arepo_email_trigger import configured
         if configured() and (notice:=deep_notice()):

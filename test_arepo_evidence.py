@@ -67,6 +67,15 @@ class EvidenceTests(unittest.TestCase):
         self.messages[-1]['role']='user'
         self.check(0)
 
+    def test_shortened_public_links(self):
+        first,second=[evidence.STORE+str(n)+'/' for n in (1,2)]
+        short=evidence.STORE.split('/libro/')[0]+'/...'
+        text=f'Libro tomo 1 $499 {short} Libro tomo 2 $599 {short} {first} {second} {first}'
+        book=dict(title='Libro tomo 1',price=499)
+        self.assertTrue(evidence.public_match(text,book,first))
+        self.assertFalse(evidence.public_match(text,book,second))
+        self.assertFalse(evidence.public_match(text.replace('$499','$599'),book,first))
+
     def test_public_reply_id(self):
         url=evidence.STORE+'0/'
         html=f'<div role="article">Los Libros De La Buena Memoria · Autor <a href="?id=100064161546206&comment_id=12&reply_comment_id=13">fecha</a>Libro 0 $499 <a href="{url}">...</a></div>'

@@ -42,7 +42,7 @@ def status():
           (SELECT count(*) FROM customer_requests r LEFT JOIN local_quotes q ON r.id=q.request
            WHERE r.state='searching' AND q.request IS NULL) claimed_only,
           (SELECT count(*) FROM local_quotes q JOIN customer_requests r ON q.request=r.id
-           WHERE r.state='searching' AND q.state='queued') local_waiting,
+           WHERE r.state IN ('searching','received') AND q.state='queued') local_waiting,
           (SELECT count(DISTINCT criteria) FROM local_quotes q JOIN customer_requests r ON q.request=r.id
            WHERE r.state='searching' AND q.state='running') local_running,
           (SELECT count(*) FROM local_quotes q JOIN customer_requests r ON q.request=r.id
@@ -88,18 +88,21 @@ async def run(stop):
     next_sync = 0
     recovery = None
     async def deliveries():
+        next_check=0
         while not stop.is_set():
             if os.getenv('AREPO_PILOT')=='1':
                 try:
                     await asyncio.to_thread(arepo_publisher.tick,'delivery')
+                    now=asyncio.get_running_loop().time()
+                    if now>=next_check:
+                        next_check=now+60
+                        await asyncio.to_thread(arepo_publisher.remind_pending)
                 except Exception:
                     logging.exception('Error al notificar cotización')
             try:
                 await asyncio.wait_for(stop.wait(),timeout=2)
             except asyncio.TimeoutError:
                 pass
-    with arepo_requests.transaction() as db:
-        db.execute("UPDATE local_quotes SET state='queued' WHERE state='running'")
     workers=[asyncio.create_task(arepo_requests.quote_worker(stop)) for _ in range(3)]
     delivery=asyncio.create_task(deliveries())
     running = True

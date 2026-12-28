@@ -167,6 +167,43 @@ class Pilot(unittest.TestCase):
             db.execute("UPDATE events SET event=? WHERE request=?",(event,key))
         return url,chat,profiles,event
 
+    def test_numeric_comment_two_volumes(self):
+        import arepo_evidence as e
+        import json
+        url,chat,profiles,event=self.synthetic_comment()
+        first=url.split('/')[-1]
+        old=f'{e.PAGE_ID}:123:123'
+        route='https://business.facebook.com/permalink.php?story_fbid=pfbidXYZ&id=100064161546206&comment_id=123'
+        self.assertEqual(e.permalink(route.replace('business','fake')),None)
+        with a.transaction() as db:
+            db.execute("UPDATE customer_requests SET conversation='123', details=json_set(details,'$.conversation','123','$.event',?) WHERE id=?",(old,first))
+            db.execute("UPDATE events SET event=? WHERE request=?",(old,first))
+            db.execute("UPDATE ad_comments SET body='Test · Un libro de Autor' WHERE id='123'")
+            db.execute("INSERT INTO ad_comments VALUES('124','123','Los Libros De La Buena Memoria','Buscaremos Un libro. ¿Busca el primer tomo, el segundo o ambos?',1,0)")
+            db.execute("INSERT INTO ad_comments VALUES('125','123','Test','Los Libros De La Buena Memoria me encantaría los 2',0,0)")
+            db.execute("INSERT INTO comment_routes VALUES('123',?,?)",(e.permalink(route),a.time.time()))
+            db.execute("""INSERT INTO customer_requests(id,origin,conversation,customer,title,state,details,book_id,result,public_url)
+                SELECT 'second',origin,conversation,customer,title,state,details,'second',result,? FROM customer_requests WHERE id=?""",(e.STORE+'second/',first))
+            db.execute("INSERT INTO publication_outbox(book_id,state) VALUES('second','verified')")
+            for n,key in enumerate((first,'second'),1):
+                title='Un libro, tomo '+str(n)
+                db.execute("UPDATE customer_requests SET title=?,result=json_set(result,'$.title',?),details=json_set(details,'$.title',?) WHERE id=?",(title,title,title,key))
+            a.repair_public(db)
+            a.repair_public(db)
+            self.assertEqual(a.get(db,first)['conversation'],'fb-123')
+            self.assertEqual(a.get(db,'second')['conversation'],'fb-123')
+            data=e.public_step(db,first,dict(clients={}),reserve=False)
+            self.assertEqual(data['step'],'public_review')
+            self.assertEqual(data['requests'],[first,'second'])
+            self.assertEqual(data['text'].count('$400'),2)
+            e.public_step(db,'second',dict(clients={}))
+            with self.assertRaises(a.HTTPException):
+                e.public_step(db,first,dict(clients={}))
+        for _ in range(2):
+            e.save_comments([('127','123','Los Libros De La Buena Memoria',data['text'],1)])
+        for key in (first,'second'):
+            self.assertEqual(self.c.get(self.path+'/'+key).json()['proof'],'127')
+
     def test_delivery_priority_and_metric(self):
         import arepo_publisher as publisher
         import arepo_service as service

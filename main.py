@@ -1041,6 +1041,8 @@ app = FastAPI(
 )
 
 catalog_jobs = CatalogJobs()
+import arepo_leases
+arepo_leases.catalog=catalog_jobs
 import arepo_routing
 arepo_routing.source_enabled = catalog_jobs.enabled
 import arepo_requests
