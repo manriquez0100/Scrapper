@@ -759,6 +759,70 @@ class Pilot(unittest.TestCase):
             self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
         self.assertEqual(self.c.get(url).json()['proof'],'mid.final')
 
+    def test_exact_price_after_registered_photo_and_stage(self):
+        from arepo_evidence import PAGE_ID
+        from unittest.mock import AsyncMock
+        url,ms=self.deliver_album(['https://example.org/a.jpg'],['https://example.org/a.jpg'])
+        key=url.split('/')[-1]
+        # Match the production shape: the photo has unknown direction in the DOM,
+        # but its actual outgoing MID was previously registered.
+        ms[0]['id']='mid.customer'
+        with a.transaction() as db:
+            db.execute("UPDATE customer_requests SET details=json_set(details,'$.event',?) WHERE id=?",
+                       (f'{PAGE_ID}:42:mid.customer',key))
+        chat=dict(thread_id='42',page_id=PAGE_ID,name='Test',status='queued',messages=ms)
+        profile=dict(meta=chat)
+        profiles={'clients':{f'meta:{PAGE_ID}:42':profile}}
+        ctx=self.path+'/stages/context/42'
+        with patch.object(a,'load_profiles',AsyncMock(return_value=profiles)):
+            d=self.c.get(ctx).json()
+            self.assertEqual(d['stage'],'quote')
+            self.assertFalse(d['manual'])
+            self.assertTrue(d['continuation'])
+            self.assertFalse(d['send_authorized'])
+            ms.append(dict(id='mid.question',role='user',content='Exactamente , cuánto cuesta ?'))
+            self.assertEqual(self.c.get(ctx).json()['stage'],'quote')
+            result=self.c.get(url+'/reply')
+            self.assertEqual(result.status_code,200,result.text)
+            plan=result.json()
+            self.assertEqual(plan['step'],'quote')
+            self.assertTrue(plan['follow_up'])
+            self.assertIn('$400 MXN',plan['text'])
+            self.assertEqual(len(self.c.get(url).json()['photos']),1)
+            self.c.put(self.path+'/stages/settings/quote',json={'enabled':False})
+            self.assertTrue(self.c.get(ctx).json()['manual'])
+            self.c.put(self.path+'/stages/settings/quote',json={'enabled':True})
+            with patch.dict('os.environ',AREPO_PILOT='1'):
+                self.assertFalse(a.stages.meta_allowed(profile,dict(enabled=True,auto_send_enabled=True),True))
+            for changed in ('Cuanto cuesta otro libro?','Ya pague','No gracias','Demasiado caro','Quiero otra edicion'):
+                ms[-1]['content']=changed
+                self.assertFalse(self.c.get(ctx).json()['continuation'])
+                self.assertEqual(self.c.get(url+'/reply').status_code,409)
+            ms[-1]['content']='Exactamente , cuánto cuesta ?'
+            ms[1]['id']='mid.unverified'
+            self.assertFalse(self.c.get(ctx).json()['continuation'])
+            self.assertEqual(self.c.get(url+'/reply').status_code,409)
+            ms[1]['id']='mid.photo0'
+            profile['automation_closed']=True
+            self.assertTrue(self.c.get(ctx).json()['manual'])
+            self.assertEqual(self.c.get(url+'/reply').status_code,409)
+            profile['automation_closed']=False
+            ms.append(dict(id='mid.final',role='assistant',content=plan['text']))
+            self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
+            self.assertEqual(self.c.get(url).json()['proof'],'mid.final')
+            self.assertEqual(len(self.c.get(url).json()['photos']),1)
+
+    def test_public_search_ack_not_previous_quote(self):
+        from arepo_public import check_dialog
+        root=dict(author='Persona',body='Busco Un libro')
+        check_dialog(root,[dict(author='Page',own=True,body='Con gusto buscamos el libro.')])
+        for text in ('Con gusto buscamos. El precio es $500 MXN.',
+                     'Con gusto buscamos por Messenger.',
+                     'Con gusto buscamos, ya lo encontramos.',
+                     'Con gusto buscamos, pero el pedido fue cancelado.'):
+            with self.assertRaises(a.HTTPException):
+                check_dialog(root,[dict(author='Page',own=True,body=text)])
+
     def test_reference_note_is_not_quote(self):
         url,ms=self.deliver_album(['https://example.org/1.jpg'],[])
         ms.append(dict(id='mid.note',role='assistant',content='Imagen de referencia de la edición de Un libro.'))

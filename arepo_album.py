@@ -46,6 +46,18 @@ def clean(text):
     return ' '.join(text.split())
 
 
+def clarification(text):
+    """Accept only an isolated price or delivery question, not a new request."""
+    from arepo_requests import normalized
+    text=normalized(text).strip(' ¿?¡!.')
+    # Customers often preface an exact price question with "exactamente".
+    text=re.sub(r'^exactamente\s*,?\s+', '', text)
+    text=text.strip(' ¿?¡!.')
+    return text in {
+        'precio','que precio tiene','cuanto cuesta','precio por favor','cual es el precio',
+        'plazo','cuando llega','cuanto tarda en llegar','fecha de entrega','tiempo de entrega'}
+
+
 def context(messages,count,book):
     """Do not discard any photo, unknown reply, or ambiguous customer request."""
     from arepo_requests import normalized
@@ -60,9 +72,7 @@ def context(messages,count,book):
             remaining.append(m)
             continue
         seen.add(mid)
-        if m.get('role')=='user' and content in {
-            'precio','que precio tiene','cuanto cuesta','precio por favor','cual es el precio',
-            'plazo','cuando llega','cuanto tarda en llegar','fecha de entrega','tiempo de entrega'}:
+        if m.get('role')=='user' and clarification(content):
             question=True
             continue
         if (not remaining and count and m.get('role')=='assistant'

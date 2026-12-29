@@ -53,7 +53,7 @@ def classify(profile, quoted=False):
             break
         recent.append(message.get('content') or '')
     text = ' '.join(words(' '.join(reversed(recent))))
-    if not text or re.search(r'\b(no gracias|no me interesa|cancelar|ya no|ya lo compre|no quiero|no deseo|no lo quiero|no la quiero|no voy a comprar)\b', text):
+    if not text or re.search(r'\b(no gracias|no me interesa|cancelar|ya no|ya lo compre|no quiero|no deseo|no lo quiero|no la quiero|no voy a comprar|dejalo|demasiado caro|precio de oro)\b', text):
         return None
     if re.search(r'\b(comprobante|pague|deposit[eoa]|transferi|transferencia|pago realizado|ya pagado|ya mande|recibo|pagado)\b',text):
         return None
@@ -68,11 +68,71 @@ def classify(profile, quoted=False):
     return 'intake'
 
 
+def quote_continuation(db, profile):
+    """A verified album is part of an active quote, not a new intake.
+    This is routing only; private_action still checks the actual receipt/fence.
+    """
+    import arepo_requests as jobs
+    from arepo_album import album, context
+    from arepo_evidence import PAGE_ID
+    chat=profile.get('meta') or {}
+    thread=str(chat.get('thread_id') or '')
+    if not thread.isdigit() or str(chat.get('page_id'))!=PAGE_ID:
+        return False
+    rows=list(db.execute("""SELECT * FROM customer_requests WHERE conversation=?
+        AND origin='messenger' AND state IN ('published','notified') AND public_url IS NOT NULL
+        AND EXISTS(SELECT 1 FROM photo_receipts WHERE request=customer_requests.id)""",(thread,)))
+    if len(rows)!=1:
+        return False
+    row=dict(rows[0])
+    if jobs.normalized(chat.get('name',''))!=jobs.normalized(row['customer']) or not row['customer']:
+        return False
+    if jobs.is_comment(row) or db.execute("SELECT 1 FROM delivery_fence WHERE conversation=? AND started IS NOT NULL",(thread,)).fetchone():
+        return False
+    if any(x.get('status') in ('sending','unknown','delivery_unknown') for x in profile.get('outbound',{}).values()):
+        return False
+    try:
+        book=json.loads(row['result'])
+        messages=chat.get('messages') or []
+        event=json.loads(row['details'])['event'].split(':',2)
+        if event[:2]!=[PAGE_ID,thread] or len(event)!=3:
+            return False
+        anchors=[i for i,m in enumerate(messages) if m.get('id')==event[2] and m.get('role')=='user']
+        if len(anchors)!=1:
+            return False
+        tail=messages[anchors[0]+1:]
+        while tail and jobs.acknowledgement(row,tail[0]):
+            tail=tail[1:]
+        receipts=list(db.execute("SELECT position,conversation,message FROM photo_receipts WHERE request=? ORDER BY position",(row['id'],)))
+        count=len(receipts)
+        total=len(album(book))
+        if not count or count>total or len(tail)<count:
+            return False
+        if len({m.get('id') for m in tail})!=len(tail):
+            return False
+        # Only actual registered photo IDs, in precisely the registered order.
+        for i,r in enumerate(receipts):
+            m=tail[i]
+            if (r['position']!=i or r['conversation']!=thread or r['message']!=m.get('id')
+                    or not re.fullmatch(r'mid\.\S+',r['message'])
+                    or m.get('role') not in ('assistant','attachment') or not m.get('image_attachment')):
+                return False
+        if len(tail)==count:
+            return True
+        if count!=total:
+            return False
+        remaining,question=context(tail,count,book)
+        return question and len(remaining)==count
+    except (HTTPException,KeyError,TypeError,ValueError):
+        return False
+
+
 def route(db, profile):
     meta = profile.get('meta') or {}
     thread = str(meta.get('thread_id') or '')
     quoted = bool(thread and db.execute("SELECT 1 FROM customer_requests WHERE conversation=? AND state='sent'",(thread,)).fetchone())
-    stage = classify(profile, quoted)
+    continuing = quote_continuation(db, profile)
+    stage = 'quote' if continuing else classify(profile, quoted)
     flags = transport() if transport else None
     blocked = (not stage or profile.get('automation_closed')
                or (flags is not None and (os.getenv('AREPO_PILOT')!='1' or not flags.get('enabled')
@@ -80,7 +140,7 @@ def route(db, profile):
                or meta.get('status') in ('paid','closed','sent','sending','delivery_unknown','unknown','uncertain')
                or profile.get('lifecycle',{}).get('stage') in ('Pago confirmado en el chat','Pago reportado por verificar','Envío reportado'))
     return dict(stage=stage, draft=DRAFTS.get(stage,'Revisar manualmente el historial y la evidencia.'),
-                manual=bool(blocked or not settings(db).get(stage)), already_quoted=quoted)
+                manual=bool(blocked or not settings(db).get(stage)), already_quoted=quoted, continuation=continuing)
 
 
 def meta_allowed(profile, flags, results=False):
@@ -91,7 +151,7 @@ def meta_allowed(profile, flags, results=False):
         return False
     with jobs.transaction(read=True) as db:
         decision = route(db, profile)
-        return not decision['manual'] and (not results or (settings(db)['quote'] and not decision['already_quoted']))
+        return not decision['manual'] and not decision['continuation'] and (not results or (settings(db)['quote'] and not decision['already_quoted']))
 
 
 def enabled(stage):

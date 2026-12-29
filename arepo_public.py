@@ -45,7 +45,7 @@ def check_dialog(source,replies):
                     and '?' in text and not re.search(r'\b(disponible|enviado|agotado)\b',text)):
                 continue
             if (re.fullmatch(r'(hola|buen[ao]s? (dias?|tardes|noches))(\s+\w+)?',' '.join(words(text)))
-                    or re.search(r'\b(registramos|recibimos|anotamos|buscaremos|comenzaremos|estamos buscando|iniciaremos|iniciamos|estamos revisando|estamos verificando)\b',text)
+                    or re.search(r'\b(registramos|recibimos|anotamos|buscaremos|con gusto buscamos|continuaremos buscando|seguiremos buscando|comenzaremos|estamos buscando|iniciaremos|iniciamos|estamos revisando|estamos verificando)\b',text)
                     and not re.search(r'[?¿]|\b(encontramos|disponible|confirmado|enviado|entregado)\b',text)):
                 continue
         else:
