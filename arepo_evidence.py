@@ -470,6 +470,8 @@ def public_step(db,key,profiles,reserve=True):
         raise HTTPException(409,'Comprueba la ficha o la respuesta anterior. No repitas el envío.')
     text='\n\n'.join(jobs.quote_text(json.loads(r['result']),r['public_url']) for r in group)+jobs.arepo_terms.pending(db,row,group)
     if reserve:
+        jobs.stages.require(db,'quote')
+        jobs.stages.check_transport(row['conversation'])
         for child in group:
             jobs.offers.available(db,child)
     attempt=time.time() if reserve else None

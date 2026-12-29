@@ -64,7 +64,10 @@ def sweep(db,now):
         AND NOT EXISTS(SELECT 1 FROM local_quotes WHERE request=r.id)
         AND (trim(r.title)!='' OR NOT EXISTS(SELECT 1 FROM quote_notices WHERE request=r.id))
         ORDER BY r.received LIMIT 100""",(now-TTL,)).fetchall()
+    flags=requests.stages.settings(db)
     for row in rows:
+        if not flags['quote'] or (row['state']=='received' and not flags['intake']):
+            continue
         data=criteria(row)
         if not data:
             # Keep the original intake editable. Never send the raw chat to a scraper.
@@ -81,8 +84,11 @@ def reserve(db,owner,now):
     from arepo_match import words, isbn
     db.create_function("title_key",1,lambda value:" ".join(words(value)),deterministic=True)
     db.create_function("isbn_key",1,isbn,deterministic=True)
+    flags=requests.stages.settings(db)
+    if not flags['quote']:
+        return
     job=db.execute("""SELECT q.* FROM local_quotes q JOIN customer_requests r ON r.id=q.request
-        WHERE r.state IN ('received','searching') AND q.state='queued' AND q.created<=?
+        WHERE r.state IN ('received','searching') AND (r.state!='received' OR ?) AND q.state='queued' AND q.created<=?
         AND NOT EXISTS(SELECT 1 FROM quote_leases WHERE request=q.request)
         AND NOT EXISTS(SELECT 1 FROM local_quotes x WHERE x.state='running' AND
             (x.criteria=q.criteria OR
@@ -90,7 +96,7 @@ def reserve(db,owner,now):
              OR (isbn_key(json_extract(q.criteria,'$.isbn'))!='' AND
                  isbn_key(json_extract(q.criteria,'$.isbn'))=isbn_key(json_extract(x.criteria,'$.isbn')))))
         AND (SELECT count(*) FROM local_quotes WHERE state='running')<3
-        ORDER BY q.created,q.request LIMIT 1""",(now,)).fetchone()
+        ORDER BY q.created,q.request LIMIT 1""",(flags["intake"],now,)).fetchone()
     if not job:
         return
     key=job['request']
@@ -231,7 +237,8 @@ async def worker(stop):
                     if now>=due:
                         sweep(db,now)
                         due=now+15
-                    job=reserve(db,owner,now)
+                    if requests.stages.settings(db)['quote']:
+                        job=reserve(db,owner,now)
                 if job:
                     try:
                         result=await monitor(job)
@@ -261,11 +268,13 @@ def notify():
              WHERE n.state='pending' AND n.created<=strftime('%s','now')-30 AND n.retry<=? AND r.state IN ('received','searching')
              AND (q.request IS NULL OR q.state NOT IN ('queued','running','obsolete'))
              ORDER BY q.state='candidate' DESC,n.created LIMIT 10""",(time.time(),)).fetchall()
+        flags=requests.stages.settings(db)
+        rows=[r for r in rows if flags['intake' if r['status']=='identify' else 'quote']]
         if not rows: return
         keys=[(r['request'],) for r in rows]
         db.executemany("UPDATE quote_notices SET state='uncertain' WHERE request=?",keys)
     try:
-        ok=send_trigger(dict(id='local:'+','.join(k for k, in keys),quotes=[dict(r) for r in rows]))
+        ok=all(requests.stages.enabled('intake' if r['status']=='identify' else 'quote') for r in rows) and send_trigger(dict(id='local:'+','.join(k for k, in keys),quotes=[dict(r) for r in rows]))
     except DeliveryUncertain:
         return
     except Exception:

@@ -55,6 +55,79 @@ class Pilot(unittest.TestCase):
         offer['condition']='Usado'
         self.assertEqual(self.c.post(path,json=offer).status_code,200)
 
+    def test_stage_switches_and_history(self):
+        import arepo_stages as stages
+        route=self.path+'/stages/settings'
+        initial=self.c.get(route).json()
+        self.assertEqual(initial,dict.fromkeys(stages.DRAFTS,True))
+        for key in initial:
+            self.assertEqual(self.c.put(route+'/'+key,json={'enabled':False}).json(),dict(initial,**{key:False}))
+            self.assertFalse(self.c.get(route).json()[key])
+            self.assertTrue(self.c.put(route+'/'+key,json={'enabled':True}).json()[key])
+        self.assertEqual(self.c.put(route+'/bad',json={'enabled':True}).status_code,404)
+        self.assertEqual(self.c.put(route+'/quote',json={'enabled':'true'}).status_code,422)
+        self.assertEqual(self.c.put(route+'/quote',json={'enabled':False},headers={'origin':'https://example.invalid'}).status_code,403)
+        history=[]
+        profile={'meta':{'messages':history,'thread_id':'123'}}
+        async def load():
+            return {'clients':{'meta:123':profile}}
+        with patch.object(a,'load_profiles',load):
+            for msg,expected in [('Hola','welcome'),('Busco un libro','intake'),('¿Precio?','intake'),('Lo quiero','intent'),('Ya pagué',''),('Adjunto comprobante','')]:
+                history.extend([{'role':'assistant','content':'respuesta'},{'role':'user','content':msg}])
+                data=self.c.get(self.path+'/stages/context/123').json()
+                self.assertEqual(data['stage'],expected or None)
+                self.assertFalse(data['send_authorized'])
+                self.assertTrue(data['draft'])
+                if expected:
+                    self.c.put(route+'/'+expected,json={'enabled':False})
+                    self.assertTrue(self.c.get(self.path+'/stages/context/123').json()['manual'])
+                    self.c.put(route+'/'+expected,json={'enabled':True})
+                else:
+                    self.assertTrue(data['manual'])
+            history[-1]['content']='¿Precio?'
+            self.assertEqual(stages.classify(profile,True),'quote')
+
+    def test_paid_drafts(self):
+        from arepo_stages import followup
+        order=dict(mode='live',id='synthetic',paymentStatus='approved',paidAt=123,paymentId='receipt',fulfillmentStatus='new')
+        self.assertTrue(followup(order,True)['draft'])
+        self.assertFalse(followup(order,True)['send_authorized'])
+        self.assertFalse(followup(order,False)['draft'])
+        for key,val in [('mode','test'),('paymentReview',True),('paymentStatus','refunded'),('paidAt',None),('paymentId','')]:
+            self.assertIsNone(followup(dict(order,**{key:val}),True))
+
+    def test_meta_stage_guards(self):
+        import os
+        flags=dict(enabled=True,auto_send_enabled=True)
+        profile=dict(meta=dict(thread_id='t',messages=[dict(role='user',content='Hola')]))
+        with patch.dict(os.environ,AREPO_PILOT='1'):
+            self.assertTrue(a.stages.meta_allowed(profile,flags))
+            self.assertFalse(a.stages.meta_allowed(profile,dict(flags,excluded_thread_ids=['t'])))
+            self.assertFalse(a.stages.meta_allowed(profile,dict(flags,auto_send_enabled=False)))
+            self.c.put(self.path+'/stages/settings/welcome',json={'enabled':False})
+            self.assertFalse(a.stages.meta_allowed(profile,flags))
+            profile['meta']['messages'][0]['content']='Quiero comprar el libro'
+            self.assertTrue(a.stages.meta_allowed(profile,flags))
+            self.c.put(self.path+'/stages/settings/intent',json={'enabled':False})
+            self.assertFalse(a.stages.meta_allowed(profile,flags))
+            profile['meta']['messages'][0]['content']='Busco el libro'
+            self.assertTrue(a.stages.meta_allowed(profile,flags))
+            self.c.put(self.path+'/stages/settings/intake',json={'enabled':False})
+            self.assertFalse(a.stages.meta_allowed(profile,flags))
+            self.assertEqual(self.c.post(self.path+'/abc/triage',json={'reason':'manual'}).status_code,409)
+
+    def test_pause_reserved_quote(self):
+        url,_=self.published_chat([])
+        token=self.c.post(url+'/delivery-claim').json()['token']
+        switch=self.path+'/stages/settings/quote'
+        self.c.put(switch,json={'enabled':False})
+        self.assertEqual(self.c.post(url+'/delivery-start',json={'token':token}).status_code,409)
+        with a.transaction(read=True) as db:
+            self.assertIsNone(db.execute('select started from delivery_fence where token=?',(token,)).fetchone()[0])
+        self.c.put(switch,json={'enabled':True})
+        self.assertEqual(self.c.post(url+'/delivery-start',json={'token':token}).status_code,200)
+        self.assertEqual(self.c.post(url+'/delivery-start',json={'token':token}).status_code,409)
+
     def test_revalidate_before_reserving(self):
         import arepo_publisher as worker
         url,messages=self.published_chat([])
@@ -329,6 +402,11 @@ class Pilot(unittest.TestCase):
             self.assertEqual(data['step'],'public_review')
             self.assertEqual(data['requests'],[first,'second'])
             self.assertEqual(data['text'].count('$400'),2)
+            a.stages.set_stage(db,'quote',False)
+            with self.assertRaises(a.HTTPException):
+                e.public_step(db,'second',dict(clients={}))
+            self.assertEqual(db.execute('SELECT count(*) FROM public_claims').fetchone()[0],0)
+            a.stages.set_stage(db,'quote',True)
             e.public_step(db,'second',dict(clients={}))
             with self.assertRaises(a.HTTPException):
                 e.public_step(db,first,dict(clients={}))

@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Request, Depends
 from pydantic import BaseModel, Field
 import arepo_offers as offers
 import arepo_album
+import arepo_stages as stages
 import arepo_terms
 from arepo_routing import plan
 from product_images import image_urls
@@ -243,6 +244,7 @@ def register_one(db, body):
 
 def register(body: Intake):
     with transaction() as db:
+        stages.require(db,'intake')
         return register_one(db,body)
 
 
@@ -255,12 +257,57 @@ def local(request: Request):
 router = APIRouter(prefix='/arepo/requests', dependencies=[Depends(local)])
 router.post('')(register)
 
+@router.get('/stages/settings')
+def read_stages():
+    with transaction() as db:
+        return stages.settings(db)
+
+
+@router.put('/stages/settings/{stage}')
+def update_stage(stage:str,body:stages.Switch):
+    with transaction() as db:
+        return stages.set_stage(db,stage,body.enabled)
+
+
+@router.get('/stages/drafts')
+async def stage_drafts():
+    if not load_profiles:
+        return []
+    profiles=(await load_profiles())['clients'].values()
+    output=[]
+    with transaction(read=True) as db:
+        for profile in profiles:
+            chat=profile.get('meta') or {}
+            if not chat.get('needs_reply') or not chat.get('thread_id'):
+                continue
+            decision=stages.route(db,profile)
+            if not decision['stage']:
+                continue
+            output.append(dict(decision,reference=str(chat['thread_id'])[-6:],send_authorized=False))
+    return output
+
+
+@router.get('/stages/context/{thread_id}')
+async def stage_context(thread_id:str):
+    if not load_profiles:
+        raise HTTPException(409,'Sin historial')
+    data=await load_profiles()
+    matches=[p for p in data['clients'].values() if str((p.get('meta') or {}).get('thread_id'))==thread_id]
+    if len(matches)!=1:
+        raise HTTPException(409,'Verifica el destinatario')
+    with transaction(read=True) as db:
+        decision=stages.route(db,matches[0])
+    return {**decision,'send_authorized':False}
+
+
+
 
 @router.post('/{key}/books')
 def split_books(key:str, books:list[BookIntent]):
     if not 1<=len(books)<=100:
         raise HTTPException(422,'Indica entre 1 y 100 libros')
     with transaction() as db:
+        stages.require(db,"intake")
         row=get(db,key)
         if row['origin']!='messenger' or row['state'] in ('cancelled','closed'):
             raise HTTPException(409,'Solicitud no apta para separar libros')
@@ -323,6 +370,7 @@ def detail(key: str):
 def resume_intake(key:str):
     import meta_intake
     with transaction() as db:
+        stages.require(db,"intake")
         meta_intake.setup(db)
         row=get(db,key)
         if row['state']!='review' or row['origin']!='messenger' or row['public_url'] or row['result']:
@@ -338,6 +386,7 @@ def triage(key:str,body:dict):
     reason=str(body.get('reason') or '').strip()[:300]
     if not reason: raise HTTPException(422,'Falta el motivo')
     with transaction() as db:
+        stages.require(db,"intake")
         if get(db,key)['state']!='received':
             raise HTTPException(409,'Ya está en atención')
         db.execute("UPDATE customer_requests SET state='review',error=? WHERE id=?",(reason,key))
@@ -351,6 +400,7 @@ local_router=None
 @router.post('/{key}/local-quote')
 def local_quote(key:str):
     with transaction() as db:
+        stages.require(db,"quote")
         row=get(db,key)
         if row['state']!='searching' or not local_router:
             raise HTTPException(409,'Revisa el estado de atención y el buscador local.')
@@ -376,6 +426,9 @@ async def quote_worker(stop):
 def claim(key: str):
     import arepo_leases as leases
     with transaction() as db:
+        stages.require(db,"quote")
+        if get(db,key)['state']=='received':
+            stages.require(db,'intake')
         if get(db,key)['state'] not in ('received','clarification') or db.execute(
                 "SELECT 1 FROM local_quotes WHERE request=?",(key,)).fetchone():
             raise HTTPException(409,'Ya está en atención')
@@ -440,6 +493,7 @@ def save(key: str, body: QuoteBook, catalog_id: str = ""):
             raise HTTPException(409,'Verifica identidad, fotos, disponibilidad y envío de la ficha')
 
     with transaction() as db:
+        stages.require(db,"quote")
         row = get(db,key)
         if row['state']=='superseded':
             raise HTTPException(409,'Oferta descartada')
@@ -1000,6 +1054,8 @@ async def private_action(key,token):
             raise HTTPException(409,'La solicitud cambió. Actualiza la conversación.')
         plan=record_quote(db,current,messages,status)
         if plan['step']!='done':
+            stages.require(db,'quote')
+            stages.check_transport(current['conversation'])
             offers.available(db,current)
         return reserve(db,current,plan,token)
 
@@ -1067,6 +1123,8 @@ def no_results(key: str, body:dict):
 
 def deep_notice():
     with transaction() as db:
+        if not stages.settings(db)['intake']:
+            return
         db.execute('CREATE TABLE IF NOT EXISTS deep_mail(id TEXT PRIMARY KEY, state TEXT)')
         row = db.execute('''SELECT id,title FROM customer_requests WHERE origin='deep' AND state='received'
             AND id NOT IN (SELECT id FROM deep_mail) ORDER BY received,id LIMIT 1''').fetchone()
@@ -1120,6 +1178,7 @@ def reject(key:str):
 @router.post('/{key}/revalidate')
 def revalidate(key:str,body:QuoteBook):
     with transaction() as db:
+        stages.require(db,"quote")
         row=editable(db,key)
         # Persist the block even when the new observation cannot be accepted.
         db.execute("UPDATE customer_requests SET found=NULL,error='Revalida la oferta antes de enviar' WHERE id=?",(key,))
@@ -1132,6 +1191,7 @@ def revalidate(key:str,body:QuoteBook):
     if catalog_document_id({**payload,'seller_name':'Los libros de la buena memoria'})!=row['book_id']:
         raise HTTPException(409,'La ficha externa debe actualizarse en su origen')
     with transaction() as db:
+        stages.require(db,'quote')
         current=editable(db,key)
         old=json.loads(row['result'])
         old.setdefault('verified_photo_urls',None)
@@ -1185,4 +1245,7 @@ def queues():
                 seen.add(row['conversation'])
         result['verification'].extend(r[0] for r in db.execute("""SELECT id FROM customer_requests
             WHERE state='pending_publication' ORDER BY found"""))
+        if not stages.settings(db)['quote']:
+            result['manual']=result['verification']+result['delivery']
+            result['verification'],result['delivery']=[],[]
         return result

@@ -25,6 +25,7 @@ from business_insights import lifecycle, write_report
 from customer_lifecycle import normalized, route, subscription
 from arepo_email_trigger import configured as email_configured
 from arepo_outbox import ArepoOutbox
+import arepo_stages as stages
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +263,9 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             await asyncio.sleep(30)
 
     outbox = ArepoOutbox(load_settings, save_settings, load, lock, reader, closed_conversation, event_db)
+    if monitor_path is None:
+        outbox.stage_gate = stages.meta_allowed
+        stages.transport = load_settings
 
     async def queue_recent_pending():
         """Recheck recent unsent drafts in Meta before automatic delivery."""
@@ -974,6 +978,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             profile = data['clients'][key]
             state = profile['meta']
             if auto and monitor_path is None:
+                if not stages.meta_allowed(profile, load_settings(), body.kind=='results'):
+                    raise HTTPException(409,'Etapa manual o envío bloqueado. Conserva el borrador.')
                 import arepo_requests as deliveries
                 with deliveries.transaction(read=True) as pending:
                     if pending.execute('SELECT 1 FROM delivery_fence WHERE conversation=? AND (started IS NOT NULL OR expires>?)',
@@ -1032,7 +1038,20 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
         diagnostic = {}
         log_attempt(receipt, 'queued', automatic=auto)
         try:
-            result = await asyncio.wrap_future(reader.enqueue_send(url, text, customer_id, name))
+            args = (url, text, customer_id, name)
+            if auto and monitor_path is None:
+                loop = asyncio.get_running_loop()
+                async def current_permission():
+                    current = (await load())['clients'].get(key,{})
+                    chat = current.get('meta') or {}
+                    if (chat.get('last_customer_message_id')!=customer_id or chat.get('fingerprint')!=body.fingerprint
+                            or chat.get('status')!='sending' or closed_conversation(current,chat)):
+                        return False
+                    return stages.meta_allowed({**current,'meta':{**chat,'status':'ready'}},load_settings(),body.kind=='results')
+                def final_check():
+                    return asyncio.run_coroutine_threadsafe(current_permission(),loop).result(timeout=5)
+                args += (final_check,)
+            result = await asyncio.wrap_future(reader.enqueue_send(*args))
             outcome = 'sent'
         except SendFailure as failure:
             error = str(failure)

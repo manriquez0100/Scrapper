@@ -1,6 +1,7 @@
 """Publication and mail processing for the backend pilot."""
 import json
 import logging
+import arepo_stages as stages
 import re
 import time
 from arepo_requests import transaction
@@ -73,6 +74,8 @@ def remind_pending():
     if not (flags.get('enabled') and flags.get('auto_send_enabled')):
         return
     now=time.time()
+    if not stages.enabled('quote'):
+        return
     with transaction() as db:
         db.execute("""CREATE TABLE IF NOT EXISTS delivery_reminders(
             request TEXT PRIMARY KEY, reserved REAL, status TEXT)""")
@@ -101,7 +104,7 @@ def remind_pending():
         batch=[dict(request=r['id'],channel='facebook' if r['conversation'].startswith('fb-') else 'messenger') for r in pending]
         db.executemany("INSERT INTO delivery_reminders VALUES(?,?,'uncertain') ON CONFLICT(request) DO UPDATE SET status='uncertain',reserved=excluded.reserved",[(r['id'],now) for r in pending])
     try:
-        ok=send_trigger(dict(id=f'delivery-review-v3:{int(now//3600)}:'+','.join(r['id'] for r in pending),delivery_batch=batch))
+        ok=stages.enabled('quote') and send_trigger(dict(id=f'delivery-review-v3:{int(now//3600)}:'+','.join(r['id'] for r in pending),delivery_batch=batch))
     except DeliveryUncertain:
         return
     except Exception:
@@ -115,11 +118,12 @@ def remind_pending():
 def tick(lane=None):
     now = time.time()
     with transaction() as db:
-        if lane!='delivery':
+        quote_on=stages.settings(db)['quote']
+        if quote_on and lane!='delivery':
             db.execute("""UPDATE publication_outbox SET state='verify',retry=0
             WHERE state='verified' AND EXISTS (SELECT 1 FROM customer_requests r
             WHERE r.book_id=publication_outbox.book_id AND r.state='pending_publication')""")
-        row = None if lane=='delivery' else db.execute("""SELECT p.*,max(r.found) checked FROM publication_outbox p
+        row = None if not quote_on or lane=='delivery' else db.execute("""SELECT p.*,max(r.found) checked FROM publication_outbox p
             JOIN customer_requests r ON p.book_id=r.book_id WHERE r.state='pending_publication' AND p.state IN ('pending','verify')
             AND p.retry<=? GROUP BY p.book_id ORDER BY p.retry LIMIT 1""",(now,)).fetchone()
         if row:
@@ -128,7 +132,7 @@ def tick(lane=None):
         elif lane=='publication':
             return
         else:
-            mail = db.execute("""SELECT id,book_id,public_url,conversation,result FROM delivery_ready
+            mail = None if not quote_on else db.execute("""SELECT id,book_id,public_url,conversation,result FROM delivery_ready
                 WHERE state='published' AND error='' AND found>=?
                 AND NOT EXISTS(SELECT 1 FROM delivery_fence a WHERE a.conversation=delivery_ready.conversation)
                 AND NOT EXISTS(SELECT 1 FROM reconciliation WHERE request=delivery_ready.id)
@@ -143,7 +147,7 @@ def tick(lane=None):
         from arepo_email_trigger import configured
         if configured() and (notice:=deep_notice()):
             try:
-                ok = send_trigger(dict(id='search:'+notice['id'],deep=notice))
+                ok = stages.enabled('intake') and send_trigger(dict(id='search:'+notice['id'],deep=notice))
             except DeliveryUncertain:
                 return
             except Exception as exc:
@@ -161,7 +165,7 @@ def tick(lane=None):
                     book={k:result[k] for k in ('title','author','edition','condition','price','delivery_from',
                                                'delivery_to','delivery_unit','image_urls','actual_photo')})
         try:
-            ok = send_trigger(dict(id='published:'+mail['id'],publication=data))
+            ok = stages.enabled('quote') and send_trigger(dict(id='published:'+mail['id'],publication=data))
         except DeliveryUncertain:
             return
         except Exception:
@@ -178,6 +182,7 @@ def tick(lane=None):
         if row['state']=='pending' and now-row['checked']>3600:
             raise ValueError('Revalidar precio y stock')
         if row['state']=='pending':
+            stages.require_enabled('quote')
             publish(book,bid)
             with transaction() as db:
                 if not db.execute("UPDATE publication_outbox SET state='verify',writes=writes+1 WHERE book_id=? AND payload=? AND state='pending'",

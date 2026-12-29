@@ -38,6 +38,7 @@ def register(db, event):
 
 
 class ArepoOutbox:
+    stage_gate = None
     def __init__(self, read, write, load, lock, reader, closed, db):
         self.read, self.write, self.load = read, write, load
         self.lock, self.reader, self.closed, self.db = lock, reader, closed, db
@@ -94,6 +95,8 @@ class ArepoOutbox:
                         or not eligible(profile, event, self.closed)):
                     continue
                 valid.append(event)
+                if self.stage_gate and not self.stage_gate(profile, settings):
+                    continue
                 if now - self.verified.get(eid, -1000) > 300:
                     if now >= self.reviewed.get(thread, 0):
                         check.append(thread)
@@ -195,7 +198,14 @@ class ArepoOutbox:
                     event = await self.prepare()
                     if event:
                         try:
-                            outcome = 'sent' if await asyncio.to_thread(send_trigger, event) else 'retry'
+                            def dispatch_current():
+                                if self.stage_gate:
+                                    profile = profile_for(data, event)
+                                    if not eligible(profile, event, self.closed) or not self.stage_gate(profile, self.read()):
+                                        return False
+                                return send_trigger(event)
+                            data = await self.load() if self.stage_gate else None
+                            outcome = 'sent' if await asyncio.to_thread(dispatch_current) else 'retry'
                         except DeliveryUncertain:
                             outcome = 'uncertain'
                         except Exception as exc:

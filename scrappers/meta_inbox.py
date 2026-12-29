@@ -763,7 +763,7 @@ class MetaInboxReader:
         self.wake_event.set()
         return future
 
-    def enqueue_send(self, url, text, expected_customer_id, expected_name):
+    def enqueue_send(self, url, text, expected_customer_id, expected_name, permit=None):
         validate_url(url)
         if not self.thread or not self.thread.is_alive() or self.stop_event.is_set():
             raise SendFailure('Reanuda el seguimiento antes de enviar desde la terminal.')
@@ -772,11 +772,11 @@ class MetaInboxReader:
         if self.state['status'] == 'waiting_login':
             raise SendFailure('Completa el inicio de sesión en Edge antes de enviar.')
         future = Future()
-        self.commands.put((future, url, text, expected_customer_id, expected_name))
+        self.commands.put((future, url, text, expected_customer_id, expected_name, permit))
         self.wake_event.set()
         return future
 
-    def send_approved_text(self, driver, url, text, expected_customer_id, expected_name):
+    def send_approved_text(self, driver, url, text, expected_customer_id, expected_name, permit=None):
         try:
             original = driver.current_window_handle
             driver.switch_to.new_window('tab')
@@ -785,7 +785,7 @@ class MetaInboxReader:
         try:
             self.send_stage = 'open_chat'
             try:
-                return self._send_text_in_tab(driver, url, text, expected_customer_id, expected_name)
+                return self._send_text_in_tab(driver, url, text, expected_customer_id, expected_name, permit)
             except SendFailure as failure:
                 failure.stage = self.send_stage
                 raise
@@ -799,7 +799,7 @@ class MetaInboxReader:
             except Exception:
                 pass
 
-    def _send_text_in_tab(self, driver, url, text, expected_customer_id, expected_name):
+    def _send_text_in_tab(self, driver, url, text, expected_customer_id, expected_name, permit=None):
         """Solo ejecuta un envío solicitado explícitamente por el operador."""
         if not text.strip() or any('\ue000' <= character <= '\ue05d' for character in text):
             raise SendFailure('El texto está vacío o contiene teclas de control no permitidas.')
@@ -847,6 +847,13 @@ class MetaInboxReader:
             raise SendFailure('La conversación cambió durante la preparación. No se envió el mensaje.')
         if self.stop_event.is_set():
             raise SendFailure('Se pausó el lector. El texto quedó como borrador en Meta y no se envió.')
+        if permit is not None:
+            try:
+                allowed = permit()
+            except Exception:
+                allowed = False
+            if not allowed:
+                raise SendFailure('Permiso cambiado. Queda como borrador sin enviar.',stage='recheck_chat')
         try:
             self.send_stage = 'press_enter'
             composer.send_keys(Keys.ENTER)

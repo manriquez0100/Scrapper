@@ -24,6 +24,9 @@ def capture(db,event,thread,name,raw,channel,route='pending'):
             r'\b(gracias|deposito|pague|pago|transferencia|ya lo (compre|encontre|recibi)|no me interesa|cancelar|comprobante)\b',
             jobs.normalized(raw)) or jobs.normalized(raw).strip('.! ') in ('hola','buen dia','buenas tardes','buenas noches','de acuerdo','perfecto')):
         route='review'
+    decision=jobs.stages.classify({'meta':{'messages':[{'role':'user','content':raw}]}})
+    if decision!='intake' or not jobs.stages.settings(db)['intake']:
+        route='review'
     text=redact(raw)
     if channel=='facebook':
         text=f"Comentario Facebook · comment_id {event.split(':')[-1]} · "+text
@@ -104,12 +107,12 @@ def deliver():
             FROM meta_intake m JOIN customer_requests r ON m.request=r.id
             WHERE m.status='pending' AND m.retry<=? AND r.state='received'
             ORDER BY m.created DESC LIMIT 10""",(time.time(),))]
-        if not batch: return
+        if not batch or not jobs.stages.settings(db)['intake']: return
         keys=[(r['event'],) for r in batch]
         db.executemany("UPDATE meta_intake SET status='uncertain' WHERE event=?",keys)
     identity=hashlib.sha256(json.dumps(keys).encode()).hexdigest()
     try:
-        ok=send_trigger(dict(id='backfill:'+identity,recovery=batch))
+        ok=jobs.stages.enabled('intake') and send_trigger(dict(id='backfill:'+identity,recovery=batch))
     except DeliveryUncertain:
         return
     except Exception:

@@ -332,6 +332,18 @@ class PaymentsService:
 
     def router(self):
         router=APIRouter(prefix='/payments')
+        @router.get('/arepo-followup')
+        async def followup_drafts(request: Request):
+            import arepo_requests as jobs
+            jobs.local(request)
+            with self.lock:
+                orders = [dict(o) for o in self.orders.values()]
+            if self.error:
+                raise HTTPException(409,'Actualiza la evidencia de pago.')
+            with jobs.transaction(read=True) as db:
+                active = jobs.stages.settings(db)['paid']
+                return [draft for order in orders if (draft:=jobs.stages.followup(order,active))]
+
         @router.get('/orders')
         async def orders():
             with self.lock: values=list(self.orders.values())
