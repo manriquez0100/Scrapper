@@ -763,7 +763,7 @@ class MetaInboxReader:
         self.wake_event.set()
         return future
 
-    def enqueue_send(self, url, text, expected_customer_id, expected_name, permit=None):
+    def enqueue_send(self, url, text, expected_customer_id, expected_name, permit=None, guard=None):
         validate_url(url)
         if not self.thread or not self.thread.is_alive() or self.stop_event.is_set():
             raise SendFailure('Reanuda el seguimiento antes de enviar desde la terminal.')
@@ -772,11 +772,11 @@ class MetaInboxReader:
         if self.state['status'] == 'waiting_login':
             raise SendFailure('Completa el inicio de sesión en Edge antes de enviar.')
         future = Future()
-        self.commands.put((future, url, text, expected_customer_id, expected_name, permit))
+        self.commands.put((future, url, text, expected_customer_id, expected_name, permit, guard))
         self.wake_event.set()
         return future
 
-    def send_approved_text(self, driver, url, text, expected_customer_id, expected_name, permit=None):
+    def send_approved_text(self, driver, url, text, expected_customer_id, expected_name, permit=None, guard=None):
         try:
             original = driver.current_window_handle
             driver.switch_to.new_window('tab')
@@ -785,7 +785,7 @@ class MetaInboxReader:
         try:
             self.send_stage = 'open_chat'
             try:
-                return self._send_text_in_tab(driver, url, text, expected_customer_id, expected_name, permit)
+                return self._send_text_in_tab(driver, url, text, expected_customer_id, expected_name, permit, guard)
             except SendFailure as failure:
                 failure.stage = self.send_stage
                 raise
@@ -799,7 +799,7 @@ class MetaInboxReader:
             except Exception:
                 pass
 
-    def _send_text_in_tab(self, driver, url, text, expected_customer_id, expected_name, permit=None):
+    def _send_text_in_tab(self, driver, url, text, expected_customer_id, expected_name, permit=None, guard=None):
         """Solo ejecuta un envío solicitado explícitamente por el operador."""
         if not text.strip() or any('\ue000' <= character <= '\ue05d' for character in text):
             raise SendFailure('El texto está vacío o contiene teclas de control no permitidas.')
@@ -814,6 +814,8 @@ class MetaInboxReader:
             match = outgoing_after(current['messages'], expected_customer_id, text)
             if match:
                 return {'status': 'sent', 'message_id': match['id'], 'already_present': True}
+            if guard is not None and not guard(current):
+                raise SendFailure('El contexto del seguimiento cambió; no se pulsó Enviar.')
         existing = check_conversation(snapshot)
         if existing:
             return existing

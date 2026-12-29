@@ -250,6 +250,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
     async def delivery_loop():
         while True:
             try:
+                if monitor_path is None:
+                    await search_followups.run_once()
                 if load_settings()['auto_send_enabled']:
                     data = await load()
                     for key, profile in data['clients'].items():
@@ -263,7 +265,13 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             await asyncio.sleep(30)
 
     outbox = ArepoOutbox(load_settings, save_settings, load, lock, reader, closed_conversation, event_db)
+    search_followups = None
     if monitor_path is None:
+        from arepo_followups import PendingFollowups, drafts
+        from arepo_requests import local
+        from fastapi import Depends
+        search_followups = PendingFollowups(reader, load, save, lock, load_settings)
+        router.add_api_route('/pending-search-followups',drafts,methods=['GET'],dependencies=[Depends(local)])
         outbox.stage_gate = stages.meta_allowed
         stages.transport = load_settings
 

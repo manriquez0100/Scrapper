@@ -131,7 +131,8 @@ def route(db, profile):
     meta = profile.get('meta') or {}
     thread = str(meta.get('thread_id') or '')
     quoted = bool(thread and db.execute("SELECT 1 FROM customer_requests WHERE conversation=? AND state='sent'",(thread,)).fetchone())
-    continuing = quote_continuation(db, profile)
+    from arepo_followups import status_continuation
+    continuing = quote_continuation(db, profile) or status_continuation(db, profile)
     stage = 'quote' if continuing else classify(profile, quoted)
     flags = transport() if transport else None
     blocked = (not stage or profile.get('automation_closed')
