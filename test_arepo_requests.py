@@ -852,3 +852,54 @@ class Pilot(unittest.TestCase):
             self.assertEqual(self.c.get(url).json()['proof'],quote['id'])
             self.assertEqual(self.c.get(self.path+'/'+second['id']+'/reply').json()['step'],'photo')
             self.assertEqual(self.c.get(self.path+'/'+second['id']).json()['state'],'published')
+
+
+import unittest
+class PublicCardRegression(unittest.TestCase):
+    def test_live_card_after_preview(self):
+        from unittest.mock import MagicMock,patch
+        from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException
+        import arepo_publisher as worker
+        book=dict(title='Libro',author='Autor',format='Tapa dura',condition='Usado',
+                  edition='Primera',isbn='123',delivery_estimate='7 a 9 dias naturales',
+                  stock=1,image_urls=['img'],price=468)
+        url='https://example.invalid/libro/1/'
+        driver=MagicMock(current_url=url)
+        card=MagicMock()
+        attrs={'data-delivery':'1 a 3 dias naturales','data-stock':'1','data-images':'["img"]'}
+        card.get_attribute.side_effect=attrs.get
+        fields=[]
+        for label,key in [('FORMATO','format'),('CONDICI\u00d3N','condition'),('EDICI\u00d3N','edition'),('ISBN','isbn')]:
+            node=MagicMock()
+            node.find_element.side_effect=lambda by,tag,l=label,v=book[key]: MagicMock(text=l if tag=='dt' else v)
+            fields.append(node)
+        card.find_elements.return_value=fields
+        def find(by,selector):
+            if 'data-ready' in selector:
+                return card
+            return MagicMock(text={'.detail-copy h1':'Libro','.detail-copy h2 a':'Autor',
+                                  '.purchase-card .book-price strong':'$468'}[selector])
+        driver.find_element.side_effect=find
+        def poll(predicate):
+            from selenium.common.exceptions import TimeoutException
+            if not predicate(driver):
+                raise TimeoutException()
+            return True
+        with patch('selenium.webdriver.Edge') as edge,patch('selenium.webdriver.support.ui.WebDriverWait') as wait:
+            edge.return_value.__enter__.return_value=driver
+            wait.return_value.until.side_effect=poll
+            self.assertFalse(worker.verify(url,book))
+            attrs['data-delivery']=book['delivery_estimate']
+            self.assertTrue(worker.verify(url,book))
+            for key,value in [('price',469),('stock',2),('image_urls',[]),('condition','Nuevo'),('isbn','999')]:
+                self.assertFalse(worker.verify(url,dict(book,**{key:value})))
+        with patch('selenium.webdriver.Edge') as edge:
+            edge.return_value.__enter__.return_value=driver
+            seq=iter([NoSuchElementException(),StaleElementReferenceException()])
+            def delayed(by,selector):
+                if 'data-ready' in selector:
+                    exc=next(seq,None)
+                    if exc: raise exc
+                return find(by,selector)
+            driver.find_element.side_effect=delayed
+            self.assertTrue(worker.verify(url,book))

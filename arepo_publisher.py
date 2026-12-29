@@ -32,21 +32,30 @@ def verify(url, book):
         driver.get(url)
         from arepo_requests import normalized
         import arepo_match as match
-        price=WebDriverWait(driver,20).until(lambda d:d.find_element(By.CSS_SELECTOR,'.purchase-card .book-price strong').text)
-        title=driver.find_element(By.CSS_SELECTOR,'.detail-copy h1').text
-        author=driver.find_element(By.CSS_SELECTOR,'.detail-copy h2 a').text.removesuffix('↗')
-        card=driver.find_element(By.CSS_SELECTOR,'.detail-copy[data-ready="true"]')
-        fields={node.find_element(By.TAG_NAME,'dt').text:node.find_element(By.TAG_NAME,'dd').text
-                for node in card.find_elements(By.CSS_SELECTOR,'dl div')}
-        if any(value and normalized(fields.get(label,''))!=normalized(value) for label,value in
-               [('Formato',book['format']),('Condición',book['condition']),('ISBN',book['isbn']),('Edición',book['edition'])]):
+        from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+
+        def matches(driver):
+            # Price may be rendered by the preview before the live catalog arrives.
+            card=driver.find_element(By.CSS_SELECTOR,'.detail-copy[data-ready="true"]')
+            price=driver.find_element(By.CSS_SELECTOR,'.purchase-card .book-price strong').text
+            title=driver.find_element(By.CSS_SELECTOR,'.detail-copy h1').text
+            author=driver.find_element(By.CSS_SELECTOR,'.detail-copy h2 a').text.removesuffix('↗')
+            fields={node.find_element(By.TAG_NAME,'dt').text.strip().casefold():node.find_element(By.TAG_NAME,'dd').text
+                    for node in card.find_elements(By.CSS_SELECTOR,'dl div')}
+            if any(value and normalized(fields.get(label.casefold(),''))!=normalized(value) for label,value in
+                   [('Formato',book['format']),('Condición',book['condition']),('ISBN',book['isbn']),('Edición',book['edition'])]):
+                return False
+            return (driver.current_url.rstrip('/')==url.rstrip('/') and match.words(title)==match.words(book['title'])
+                    and match.authors(author,book['author'])
+                    and card.get_attribute('data-delivery')==book['delivery_estimate']
+                    and card.get_attribute('data-stock')==str(book['stock'])
+                    and json.loads(card.get_attribute('data-images') or 'null')==book['image_urls']
+                    and re.fullmatch(r'\s*\$\s*'+str(book['price'])+r'(?:\.00)?(?:\s*MXN)?\s*',price.replace(',','')) is not None)
+
+        try:
+            return WebDriverWait(driver,20,ignored_exceptions=(StaleElementReferenceException,)).until(matches)
+        except TimeoutException:
             return False
-        return (driver.current_url.rstrip('/')==url.rstrip('/') and match.words(title)==match.words(book['title'])
-                and match.authors(author,book['author'])
-                and card.get_attribute('data-delivery')==book['delivery_estimate']
-                and card.get_attribute('data-stock')==str(book['stock'])
-                and json.loads(card.get_attribute('data-images'))==book['image_urls']
-                and re.fullmatch(r'\s*\$\s*'+str(book['price'])+r'(?:\.00)?(?:\s*MXN)?\s*',price.replace(',','')) is not None)
 
 
 def record_sent(db):
