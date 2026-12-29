@@ -1150,6 +1150,15 @@ def mail_result(key, state):
         db.execute('UPDATE deep_mail SET state=? WHERE id=?',(state,key))
 
 
+@router.get('/metrics/conversion')
+def conversion(days: int = 30):
+    from arepo_conversion import conversion as report
+    if days not in (7,30,90):
+        raise HTTPException(422,'Selecciona 7, 30 o 90 dias')
+    with transaction(read=True) as db:
+        return report(db,days)
+
+
 @router.get('/metrics/weekly')
 def weekly():
     with transaction(read=True) as db:
