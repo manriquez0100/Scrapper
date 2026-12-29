@@ -75,24 +75,59 @@ _DATE = rf'(?P<date>{_DATE_PART}(?:\s*(?:al?|y|[-–—])\s*{_DATE_PART})?|\d{{1
 _CLAUSE = re.compile(
     rf'(^|(?<=[\n;.,!?])\s*){_LABEL}\s*:?\s*(?:(?:de|en|entre|del?|el|para|dentro\s+de)\s+)?(?:aproximadamente\s+)?'
     rf'(?:{_DURATION}|{_DATE})(?:\s+desde\s+(?:el\s+)?registro\s+d(?:e|el)\s+(?:su\s+|el\s+)?pedido)?'
+    r'(?:\s*\(\s*referencia\s*:?\s*(?:ciudad\s+de\s+m[eé]xico|cdmx|m[eé]xico)\s*\))?'
     r'\s*(?=$|[\n;.,!?])', re.I | re.M)
+_NUMBER_WORDS = ('cero','un','dos','tres','cuatro','cinco','seis','siete','ocho','nueve','diez',
+                 'once','doce','trece','catorce','quince','dieciseis','diecisiete','dieciocho','diecinueve','veinte')
+_STOCK_COUNT = r'(?:\d{1,6}|cero|un(?:o|a)?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|catorce|quince|diecis[eé]is|diecisiete|dieciocho|diecinueve|veinte)'
+_STOCK_CLAUSE = re.compile(
+    rf'(^|(?<=[\n;.,!?])\s*)(?P<stock>{_STOCK_COUNT})\s+(?:ejemplares?|unidades?|copias?)\s+disponibles?\s*(?=$|[\n;.,!?])',
+    re.I | re.M)
+_SHIPPING_CLAUSE = re.compile(
+    r'(^|(?<=[\n;.,!?])\s*)costos\s+de\s+importaci[oó]n\s+y\s+env[ií]o\s+(?:gratis\s+)?a\s+m[eé]xico\s+incluidos?\s*(?=$|[\n;.,!?])',
+    re.I | re.M)
 _UNCERTAIN = re.compile(
     rf'(?:\b(?:plazo\s+(?:estimad[oa]|de\s+entrega)|tiempo\s+(?:estimado\s+)?de\s+entrega|(?:entrega|llegada|env[ií]o|despacho)\s+estimad[oa]|env[ií]o\s+a\s+domicilio)\b[^\n;.!?]*?|'
     r'\bplazo\s*:\s*|'
-    r'(?:^|(?<=[\n;.,!?])\s*)(?:entrega|llegada|env[ií]o|despacho|llega|se\s+entrega)\s*:?\s*(?:(?:de|en|entre|del?|el|para|dentro\s+de)\s+)?(?:aproximadamente\s+)?)'
+    r'(?:^|(?<=[\n;.,!?])\s*)(?:entrega|llegada|env[ií]o|despacho|llega|se\s+entrega)\s*:?\s*(?:(?:de|en|entre|del?|el|para|dentro\s+de)\s+)?(?:aproximadamente\s+)?|'
+    r'(?:^|(?<=[\n;.,!?])\s*)plazo\s+(?:de\s+)?(?=[\d\s–—-]+(?:a|al|y)?[\d\s–—-]*d[ií]as?\s+(?:h[aá]bil(?:es)?|naturales?)))'
     rf'(?:\d{{1,3}}(?:\s*(?:[-–—]|a|al|y)\s*\d{{1,3}})?\s*(?:d[ií]as?|semanas?|mes(?:es)?)\b|'
     rf'\d{{1,2}}\s+de\s+{_MONTH}|\b{_MONTH}\s+\d{{4}}\b|\d{{1,2}}/\d{{1,2}}|\d{{4}}-\d{{2}}-\d{{2}}|'
     r'\b(?:hoy|ma[nñ]ana|pasado\s+ma[nñ]ana|pr[oó]xima\s+semana)\b)', re.I | re.M)
 
 
 def _strip_clauses(text):
-    if not _CLAUSE.search(text):
+    spans=[]
+    for pattern in (_CLAUSE,_STOCK_CLAUSE,_SHIPPING_CLAUSE):
+        for match in pattern.finditer(text):
+            end=match.end()
+            # Remove only the punctuation immediately after the recognized clause.
+            # The preceding separator belongs to the preceding bibliographic text.
+            if end<len(text) and text[end] in '\n;.,!?':
+                end+=1
+            spans.append((match.start(),end))
+    if not spans:
         return text
-    value = _CLAUSE.sub('', text)
-    # Remove only separators made redundant by extracting a clause.
-    value = re.sub(r'([,;])\s*[,;]+', r'\1', value)
-    value = re.sub(r'([.!?])\s*\.', r'\1', value)
-    return value.lstrip('.,; \r\n').rstrip(',; \r\n')
+    merged=[]
+    for start,end in sorted(spans):
+        if merged and start<=merged[-1][1]:
+            merged[-1]=(merged[-1][0],max(merged[-1][1],end))
+        else:
+            merged.append((start,end))
+    value=text
+    for start,end in reversed(merged):
+        value=value[:start]+value[end:]
+    return value.strip().rstrip(',; \r\n')
+
+
+def _stock_count(text):
+    from arepo_requests import normalized
+    label=normalized(text)
+    if label.isdecimal():
+        return int(label)
+    if label in ('uno','una'):
+        label='un'
+    return _NUMBER_WORDS.index(label)
 
 
 def clean_description(text):
@@ -133,6 +168,9 @@ def description_consistent(text, book):
     if not isinstance(text,str):
         return False
     expected = _period(book)
+    for match in _STOCK_CLAUSE.finditer(text):
+        if _stock_count(match['stock'])!=book.get('stock'):
+            return False
     for match in _CLAUSE.finditer(text):
         if match['date'] or not match['lo']:
             return False

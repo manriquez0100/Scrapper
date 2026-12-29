@@ -25,8 +25,8 @@ ni una fecha de comprobación demuestra por sí sola existencia actual.
   (variant, checked, url, condition, isbn, format, image_urls, stock, price,
   delivery_from, delivery_to, delivery_unit; cost y shipping son obligatorios
   si cambiaron). Se preservan la identidad, contenido bibliográfico y fotografías.
-  Los plazos y fechas de entrega incrustados en la descripción se eliminan
-  mediante una regla limitada a cláusulas de entrega; el plazo estructurado
+  Los plazos, fechas de entrega, cláusulas explícitas de existencias disponibles y costos de importación/envío incluidos incrustados en la descripción se eliminan
+  mediante reglas limitadas a cláusulas comerciales; el plazo estructurado
   es la referencia. Si el texto no se puede separar sin dudas, revisar.
 - El resultado vuelve a publicación/verificación; espera BOOK_PUBLISHED.
   Si los datos no cambiaron, solo se vuelve a verificar la ficha y no se

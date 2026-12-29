@@ -46,6 +46,24 @@ class Validity(unittest.TestCase):
                          'Ejemplar nuevo.')
         self.assertFalse(offers.description_consistent('Llegada estimada en 10 a 15 d\u00edas h\u00e1biles seg\u00fan zona.',b))
 
+    def test_real_shape_stock_and_delivery_reference(self):
+        legacy=('Edici\u00f3n de 2020, 392 p\u00e1ginas. Diez ejemplares disponibles. '
+                'Costos de importaci\u00f3n y env\u00edo gratis a M\u00e9xico incluidos; plazo 10 a 15 d\u00edas h\u00e1biles (referencia Ciudad de M\u00e9xico).')
+        self.assertEqual(offers.clean_description(legacy),'Edici\u00f3n de 2020, 392 p\u00e1ginas.')
+        b=dict(delivery_from=10,delivery_to=15,delivery_unit='d\u00edas h\u00e1biles',stock=10)
+        self.assertTrue(offers.description_consistent(legacy,b))
+        self.assertFalse(offers.description_consistent(legacy,dict(b,stock=1)))
+        self.assertFalse(offers.description_consistent(legacy,dict(b,delivery_from=11,delivery_to=16)))
+        self.assertEqual(offers.clean_description('Relato con puntos suspensivos... Entrega: 5 d\u00edas h\u00e1biles.'),
+                         'Relato con puntos suspensivos...')
+        url,_=self.published_chat([])
+        old=self.legacy_description(url,legacy)
+        new=dict(old,delivery_from=11,delivery_to=16,delivery_unit='d\u00edas h\u00e1biles',stock=3,price=470)
+        response=self.c.post(url+'/revalidate',json=self.observed(new))
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(self.c.get(url).json()['result']['description'],'Edici\u00f3n de 2020, 392 p\u00e1ginas.')
+        self.assertEqual(self.c.get(url).json()['result']['stock'],3)
+
     def test_inconsistent_description_requires_publication_before_delivery(self):
         url,ms=self.published_chat([])
         row=self.c.get(url).json()
