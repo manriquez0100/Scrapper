@@ -78,10 +78,17 @@ def sweep(db,now):
 
 
 def reserve(db,owner,now):
+    from arepo_match import words, isbn
+    db.create_function("title_key",1,lambda value:" ".join(words(value)),deterministic=True)
+    db.create_function("isbn_key",1,isbn,deterministic=True)
     job=db.execute("""SELECT q.* FROM local_quotes q JOIN customer_requests r ON r.id=q.request
         WHERE r.state IN ('received','searching') AND q.state='queued' AND q.created<=?
         AND NOT EXISTS(SELECT 1 FROM quote_leases WHERE request=q.request)
-        AND NOT EXISTS(SELECT 1 FROM local_quotes x WHERE x.state='running' AND x.criteria=q.criteria)
+        AND NOT EXISTS(SELECT 1 FROM local_quotes x WHERE x.state='running' AND
+            (x.criteria=q.criteria OR
+             title_key(json_extract(x.criteria,'$.query'))=title_key(json_extract(q.criteria,'$.query'))
+             OR (isbn_key(json_extract(q.criteria,'$.isbn'))!='' AND
+                 isbn_key(json_extract(q.criteria,'$.isbn'))=isbn_key(json_extract(x.criteria,'$.isbn')))))
         AND (SELECT count(*) FROM local_quotes WHERE state='running')<3
         ORDER BY q.created,q.request LIMIT 1""",(now,)).fetchone()
     if not job:

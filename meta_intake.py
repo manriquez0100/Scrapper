@@ -18,7 +18,8 @@ def setup(db):
 def capture(db,event,thread,name,raw,channel,route='pending'):
     if db.execute("SELECT 1 FROM events WHERE origin='messenger' AND event=?",(event,)).fetchone():
         return
-    if not raw.strip(): return
+    from arepo_match import followup
+    if not raw.strip() or followup(raw): return
     if route=='pending' and (len(raw.strip())<4 or re.search(
             r'\b(gracias|deposito|pague|pago|transferencia|ya lo (compre|encontre|recibi)|no me interesa|cancelar|comprobante)\b',
             jobs.normalized(raw)) or jobs.normalized(raw).strip('.! ') in ('hola','buen dia','buenas tardes','buenas noches','de acuerdo','perfecto')):

@@ -96,7 +96,7 @@ class Pilot(unittest.TestCase):
             with patch.object(a,'load_profiles',AsyncMock(return_value={'clients':{}})):
                 self.assertEqual(self.c.post(self.url+'/response-sent',json=receipt).status_code,409)
 
-    def published_chat(self,photos):
+    def published_chat(self,photos,verified=None):
         import arepo_publisher as worker
         from unittest.mock import AsyncMock
         body=dict(origin='messenger',event='p:42:customer',conversation='42',customer='Test')
@@ -106,6 +106,8 @@ class Pilot(unittest.TestCase):
                   url='https://example.org/book',image_urls=photos,edition='Segunda edición',
                   condition='Nuevo',format='Tapa dura',delivery_unit='semanas',delivery_from=1,
                   delivery_to=2,confirmed=True,stock=1)
+        if verified is not None:
+            book['verified_photo_urls']=verified
         self.assertEqual(self.c.post(url+'/results',json=book).status_code,200)
         messages=[dict(id='customer',role='user',content='Un libro')]
         profiles={'clients':{'meta:p:42':{'meta':{'messages':messages}}}}
@@ -220,6 +222,62 @@ class Pilot(unittest.TestCase):
         self.assertEqual(service.status()['delivered_last_hour'],0)
         self.assertEqual(self.c.get(url).json()['state'],'notified')
 
+    def test_public_ack_group_and_receipts(self):
+        import arepo_evidence as e
+        url,_,_,_=self.synthetic_comment()
+        key=url.split('/')[-1]
+        route='https://www.facebook.com/permalink.php?story_fbid=112&id=100064161546206&comment_id=123'
+        with a.transaction() as db:
+            db.execute("INSERT INTO comment_routes VALUES('123',?,?)",(route,a.time.time()))
+            db.execute("UPDATE ad_comments SET body='Test · Busco Un libro y No te enojes Pamela' WHERE id='123'")
+            db.execute("INSERT INTO ad_comments VALUES('222','123','Los libros de la buena memoria','¡Hola! Ya registramos la búsqueda de sus libros.',1,0)")
+            db.execute("""INSERT INTO customer_requests(id,origin,conversation,customer,title,state,details,book_id,result,public_url)
+                SELECT 'other',origin,conversation,customer,'No te enojes, Pamela',state,details,'two',
+                json_set(result,'$.title','No te enojes, Pamela'),? FROM customer_requests WHERE id=?""",(e.STORE+'two/',key))
+            db.execute("INSERT INTO publication_outbox(book_id,state) VALUES('two','verified')")
+            preview=e.public_step(db,key,dict(clients={}),False)
+            self.assertEqual(preview['step'],'public_review')
+            plan=e.public_step(db,key,dict(clients={}))
+            self.assertEqual(set(plan['requests']),{key,'other'})
+            with self.assertRaises(a.HTTPException) as err:
+                e.public_step(db,'other',dict(clients={}))
+            self.assertIn('reserved_unconfirmed',err.exception.detail)
+        for _ in range(2):
+            e.save_comments([('333','123','Los libros de la buena memoria',plan['text'],1)])
+            for k in (key,'other'):
+                self.assertEqual(a.detail(k)['proof'],'333')
+
+    def test_public_intent_and_metadata(self):
+        from arepo_public import plain,check_dialog
+        text='Test · viernes, 25 de diciembre de 2026 a las 2:27 pm 2 días Busco Un libro Me gusta Responder'
+        self.assertEqual(plain(text),plain(text.replace('2 días','3 días')))
+        root=dict(author='Test',body=text)
+        check_dialog(root,[dict(author='Page',own=True,body='¡Buenos días, Ana!')])
+        check_dialog(root,[dict(author='Page',own=True,body='¿Se refiere a Un libro?'),dict(author='Test',own=False,body='Así es')])
+        for who,body in [('Test','Ya pagué'),('Otro','Sí'),('Test','Ahora quiero otro libro'),('Test','No gracias'),('Test','Cancelar')]:
+            with self.assertRaises(a.HTTPException):
+                check_dialog(root,[dict(author=who,own=False,body=body)])
+
+    def test_public_timeout_persists(self):
+        import asyncio,arepo_evidence as e
+        from concurrent.futures import Future
+        from unittest.mock import MagicMock
+        url,_,_,_=self.synthetic_comment()
+        key=url.split('/')[-1]
+        with a.transaction() as db:
+            db.execute("INSERT INTO comment_routes VALUES('123','https://www.facebook.com/permalink.php?story_fbid=112&id=100064161546206&comment_id=123',?)",(a.time.time(),))
+        f=Future()
+        f.set_exception(TimeoutError('timeout'))
+        mock=MagicMock()
+        mock.thread.is_alive.return_value=True
+        mock.enqueue_read.return_value=f
+        with patch.object(e,'reader',mock),self.assertLogs(level='ERROR'),self.assertRaises(a.HTTPException):
+            asyncio.run(e.public_reconcile(key))
+        row=next(i for i in a.board() if i['id']==key)
+        self.assertIn('timeout',row['public_reason'])
+        self.assertEqual(row['public_phase'],'review')
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'public_reconcile')
+
     def test_public_delivery_without_messenger(self):
         import arepo_evidence as e
         url,chat,profiles,event=self.synthetic_comment()
@@ -304,6 +362,244 @@ class Pilot(unittest.TestCase):
             db.execute('DELETE FROM ad_comments')
         self.assertEqual(self.c.get(url+'/reply').status_code,409)
 
+    def test_existing_listing_is_never_republished(self):
+        import firestore_catalog as fc
+        import arepo_publisher as worker
+        from unittest.mock import MagicMock
+        ref=MagicMock()
+        ref.collection.return_value.document.return_value.get.return_value.to_dict.return_value=dict(
+            title='Un libro',author='Autor',availability=True,priceIncludesShipping=True,edition='Segunda edición')
+        book=dict(title='Un libro',author='Autor',seller_name='Librería',cost=200,price=400,
+                  url='https://example.org/book',edition='Segunda edición',
+                  condition='Nuevo',format='Tapa dura',delivery_unit='semanas',delivery_from=1,
+                  delivery_to=2,confirmed=True,stock=1)
+        with patch.object(fc.catalog_writer,'db',ref),patch.object(worker,'publish') as publish,patch.object(worker,'verify',return_value=True):
+            resp=self.c.post(self.url+'/results?catalog_id=original',json=book)
+            self.assertEqual(resp.status_code,200,resp.text)
+            worker.tick('publication')
+            publish.assert_not_called()
+            self.assertEqual(self.c.get(self.url).json()['book_id'],'original')
+
+    def test_relative_delivery_and_history(self):
+        url,ms=self.published_chat([])
+        row=self.c.get(url).json()
+        book=row['result']
+        self.assertEqual(a.quote_text(book,row['public_url'],1),a.quote_text(book,row['public_url'],999999999))
+        self.assertIn('7 a 14 días naturales desde el registro',self.c.get(url+'/reply').json()['text'])
+        ms.extend([dict(id='mid.out',role='assistant',content='Un libro, Segunda edición. $400 MXN, envío incluido, de 7 a 14 días naturales. '+row['public_url']),
+                   dict(id='mid.after',role='user',content='¿Tienen otros libros?')])
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
+        self.assertEqual(self.c.get(url).json()['proof'],'mid.out')
+
+    def test_historical_dates_still_reconcile(self):
+        url,ms=self.published_chat([])
+        row=self.c.get(url).json()
+        text=a.quote_text(row['result'],row['public_url'],row['published'],historical=True)
+        ms.append(dict(id='mid.old',role='assistant',content=text))
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
+
+    def test_failed_attempt_rechecks_before_release(self):
+        import arepo_evidence as e,asyncio
+        from unittest.mock import AsyncMock
+        url,ms=self.published_chat([])
+        token=self.c.post(url+'/delivery-claim').json()['token']
+        plan=self.c.post(url+'/delivery-start',json={'token':token}).json()
+        key=url.split('/')[-1]
+        with patch.object(e,'reader',object()),patch.object(e,'refresh',AsyncMock()):
+            with self.assertRaises(a.HTTPException):
+                asyncio.run(e.failed_before_submit(key,dict(token=token)))
+            self.assertEqual(self.c.post(url+'/delivery-claim').status_code,409)
+            self.assertEqual(asyncio.run(e.failed_before_submit(key,dict(token=token,failed_before_submit=True)))['step'],'quote')
+            fresh=self.c.post(url+'/delivery-claim').json()['token']
+            self.assertNotEqual(token,fresh)
+            self.c.post(url+'/delivery-start',json={'token':fresh})
+            ms.append(dict(id='mid.receipt',role='assistant',content=plan['text']))
+            self.assertEqual(asyncio.run(e.failed_before_submit(key,dict(token=fresh,failed_before_submit=True)))['step'],'done')
+
+    def test_public_failure_requires_fresh_read(self):
+        import asyncio,arepo_evidence as e
+        from concurrent.futures import Future
+        from unittest.mock import AsyncMock,MagicMock
+        url,_,_,_=self.synthetic_comment()
+        key=url.split('/')[-1]
+        route='https://www.facebook.com/permalink.php?story_fbid=112&id=100064161546206&comment_id=123'
+        with a.transaction() as db:
+            db.execute("INSERT INTO comment_routes VALUES('123',?,?)",(route,a.time.time()))
+            step=e.public_step(db,key,dict(clients={}))
+        mock=MagicMock()
+        failed=Future()
+        failed.set_exception(TimeoutError())
+        ok=Future()
+        ok.set_result(None)
+        mock.enqueue_read.side_effect=[failed,ok]
+        body=dict(attempt=step['attempt'],failed_before_submit=True)
+        with patch.object(e,'reader',mock),patch.object(a,'load_profiles',AsyncMock(return_value=dict(clients={}))):
+            with self.assertLogs(level='ERROR'),self.assertRaises(a.HTTPException):
+                asyncio.run(e.failed_before_submit(key,body))
+            with a.transaction() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM public_claims").fetchone()[0],1)
+            result=asyncio.run(e.failed_before_submit(key,body))
+            self.assertEqual(result['step'],'public_review')
+            with self.assertRaises(a.HTTPException):
+                asyncio.run(e.failed_before_submit(key,body))
+
+    def test_cross_channel_private_proof(self):
+        import arepo_flow as flow
+        url,chat,profiles,_=self.synthetic_comment()
+        key=url.split('/')[-1]
+        row=self.c.get(url).json()
+        chat['messages'].extend([dict(id='mid.photo',role='attachment',image_attachment=True),
+            dict(id='mid.out',role='assistant',content=a.quote_text(row['result'],row['public_url']))])
+        chat['comment_ids']=[]
+        flow.cross_channel(profiles)
+        self.assertNotEqual(self.c.get(url).json()['state'],'sent')
+        chat['comment_ids']=['123']
+        for _ in range(2):
+            flow.cross_channel(profiles)
+            self.assertEqual(self.c.get(url).json()['proof'],'mid.out')
+
+    def test_live_terms_and_retry(self):
+        import arepo_flow as flow
+        book=dict(title='Libro',author='Alba',description='Llega el 4 de enero')
+        doc=dict(title='Libro',author='Alba',price=499,availability=True,priceIncludesShipping=True,stock=3,delivery='4 a 7 días hábiles')
+        updated=flow.validated(book,doc)
+        self.assertEqual((updated['price'],updated['stock'],updated['delivery_to'],updated['description']),(499,3,7,''))
+        for bad in [dict(stock=0),dict(delivery='5 de enero'),dict(availability=False),dict(priceIncludesShipping=False)]:
+            with self.assertRaises(a.HTTPException): flow.validated(book,{**doc,**bad})
+        flow.retry(self.key,'timeout')
+        flow.retry(self.key,'timeout')
+        with a.transaction(read=True) as db:
+            row=db.execute('SELECT * FROM flow_retry').fetchone()
+            self.assertEqual(row['tries'],2)
+            self.assertGreater(row['due'],a.time.time()+100)
+
+    def test_followup_and_conversion(self):
+        import arepo_flow as flow,arepo_service
+        from unittest.mock import Mock
+        key=self.c.post(self.path,json=dict(origin='messenger',event='p:45:in',conversation='45',customer='Test',title='Un libro')).json()['id']
+        with a.transaction() as db:
+            db.execute('UPDATE customer_requests SET received=? WHERE id=?',(a.time.time()-8100,key))
+        send=Mock(return_value=True)
+        with patch('arepo_email_trigger.configured',return_value=True),patch('arepo_email_trigger.send_trigger',send),patch.object(flow.Path,'read_text',return_value='{"enabled":true,"auto_send_enabled":true}'):
+            flow.followup()
+            flow.followup()
+        send.assert_called_once()
+        arepo_service.set_outcome(key,dict(reason='Plazo'))
+        self.assertEqual(arepo_service.flow_summary()[0]['reason'],'Plazo')
+        with self.assertRaises(a.HTTPException):arepo_service.set_outcome(key,dict(sale='123'))
+
+    def test_partial_public(self):
+        import arepo_evidence as e
+        url,_,_,_=self.synthetic_comment()
+        key=url.split('/')[-1]
+        route='https://www.facebook.com/permalink.php?story_fbid=112&id=100064161546206&comment_id=123'
+        with a.transaction() as db:
+            db.execute("INSERT INTO comment_routes VALUES('123',?,?)",(route,a.time.time()))
+            db.execute("UPDATE ad_comments SET body='Test · Un libro y Otra novela' WHERE id='123'")
+            db.execute("""INSERT INTO customer_requests(id,origin,conversation,customer,title,state,details)
+              SELECT 'pending',origin,conversation,customer,'Otra novela','searching',details FROM customer_requests WHERE id=?""",(key,))
+            step=e.public_step(db,key,dict(clients={}))
+            self.assertIn('Seguimos buscando: «Otra novela»',step['text'])
+        e.save_comments([('721','123','Los libros de la buena memoria',step['text'],1)])
+        with a.transaction() as db:
+            db.execute("INSERT INTO publication_outbox(book_id,state) VALUES('second','verified')")
+            db.execute("""UPDATE customer_requests SET state='published',result=json_set((SELECT result FROM customer_requests WHERE id=?),'$.title','Otra novela'),book_id='second',public_url=? WHERE id='pending'""",(key,e.STORE+'second/'))
+            later=e.public_step(db,'pending',dict(clients={}))
+            self.assertEqual(later['requests'],['pending'])
+            self.assertNotIn(step['public_url'],later['text'])
+
+    def test_delivery_resume(self):
+        url,messages=self.published_chat(['https://example.org/photo.jpg'])
+        claim=lambda:self.c.post(url+'/delivery-claim')
+        first=claim().json()
+        self.assertEqual(claim().status_code,409)
+        with a.transaction() as db:
+            db.execute('UPDATE delivery_fence SET expires=0')
+        second=claim().json()
+        start=lambda c:self.c.post(url+'/delivery-start',json={'token':c['token']})
+        self.assertEqual(start(first).status_code,409)
+        self.assertEqual(start(second).json()['step'],'photo')
+        self.assertEqual(start(second).status_code,409)
+        with a.transaction() as db:
+            db.execute('UPDATE delivery_fence SET expires=0')
+        self.assertEqual(claim().status_code,409)
+        messages.append(dict(id='mid.photo',role='assistant',image_attachment=True))
+        receipt=dict(conversation='42',position=0,message_id='mid.photo',verified_outgoing=True)
+        self.assertEqual(self.c.post(url+'/photo-sent',json=receipt).status_code,200)
+        plan=start(claim().json()).json()
+        self.assertEqual(plan['step'],'quote')
+        messages.append(dict(id='mid.quote',role='assistant',content=plan['text'].replace('📖','').replace('💰','').replace('🚚','')))
+        for _ in range(2):
+            self.assertEqual(claim().json()['step'],'done')
+        with a.transaction() as db:
+            self.assertFalse(db.execute('SELECT * FROM delivery_fence').fetchall())
+
+    def test_reference_and_match(self):
+        import arepo_match as m
+        self.assertTrue(m.edition('Página Indómita 2023','','Editorial Pagina Indomita','2023'))
+        self.assertFalse(m.edition('Página Indómita 2024','','Página Indómita','2023'))
+        self.assertEqual(m.isbn('ISBN-13: 978-84-126489-0-4'),'9788412648904')
+        self.assertTrue(m.authors('García, Ana y Paz, Luis','Luis Paz & Ana Garcia'))
+        self.assertTrue(m.followup('¿Cuándo llega mi pedido?'))
+        self.assertFalse(m.followup('Gracias, busco también Martín Edén'))
+
+    def deliver_album(self,photos,verified):
+        url,messages=self.published_chat(photos,verified)
+        for i,photo in enumerate(photos):
+            plan=self.c.get(url+'/reply').json()
+            self.assertEqual(plan['actual_photo'],photo in verified)
+            token=self.c.post(url+'/delivery-claim').json()['token']
+            step=self.c.post(url+'/delivery-start',json={'token':token}).json()
+            self.assertEqual(step['actual_photo'],photo in verified)
+            mid=f'mid.photo{i}'
+            messages.append(dict(role='attachment',image_attachment=True,id=mid))
+            receipt=dict(position=i,message_id=mid,conversation='42',verified_outgoing=True)
+            for _ in range(2):
+                self.assertEqual(self.c.post(url+'/photo-sent',json=receipt).json()['actual_photo'],photo in verified)
+        self.assertEqual([p['message_id'] for p in self.c.get(url).json()['photos']],[m['id'] for m in messages[1:]])
+        return url,messages
+
+    def test_verified_album_price_and_redirect(self):
+        from urllib.parse import quote
+        photos=[f'https://example.org/{i}.jpg' for i in range(15)]
+        url,ms=self.deliver_album(photos,photos)
+        ms.append(dict(id='mid.question',role='user',content='¿Precio?'))
+        plan=self.c.get(url+'/reply').json()
+        self.assertTrue(plan['follow_up'])
+        self.assertIn('recibirá',plan['text'])
+        wrapped='https://l.facebook.com/l.php?u='+quote(plan['public_url'],safe='')
+        text=plan['text'].replace(plan['public_url'],wrapped).replace('🚚','').replace('\n','  ')
+        ms.append(dict(role='assistant',id='mid.final',content=text))
+        for _ in range(2):
+            self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
+        self.assertEqual(self.c.get(url).json()['proof'],'mid.final')
+
+    def test_reference_note_is_not_quote(self):
+        url,ms=self.deliver_album(['https://example.org/1.jpg'],[])
+        ms.append(dict(id='mid.note',role='assistant',content='Imagen de referencia de la edición de Un libro.'))
+        step=self.c.get(url+'/reply').json()
+        self.assertEqual(step['step'],'quote')
+        self.assertIn('son de referencia',step['text'])
+        ms.append(dict(id='mid.new',role='user',content='Precio de otro libro'))
+        self.assertEqual(self.c.get(url+'/reply').status_code,409)
+        ms[-1]=dict(id='mid.ok',role='assistant',content=step['text'])
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
+
+    def test_historical_price_question(self):
+        import arepo_album
+        expected='Llegada estimada del 8 de enero de 2027 al 28 de enero de 2027.'
+        row={'public_url':'https://store.example/libro/abc/'}
+        book=dict(price=549,title='El nombre de la rosa',edition='Pasta dura')
+        text='El nombre de la rosa en pasta dura, $549 MXN con envío a su domicilio incluido. Calculamos una entrega del 8 al 28 de enero. '+row['public_url']
+        self.assertTrue(arepo_album.dated_receipt(text,expected,row,book))
+        for before,after in [('549','540'),('28','27'),('abc','def'),('dura','blanda')]:
+            self.assertFalse(arepo_album.dated_receipt(text.replace(before,after),expected,row,book))
+
+    def test_mixed_album(self):
+        photos=['https://example.org/a.jpg','https://example.org/b.jpg']
+        url,_=self.deliver_album(photos,photos[1:])
+        self.assertIn('recibirá: 2. Las demás',self.c.get(url+'/reply').json()['text'])
+
     def test_photos_before_quote(self):
         photos=['https://example.org/a.jpg','https://example.org/b.jpg']
         url,messages=self.published_chat(photos+[photos[0]])
@@ -322,8 +618,8 @@ class Pilot(unittest.TestCase):
         self.assertEqual(quote['step'],'quote')
         self.assertTrue(quote['text'].endswith(quote['public_url']))
         self.assertIn('$400 MXN',quote['text'])
-        self.assertIn('El libro que le mostramos es el que usted recibirá en su domicilio.',quote['text'])
-        self.assertNotIn('son de referencia',quote['text'])
+        self.assertNotIn('El libro que le mostramos es el que usted recibirá en su domicilio.',quote['text'])
+        self.assertIn('son de referencia',quote['text'])
         self.assertNotIn('example.org',quote['text'])
         messages.append(dict(id='last',role='assistant',content=quote['text']))
         receipt=dict(message_id='last',public_url=quote['public_url'],conversation='42')
@@ -457,9 +753,10 @@ class Pilot(unittest.TestCase):
             a.reconcile_profiles(profiles)
             self.assertEqual(self.c.get(url).json()['state'],'notified')
         profiles['clients']['meta:p:42']['meta']['status']='queued'
-        messages.append(dict(id='new',role='user',content='Gracias'))
+        messages.append(dict(id='mid.new',role='user',content='Gracias'))
         a.reconcile_profiles(profiles)
-        self.assertEqual(self.c.get(url).json()['state'],'notified')
+        self.assertEqual(self.c.get(url).json()['state'],'sent')
+        self.assertEqual(self.c.get(self.path+'/'+second['id']+'/reply').status_code,409)
         messages.pop()
         for _ in range(2):
             a.reconcile_profiles(profiles)

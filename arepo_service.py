@@ -37,6 +37,8 @@ def status():
             FROM customer_requests r LEFT JOIN deep_mail m ON m.id=r.id
             WHERE r.state='received'""").fetchone()
         last = db.execute('SELECT max(sent) FROM pilot_activity').fetchone()[0]
+        from arepo_delivery import metrics
+        hourly=metrics(db)
         stats=dict(db.execute("""SELECT
           (SELECT count(*) FROM search_ready) search_waiting,
           (SELECT count(*) FROM customer_requests r LEFT JOIN local_quotes q ON r.id=q.request
@@ -54,7 +56,7 @@ def status():
           AND responded>=strftime('%s','now')-3600 AND (proof IS NOT NULL OR EXISTS
           (SELECT 1 FROM delivery_links d WHERE d.request=r.id))""").fetchone())
     enabled = os.getenv('AREPO_PILOT') == '1'
-    return dict(**stats,plan=plan(), enabled=enabled, running=running and enabled, busy=busy,
+    return dict(**stats,hourly=hourly,plan=plan(), enabled=enabled, running=running and enabled, busy=busy,
                 smtp=configured(), pending=pending, waiting=waiting, errors=errors,
                 last=last, failure=failure)
 
@@ -97,6 +99,8 @@ async def run(stop):
                     if now>=next_check:
                         next_check=now+60
                         await asyncio.to_thread(arepo_publisher.remind_pending)
+                        import arepo_flow
+                        await asyncio.to_thread(arepo_flow.followup)
                 except Exception:
                     logging.exception('Error al notificar cotización')
             try:
@@ -144,3 +148,47 @@ async def run(stop):
             recovery.cancel()
             await asyncio.gather(recovery,return_exceptions=True)
         running = False
+
+
+@router.get('/flow')
+def flow_summary():
+    import arepo_flow
+    with arepo_requests.transaction() as db:
+        arepo_flow.setup(db)
+        queued=set()
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reconcile_retries'").fetchone():
+            queued={x[0] for x in db.execute("SELECT request FROM reconcile_retries")}
+        rows=[dict(r) for r in db.execute("""SELECT r.id,r.title,r.customer,r.state,r.received,r.started,
+            r.found,r.published,r.responded,o.sale,o.reason,o.recorded,
+            (SELECT count(*) FROM flow_retry f WHERE f.request=r.id AND r.state IN ('published','notified')) retry
+            FROM customer_requests r LEFT JOIN flow_outcome o ON o.request=r.id
+            WHERE origin='messenger' AND r.state!='merged' AND r.title!='' ORDER BY received DESC""")]
+    for row in rows:
+        if row['id'] in queued: row['retry']=1
+    return rows
+
+
+@router.put('/flow/{key}')
+def set_outcome(key:str,body:dict):
+    import arepo_flow,sqlite3,time
+    from fastapi import HTTPException
+    reason=body.get('reason') or ''
+    sale=body.get('sale') or None
+    if (reason not in ('','Precio','Plazo','Sin disponibilidad','Eligió otra opción','Sin respuesta','Otro')
+            or sale and (reason or not isinstance(sale,str) or len(sale)>160)):
+        raise HTTPException(422,'Selecciona una venta o un motivo.')
+    with arepo_requests.transaction() as db:
+        arepo_flow.setup(db)
+        r=arepo_requests.get(db,key)
+        if r['origin']!='messenger' or (sale and r['state']!='sent'):
+            raise HTTPException(409,'Solo puedes vincular ventas a cotizaciones entregadas.')
+        try:
+            if not sale and not reason:
+                db.execute('DELETE FROM flow_outcome WHERE request=?',(key,))
+            else:
+                db.execute("""INSERT INTO flow_outcome VALUES(?,?,?,?) ON CONFLICT(request)
+                    DO UPDATE SET sale=excluded.sale,reason=excluded.reason,recorded=excluded.recorded""",
+                    (key,sale,reason,time.time()))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409,'La venta ya está vinculada a otra cotización.')
+    return {'ok':True}
