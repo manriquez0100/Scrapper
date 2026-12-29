@@ -412,6 +412,12 @@ class Pilot(unittest.TestCase):
             for n,key in enumerate((first,'second'),1):
                 title='Un libro, tomo '+str(n)
                 db.execute("UPDATE customer_requests SET title=?,result=json_set(result,'$.title',?),details=json_set(details,'$.title',?) WHERE id=?",(title,title,title,key))
+            for request in (first,'second'):
+                book=a.QuoteBook.model_validate_json(a.get(db,request)['result'])
+                payload=book.catalog_payload()
+                payload.pop('verified_photo_urls',None)
+                db.execute('UPDATE publication_outbox SET payload=? WHERE book_id=?',
+                           (a.json.dumps(payload),a.get(db,request)['book_id']))
             a.repair_public(db)
             a.repair_public(db)
             self.assertEqual(a.get(db,first)['conversation'],'fb-123')
@@ -463,6 +469,11 @@ class Pilot(unittest.TestCase):
                 json_set(result,'$.title','No te enojes, Pamela'),? FROM customer_requests WHERE id=?""",(e.STORE+'two/',key))
             db.execute("INSERT INTO publication_outbox(book_id,state) VALUES('two','verified')")
             db.execute("UPDATE customer_requests SET found=? WHERE book_id='two'",(a.time.time(),))
+            book=a.QuoteBook.model_validate_json(a.get(db,'other')['result'])
+            payload=book.catalog_payload()
+            payload.pop('verified_photo_urls',None)
+            db.execute('UPDATE publication_outbox SET payload=? WHERE book_id=?',
+                       (a.json.dumps(payload),a.get(db,'other')['book_id']))
             preview=e.public_step(db,key,dict(clients={}),False)
             self.assertEqual(preview['step'],'public_review')
             plan=e.public_step(db,key,dict(clients={}))
@@ -689,6 +700,11 @@ class Pilot(unittest.TestCase):
             db.execute("UPDATE customer_requests SET found=? WHERE book_id='second'",(a.time.time(),))
             db.execute("""UPDATE customer_requests SET state='published',result=json_set((SELECT result FROM customer_requests WHERE id=?),'$.title','Otra novela'),book_id='second',public_url=? WHERE id='pending'""",(key,e.STORE+'second/'))
             db.execute("UPDATE customer_requests SET found=? WHERE id='pending'",(a.time.time(),))
+            book=a.QuoteBook.model_validate_json(a.get(db,'pending')['result'])
+            payload=book.catalog_payload()
+            payload.pop('verified_photo_urls',None)
+            db.execute('UPDATE publication_outbox SET payload=? WHERE book_id=?',
+                       (a.json.dumps(payload),a.get(db,'pending')['book_id']))
             later=e.public_step(db,'pending',dict(clients={}))
             self.assertEqual(later['requests'],['pending'])
             self.assertNotIn(step['public_url'],later['text'])

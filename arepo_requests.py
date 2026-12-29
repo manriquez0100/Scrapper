@@ -498,9 +498,18 @@ def save(key: str, body: QuoteBook, catalog_id: str = ""):
         if row['state']=='superseded':
             raise HTTPException(409,'Oferta descartada')
         if row['result'] == body.model_dump_json() and (not catalog_id or row['book_id']==bid):
-            if row['state']=='pending_publication' and time.time()-row['found']>3600:
-                db.execute('UPDATE customer_requests SET found=? WHERE id=?',(time.time(),key))
+            if row['state']=='pending_publication' and (not offers.has_offer_timestamp(row['found'])
+                    or time.time()-row['found']>3600):
+                # A duplicate request is not proof of a new live stock/price check.
+                if not observation:
+                    raise HTTPException(409,'Adjunta una nueva comprobacion del proveedor')
+                variant=json.loads(row['details']).get('variant')
+                if variant and variant!=observation.variant:
+                    raise HTTPException(409,'Comprueba la misma variante')
+                db.execute("UPDATE customer_requests SET found=?,details=json_set(details,'$.variant',?) WHERE id=?",
+                           (observation.checked,observation.variant,key))
                 db.execute('UPDATE publication_outbox SET retry=0 WHERE book_id=?',(bid,))
+                return get(db,key)
             return row
         if row['state'] not in ('received','searching','clarification'):
             raise HTTPException(409,'Solicitud con resultado previo')
@@ -542,7 +551,7 @@ def save(key: str, body: QuoteBook, catalog_id: str = ""):
         db.execute("UPDATE publication_outbox SET state='verify',retry=0 WHERE book_id=? AND state='verified'",(bid,))
         now = time.time()
         db.execute("""UPDATE customer_requests SET state='pending_publication',result=?,book_id=?,
-                     started=coalesce(started,?),found=? WHERE id=?""",(body.model_dump_json(),bid,now,now,key))
+                     started=coalesce(started,?),found=? WHERE id=?""",(body.model_dump_json(),bid,now,observation.checked if observation else now,key))
         return get(db,key)
 
 
@@ -1196,6 +1205,30 @@ def reject(key:str):
         return get(db,new)
 
 
+class UnavailableOffer(BaseModel):
+    reason: Literal['unavailable','price_changed','shipping_unconfirmed','delivery_unconfirmed','technical_error','variant_changed','description_inconsistent']
+    checked: float
+    url: str
+    variant: str = ''
+
+
+@router.post('/{key}/invalidate-offer')
+def invalidate_offer(key: str,body:UnavailableOffer):
+    if not 0 <= time.time()-body.checked <= 900:
+        raise HTTPException(422,'Comprueba la oferta de nuevo')
+    with transaction() as db:
+        stages.require(db,'quote')
+        row=editable(db,key)
+        if json.loads(row['result']).get('url')!=body.url:
+            raise HTTPException(409,'Comprueba el mismo proveedor')
+        variant=json.loads(row['details']).get('variant')
+        if variant and variant!=body.variant:
+            raise HTTPException(409,'Comprueba la misma variante')
+        db.execute("UPDATE customer_requests SET found=NULL,error=? WHERE id=?",
+                   ('Revalida la oferta: '+body.reason,key))
+        return get(db,key)
+
+
 @router.post('/{key}/revalidate')
 def revalidate(key:str,body:QuoteBook):
     with transaction() as db:
@@ -1209,18 +1242,27 @@ def revalidate(key:str,body:QuoteBook):
     payload=book.catalog_payload()
     payload.pop('verified_photo_urls',None)
     from firestore_catalog import catalog_document_id
-    if catalog_document_id({**payload,'seller_name':'Los libros de la buena memoria'})!=row['book_id']:
-        raise HTTPException(409,'La ficha externa debe actualizarse en su origen')
+    owns_catalog=catalog_document_id({**payload,'seller_name':'Los libros de la buena memoria'})==row['book_id']
     with transaction() as db:
         stages.require(db,'quote')
         current=editable(db,key)
         old=json.loads(row['result'])
         old.setdefault('verified_photo_urls',None)
-        mutable={'price','cost','shipping','stock','delivery_from','delivery_to','delivery_unit'}
+        # The canonical bibliographic description may lose a bounded delivery
+        # clause, but revalidation cannot replace edition/condition/other content.
+        old_description=offers.clean_description(old.get('description',''))
+        mutable={'price','cost','shipping','stock','delivery_from','delivery_to','delivery_unit','description'}
         if (current['found'] is not None or current['result']!=row['result']
+                or book.description!=old_description
                 or any(v!=old.get(k) for k,v in book.model_dump(mode='json').items() if k not in mutable)
                 or json.loads(row['details']).get('variant',body.observation.variant)!=body.observation.variant):
             raise HTTPException(409,'Cambió el ejemplar. Descarta la oferta y registra otra')
+        # If acquisition cost/freight changed, the observation must explicitly
+        # carry those values too, not merely a seller-imposed final price.
+        from decimal import Decimal
+        if any(Decimal(str(old[k]))!=getattr(book,k) and getattr(body.observation,k) is None
+               for k in ('cost','shipping')):
+            raise HTTPException(422,'Adjunta costos de libro y envio del proveedor comprobado')
         bid=row['book_id']
         if db.execute("""SELECT 1 FROM customer_requests WHERE book_id=? AND id!=?
                 AND state IN ('published','notified','pending_publication')""",(bid,key)).fetchone():
@@ -1228,13 +1270,24 @@ def revalidate(key:str,body:QuoteBook):
         previous=db.execute("SELECT payload FROM publication_outbox WHERE book_id=? AND state='verified'",(bid,)).fetchone()
         if not previous:
             raise HTTPException(409,'Espera la verificación anterior')
-        payload['_previous']=json.loads(previous[0])
-        payload['_previous'].pop('_previous',None)
-        db.execute("""UPDATE publication_outbox SET payload=?,state='pending',attempts=0,retry=0,error=''
-                      WHERE book_id=?""",(json.dumps(payload,sort_keys=True),bid))
+        previous_payload=json.loads(previous[0])
+        previous_payload.pop('_previous',None)
+        changed=payload!=previous_payload
+        if changed and not owns_catalog:
+            raise HTTPException(409,'La ficha externa debe actualizarse en su origen')
+        if changed and db.execute("""SELECT 1 FROM customer_requests r WHERE r.book_id=?
+                AND r.id!=? AND (r.state='sent' OR r.proof IS NOT NULL OR
+                EXISTS (SELECT 1 FROM delivery_links WHERE request=r.id))""",(bid,key)).fetchone():
+            raise HTTPException(409,'La ficha ya fue cotizada a otro cliente. Conserva sus condiciones y registra una alternativa')
+        # Unchanged observations re-check the public detail without writing
+        # Firebase or mutating a historical shared catalog record.
+        if changed:
+            payload['_previous']=previous_payload
+        db.execute("""UPDATE publication_outbox SET payload=?,state=?,attempts=0,retry=0,error=''
+                      WHERE book_id=?""",(json.dumps(payload,sort_keys=True),'pending' if changed else 'verify',bid))
         db.execute("""UPDATE customer_requests SET state='pending_publication',result=?,found=?,public_url=NULL,
             published=NULL,error='',details=json_set(details,'$.variant',?) WHERE id=?""",
-            (book.model_dump_json(),time.time(),body.observation.variant,key))
+            (book.model_dump_json(),body.observation.checked,body.observation.variant,key))
         return get(db,key)
 
 
@@ -1242,7 +1295,7 @@ def revalidate(key:str,body:QuoteBook):
 def queues():
     """Read-only hints. The delivery endpoints repeat validation under a write lock."""
     with transaction(read=True) as db:
-        rows=db.execute("""SELECT r.id,r.conversation,r.found,r.error,p.state AS publication,
+        rows=db.execute("""SELECT r.id,r.conversation,r.found,r.error,r.result,p.state AS publication,p.payload AS verified_payload,
             c.reason,a.request AS active,pc.request AS reserved,t.phase,t.reason AS public_issue
             FROM delivery_ready r LEFT JOIN publication_outbox p ON p.book_id=r.book_id
             LEFT JOIN reconciliation c ON c.request=r.id
@@ -1259,7 +1312,8 @@ def queues():
                 result['reserved'].append(row['id'])
             elif (row['reason'] or row['error'] or row['publication']!='verified'
                   or (row['conversation'].startswith('fb-') and row['phase']!='ready')
-                  or not offers.has_offer_timestamp(row['found'],now)):
+                  or not offers.has_offer_timestamp(row['found'],now)
+                  or offers.result_issue(row['result'],row['verified_payload'])):
                 result['verification'].append(row['id'])
             elif row['conversation'] not in seen:
                 result['delivery'].append(row['id'])

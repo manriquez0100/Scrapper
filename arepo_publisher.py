@@ -46,6 +46,23 @@ def verify(url, book):
             if any(value and normalized(fields.get(label.casefold(),''))!=normalized(value) for label,value in
                    [('Formato',book['format']),('Condición',book['condition']),('ISBN',book['isbn']),('Edición',book['edition'])]):
                 return False
+            if 'description' in book:
+                from arepo_offers import description_consistent
+                description=card.find_element(By.CSS_SELECTOR,'.description').text
+                previous=book.get('_previous') or {}
+                if previous and previous.get('description')!=book['description']:
+                    expected=book['description'] or 'Descripcion no disponible.'
+                    if normalized(description)!=normalized(expected):
+                        return False
+                # Actual public content, not just the requested payload.
+                from arepo_offers import _CLAUSE, _UNCERTAIN
+                if _CLAUSE.search(description) or _UNCERTAIN.search(description):
+                    match_period=re.fullmatch(r'(\d+)(?: a (\d+))? (.+)',book['delivery_estimate'])
+                    if not match_period:
+                        return False
+                    lo,hi,unit=match_period.groups()
+                    if not description_consistent(description,dict(delivery_from=int(lo),delivery_to=int(hi or lo),delivery_unit=unit)):
+                        return False
             return (driver.current_url.rstrip('/')==url.rstrip('/') and match.words(title)==match.words(book['title'])
                     and match.authors(author,book['author'])
                     and card.get_attribute('data-delivery')==book['delivery_estimate']
