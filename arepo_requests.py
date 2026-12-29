@@ -110,7 +110,7 @@ def get(db, key):
     if not row:
         raise HTTPException(404, 'Solicitud desconocida')
     result=dict(row)
-    if result['state']=='sent' and not result['proof']:
+    if result['state'] in ('sent','merged') and not result['proof']:
         link=db.execute('SELECT message FROM delivery_links WHERE request=?',(key,)).fetchone()
         if link: result['proof']=link[0]
     return result
@@ -663,11 +663,21 @@ async def thread(key):
         raise HTTPException(409,'Sin conexión a Meta')
     with transaction(read=True) as db:
         row = get(db,key)
+    if row['state']=='merged' and row['proof']:
+        return [],'sent'
     if row['origin']!='messenger' or row['state'] not in ('published','notified','sent') or not row['public_url']:
         raise HTTPException(409,'La ficha todavía no está verificada para Messenger')
     if row['state']=='sent':
         return [],'sent'
-    return conversation(row, await load_profiles())
+    profiles=await load_profiles()
+    from arepo_reconciliation import check_request
+    with transaction() as db:
+        current=get(db,key)
+        if current['state']=='sent' or (current['state']=='merged' and current['proof']):
+            return [],'sent'
+        if check_request(db,current,profiles):
+            return [],'sent'
+    return conversation(row, profiles)
 
 
 def acknowledgement(row,message):
@@ -908,7 +918,7 @@ def record_quote(db,row,messages,status,receipt=None):
     key=row['id']
     if receipt and (receipt.conversation!=row['conversation'] or receipt.public_url!=row['public_url']):
         raise HTTPException(409,'Comprueba la ficha y la conversación')
-    if row['state']=='sent':
+    if row['state']=='sent' or (row['state']=='merged' and row['proof']):
         if receipt and row['proof']!=receipt.message_id:
             raise HTTPException(409,'El comprobante no coincide con el envío registrado')
         return {'step':'done'}
@@ -1003,6 +1013,8 @@ def reconcile_profiles(profiles):
 async def reply(key: str):
     with transaction(read=True) as db:
         row=get(db,key)
+        if row['state']=='merged' and row['proof']:
+            return dict(step='done')
         public=(row['state'] in ('published','notified') and row['conversation'].startswith('fb-')
                 and db.execute('SELECT checked FROM comment_routes WHERE cid=?',(row['conversation'][3:],)).fetchone())
     if public:
@@ -1028,7 +1040,7 @@ async def private_action(key,token):
     from arepo_delivery import reserve
     with transaction(read=True) as db:
         row=get(db,key)
-        if row['state']=='sent':
+        if row['state']=='sent' or (row['state']=='merged' and row['proof']):
             return dict(step='done')
         if row['conversation'].startswith('fb-'):
             raise HTTPException(409,'Usa la reserva pública.')
@@ -1245,6 +1257,10 @@ def queues():
                 seen.add(row['conversation'])
         result['verification'].extend(r[0] for r in db.execute("""SELECT id FROM customer_requests
             WHERE state='pending_publication' ORDER BY found"""))
+        from arepo_reconciliation import entries
+        retry_rows=entries(db)
+        result['technical_retry']=[r['request'] for r in retry_rows if r['status']=='scheduled']
+        result['technical_review']=[r['request'] for r in retry_rows if r['status']=='manual_review']
         if not stages.settings(db)['quote']:
             result['manual']=result['verification']+result['delivery']
             result['verification'],result['delivery']=[],[]

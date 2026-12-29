@@ -80,6 +80,8 @@ def bundle(db,chat,index,rows):
 
 
 def reconcile_bundles(profiles):
+    from arepo_reconciliation import reconcile_profiles
+    reconcile_profiles(profiles)
     with jobs.transaction(read=True) as db:
         threads=[r[0] for r in db.execute("""SELECT conversation FROM customer_requests
             WHERE origin='messenger' AND state IN ('published','notified') GROUP BY conversation HAVING count(*)>1""")]
@@ -149,6 +151,9 @@ async def recover_one():
     """One low-priority read per cycle. Missing/ambiguous matches stay in review."""
     if reader is None or not ingest or not reader.thread or not reader.thread.is_alive() or reader.stop_event.is_set():
         return
+    from arepo_reconciliation import retry_one
+    if await retry_one():
+        return
     with jobs.transaction(read=True) as db:
         rows=db.execute("""SELECT r.id,r.customer,c.body FROM customer_requests r
             JOIN ad_comments c ON r.conversation='fb-'||c.id AND c.own=0
@@ -192,7 +197,7 @@ async def refresh(key,receipt=None,messenger_url=''):
     with jobs.transaction(read=True) as db:
         row=jobs.get(db,key)
     thread=row['conversation']
-    if row['state']=='sent': return
+    if row['state']=='sent' or (row['state']=='merged' and row['proof']): return
     if (not thread.isdigit() and not (jobs.is_comment(row) and thread.startswith('fb-'))) or row['origin']!='messenger' or (receipt and receipt.conversation!=thread):
         raise HTTPException(409,'Verifica la conversación')
     public=jobs.is_comment(row) and (thread.startswith('fb-') or thread==json.loads(row['details'])['event'].split(':')[-1])
@@ -215,7 +220,18 @@ async def refresh(key,receipt=None,messenger_url=''):
     try:
         snap=await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(reader.enqueue_read(read))),45)
     except Exception as exc:
+        from arepo_reconciliation import queue
+        if not isinstance(exc,(ValueError,HTTPException)):
+            code='private_read_timeout' if isinstance(exc,TimeoutError) else 'private_reader_error'
+            with jobs.transaction() as db:
+                if jobs.get(db,key)['state'] in ('published','notified'):
+                    queue(db,key,'messenger',code)
+            raise HTTPException(409,'Registro pendiente. Actualiza Meta antes de repetir el envío.',
+                headers={'X-Arepo-Reason':code}) from exc
         raise HTTPException(409,'Registro pendiente. Actualiza Meta antes de repetir el envío.') from exc
+    from arepo_reconciliation import clear
+    with jobs.transaction() as db:
+        clear(db,key)
     if public:
         if not thread.startswith('fb-'): return
         if not snap or thread[3:] not in snap.get('comment_ids',[]) or not any(m['role']=='user' for m in snap['messages']):
@@ -238,6 +254,13 @@ async def refresh(key,receipt=None,messenger_url=''):
         return
     await ingest(dict(snap,receipt_only=True,historical_import=True))
     reconcile_bundles(await jobs.load_profiles())
+
+
+@router.get('/queues/retry')
+def retry_queue():
+    from arepo_reconciliation import entries
+    with jobs.transaction(read=True) as db:
+        return entries(db)
 
 
 @router.post('/{key}/reconcile')
@@ -431,7 +454,10 @@ def public_match(text,book,url):
 
 def public_step(db,key,profiles,reserve=True):
     row=jobs.get(db,key)
-    if row['state']=='sent':
+    if row['state']=='sent' or (row['state']=='merged' and row['proof']):
+        return dict(step='done')
+    from arepo_reconciliation import check_request
+    if check_request(db,row,profiles):
         return dict(step='done')
     info=json.loads(row['details'])
     cid=row['conversation'].removeprefix('fb-')
@@ -504,6 +530,8 @@ def failure(key,exc,reading=False):
         if row['state']!='sent':
             if reading:
                 db.execute('UPDATE comment_routes SET checked=0 WHERE cid=?',(row['conversation'].removeprefix('fb-'),))
+                from arepo_reconciliation import queue,reason_code
+                queue(db,key,'facebook',reason_code(problem))
             for item in db.execute('SELECT id FROM delivery_ready WHERE conversation=?',(row['conversation'],)):
                 track(db,item['id'],'review',problem.detail)
     return problem
@@ -558,7 +586,7 @@ async def public_reconcile(key:str):
 async def verify_public(key,failed_attempt=None):
     with jobs.transaction() as db:
         row=jobs.get(db,key)
-        if row['state']=='sent':
+        if row['state']=='sent' or (row['state']=='merged' and row['proof']):
             return dict(step='done',message_id=row['proof'])
         cid=row['conversation'].removeprefix('fb-')
         route=db.execute('SELECT url FROM comment_routes WHERE cid=?',(cid,)).fetchone()
@@ -588,7 +616,9 @@ async def verify_public(key,failed_attempt=None):
         raise failure(key,exc,True)
     with jobs.transaction() as db:
         row=jobs.get(db,key)
-        if row['state']=='sent':
+        from arepo_reconciliation import clear
+        clear(db,key)
+        if row['state']=='sent' or (row['state']=='merged' and row['proof']):
             return dict(step='done',message_id=row['proof'])
         db.execute('UPDATE comment_routes SET checked=? WHERE cid=? AND url=?',(time.time(),cid,route[0]))
     if failed_attempt is not None:
