@@ -1238,7 +1238,7 @@ def queues():
                 result['reserved'].append(row['id'])
             elif (row['reason'] or row['error'] or row['publication']!='verified'
                   or (row['conversation'].startswith('fb-') and row['phase']!='ready')
-                  or not row['found'] or not 0 <= now-row['found'] <= 3600):
+                  or not offers.has_offer_timestamp(row['found'],now)):
                 result['verification'].append(row['id'])
             elif row['conversation'] not in seen:
                 result['delivery'].append(row['id'])

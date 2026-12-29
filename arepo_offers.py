@@ -55,9 +55,15 @@ class Offer(ManualBook):
         return book.model_copy(update={'image_urls': photos})
 
 
+def has_offer_timestamp(found, now=None):
+    # La antiguedad por si sola no invalida una oferta ya publicada.
+    # El operador verifica vigencia real y mantiene todas las guardas de entrega.
+    return bool(found and 0 < found <= (time.time() if now is None else now))
+
+
 def available(db,row):
-    if not row['found'] or not 0 <= time.time()-row['found'] <= 3600:
-        raise HTTPException(409,'Revalida la oferta con el proveedor antes de enviar')
+    if not has_offer_timestamp(row['found']):
+        raise HTTPException(409,'Falta una verificacion de oferta valida antes de enviar')
     book=json.loads(row['result'])
     if is_amazon(book.get('url',''),book.get('seller_name','')) and not json.loads(row['details']).get('variant'):
         raise HTTPException(409,'Comprueba la condición de la variante exacta')

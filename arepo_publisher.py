@@ -133,10 +133,10 @@ def tick(lane=None):
             return
         else:
             mail = None if not quote_on else db.execute("""SELECT id,book_id,public_url,conversation,result FROM delivery_ready
-                WHERE state='published' AND error='' AND found>=?
+                WHERE state='published' AND error='' AND found>0 AND found<=?
                 AND NOT EXISTS(SELECT 1 FROM delivery_fence a WHERE a.conversation=delivery_ready.conversation)
                 AND NOT EXISTS(SELECT 1 FROM reconciliation WHERE request=delivery_ready.id)
-                ORDER BY published,received LIMIT 1""",(now-3600,)).fetchone()
+                ORDER BY published,received LIMIT 1""",(now,)).fetchone()
             if mail:
                 db.execute("UPDATE customer_requests SET error='Verificar entrega de correo' WHERE id=?",(mail['id'],))
     if not row and not mail:

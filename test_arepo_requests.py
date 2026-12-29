@@ -128,12 +128,22 @@ class Pilot(unittest.TestCase):
         self.assertEqual(self.c.post(url+'/delivery-start',json={'token':token}).status_code,200)
         self.assertEqual(self.c.post(url+'/delivery-start',json={'token':token}).status_code,409)
 
+    def test_old_verified_quote_can_reserve_without_age_limit(self):
+        url,messages=self.published_chat([])
+        row=self.c.get(url).json()
+        with a.transaction() as db:
+            db.execute('UPDATE customer_requests SET found=found-86400')
+        self.assertIn(row['id'],self.c.get(self.path+'/queues/ready').json()['delivery'])
+        self.assertEqual(self.c.post(url+'/delivery-claim').status_code,200)
+        self.assertIn(row['id'],self.c.get(self.path+'/queues/ready').json()['reserved'])
+        self.assertEqual(self.c.post(url+'/delivery-claim').status_code,409)
+
     def test_revalidate_before_reserving(self):
         import arepo_publisher as worker
         url,messages=self.published_chat([])
         row=self.c.get(url).json()
         with a.transaction() as db:
-            db.execute('UPDATE customer_requests SET found=found-86400')
+            db.execute('UPDATE customer_requests SET found=NULL')
         self.assertEqual(self.c.post(url+'/delivery-claim').status_code,409)
         self.assertIn(row['id'],self.c.get(self.path+'/queues/ready').json()['verification'])
         book=dict(row['result'],delivery_from=7,delivery_to=9,delivery_unit='días naturales',price=470)
@@ -209,11 +219,19 @@ class Pilot(unittest.TestCase):
             self.assertEqual(self.c.post(url+'/delivery-failed',json=body).json()['step'],'quote')
             self.assertNotEqual(self.c.post(url+'/delivery-claim').json()['token'],token)
 
-    def test_offer_expires_between_claim_and_start(self):
+    def test_quote_age_does_not_cancel_reservation(self):
         url,_=self.published_chat([])
         token=self.c.post(url+'/delivery-claim').json()['token']
         with a.transaction() as db:
             db.execute("UPDATE customer_requests SET found=found-86400")
+        self.assertEqual(self.c.post(url+'/delivery-start',json=dict(token=token)).status_code,200)
+        self.assertEqual(self.c.post(url+'/delivery-start',json=dict(token=token)).status_code,409)
+
+    def test_missing_verification_between_claim_and_start(self):
+        url,_=self.published_chat([])
+        token=self.c.post(url+'/delivery-claim').json()['token']
+        with a.transaction() as db:
+            db.execute("UPDATE customer_requests SET found=NULL")
         self.assertEqual(self.c.post(url+'/delivery-start',json=dict(token=token)).status_code,409)
         with a.transaction() as db:
             self.assertIsNone(db.execute('SELECT started FROM delivery_fence').fetchone()[0])
