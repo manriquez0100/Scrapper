@@ -45,7 +45,7 @@ def check_dialog(source,replies):
                     and '?' in text and not re.search(r'\b(disponible|enviado|agotado)\b',text)):
                 continue
             if (re.fullmatch(r'(hola|buen[ao]s? (dias?|tardes|noches))(\s+\w+)?',' '.join(words(text)))
-                    or re.search(r'\b(registramos|recibimos|anotamos|buscaremos|comenzaremos|estamos buscando|iniciaremos|iniciamos|estamos revisando|estamos verificando)\b',text)
+                    or re.search(r'\b(registramos|recibimos|anotamos|buscaremos|con gusto buscamos|continuaremos buscando|seguiremos buscando|comenzaremos|estamos buscando|iniciaremos|iniciamos|estamos revisando|estamos verificando)\b',text)
                     and not re.search(r'[?¿]|\b(encontramos|disponible|confirmado|enviado|entregado)\b',text)):
                 continue
         else:
@@ -88,13 +88,15 @@ def snapshot(driver,cid):
     """,cid)
 
 
-def read(driver,url,cid,parse):
+def read(driver,url,cid,parse,guard=None):
     driver.get(url)
     end=time.monotonic()+18
     last=None
     expected=0
     clicked=False
     while time.monotonic()<end:
+        if guard:
+            guard(driver)
         current=urlparse(driver.current_url)
         params=parse_qs(current.query)
         if (current.scheme!='https' or current.hostname not in ('www.facebook.com','facebook.com','m.facebook.com','business.facebook.com')

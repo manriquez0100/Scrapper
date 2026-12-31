@@ -16,11 +16,232 @@ class Pilot(unittest.TestCase):
         self.addCleanup(db.stop)
         app = FastAPI()
         app.include_router(a.router)
+        import arepo_evidence
+        app.include_router(arepo_evidence.router)
         self.c = TestClient(app)
         self.path='/arepo/requests'
         self.body=dict(origin='deep',event='request1',title='Un libro')
         self.key=self.c.post(self.path,json=self.body).json()['id']
         self.url=self.path+'/'+self.key
+
+    def observed(self,book):
+        data={k:book[k] for k in a.offers.Observation.model_fields if k not in ('variant','checked')}
+        return dict(book,observation=dict(data,variant='copy-1',checked=a.time.time()))
+
+    def test_previous_schema_and_invalid_observation(self):
+        url,_=self.published_chat([])
+        with a.transaction() as db:
+            db.execute('DROP TABLE replacements')
+            db.execute('PRAGMA user_version=11')
+        book=self.c.get(url).json()['result']
+        with a.transaction() as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],12)
+        data=self.observed(book)
+        data['observation']['stock']=0
+        self.assertEqual(self.c.post(url+'/revalidate',json=data).status_code,422)
+        self.assertEqual(self.c.post(url+'/delivery-claim').status_code,409)
+        self.assertEqual(self.c.post(url+'/reject-offer',headers={'Origin':'https://example.org'}).status_code,403)
+
+    def test_exact_variant_and_format(self):
+        self.test_saved()
+        book=self.c.get(self.url).json()['result']
+        row=self.c.post(self.path,json=dict(self.body,event='ovni',isbn='978-1',edition='Tapa dura')).json()
+        path=self.path+'/'+row['id']+'/results'
+        book.update(isbn='9781',seller_name='Amazon',url='https://amazon.example/book')
+        self.assertEqual(self.c.post(path,json=book).status_code,422)
+        offer=self.observed(book)
+        offer['observation']['condition']='Usado'
+        self.assertEqual(self.c.post(path,json=offer).status_code,422)
+        offer['condition']='Usado'
+        self.assertEqual(self.c.post(path,json=offer).status_code,200)
+
+    def test_stage_switches_and_history(self):
+        import arepo_stages as stages
+        route=self.path+'/stages/settings'
+        initial=self.c.get(route).json()
+        self.assertEqual(initial,dict.fromkeys(stages.DRAFTS,True))
+        for key in initial:
+            self.assertEqual(self.c.put(route+'/'+key,json={'enabled':False}).json(),dict(initial,**{key:False}))
+            self.assertFalse(self.c.get(route).json()[key])
+            self.assertTrue(self.c.put(route+'/'+key,json={'enabled':True}).json()[key])
+        self.assertEqual(self.c.put(route+'/bad',json={'enabled':True}).status_code,404)
+        self.assertEqual(self.c.put(route+'/quote',json={'enabled':'true'}).status_code,422)
+        self.assertEqual(self.c.put(route+'/quote',json={'enabled':False},headers={'origin':'https://example.invalid'}).status_code,403)
+        history=[]
+        profile={'meta':{'messages':history,'thread_id':'123'}}
+        async def load():
+            return {'clients':{'meta:123':profile}}
+        with patch.object(a,'load_profiles',load):
+            for msg,expected in [('Hola','welcome'),('Busco un libro','intake'),('¿Precio?','intake'),('Lo quiero','intent'),('Ya pagué',''),('Adjunto comprobante','')]:
+                history.extend([{'role':'assistant','content':'respuesta'},{'role':'user','content':msg}])
+                data=self.c.get(self.path+'/stages/context/123').json()
+                self.assertEqual(data['stage'],expected or None)
+                self.assertFalse(data['send_authorized'])
+                self.assertTrue(data['draft'])
+                if expected:
+                    self.c.put(route+'/'+expected,json={'enabled':False})
+                    self.assertTrue(self.c.get(self.path+'/stages/context/123').json()['manual'])
+                    self.c.put(route+'/'+expected,json={'enabled':True})
+                else:
+                    self.assertTrue(data['manual'])
+            history[-1]['content']='¿Precio?'
+            self.assertEqual(stages.classify(profile,True),'quote')
+
+    def test_paid_drafts(self):
+        from arepo_stages import followup
+        order=dict(mode='live',id='synthetic',paymentStatus='approved',paidAt=123,paymentId='receipt',fulfillmentStatus='new')
+        self.assertTrue(followup(order,True)['draft'])
+        self.assertFalse(followup(order,True)['send_authorized'])
+        self.assertFalse(followup(order,False)['draft'])
+        for key,val in [('mode','test'),('paymentReview',True),('paymentStatus','refunded'),('paidAt',None),('paymentId','')]:
+            self.assertIsNone(followup(dict(order,**{key:val}),True))
+
+    def test_meta_stage_guards(self):
+        import os
+        flags=dict(enabled=True,auto_send_enabled=True)
+        profile=dict(meta=dict(thread_id='t',messages=[dict(role='user',content='Hola')]))
+        with patch.dict(os.environ,AREPO_PILOT='1'):
+            self.assertTrue(a.stages.meta_allowed(profile,flags))
+            self.assertFalse(a.stages.meta_allowed(profile,dict(flags,excluded_thread_ids=['t'])))
+            self.assertFalse(a.stages.meta_allowed(profile,dict(flags,auto_send_enabled=False)))
+            self.c.put(self.path+'/stages/settings/welcome',json={'enabled':False})
+            self.assertFalse(a.stages.meta_allowed(profile,flags))
+            profile['meta']['messages'][0]['content']='Quiero comprar el libro'
+            self.assertTrue(a.stages.meta_allowed(profile,flags))
+            self.c.put(self.path+'/stages/settings/intent',json={'enabled':False})
+            self.assertFalse(a.stages.meta_allowed(profile,flags))
+            profile['meta']['messages'][0]['content']='Busco el libro'
+            self.assertTrue(a.stages.meta_allowed(profile,flags))
+            self.c.put(self.path+'/stages/settings/intake',json={'enabled':False})
+            self.assertFalse(a.stages.meta_allowed(profile,flags))
+            self.assertEqual(self.c.post(self.path+'/abc/triage',json={'reason':'manual'}).status_code,409)
+
+    def test_pause_reserved_quote(self):
+        url,_=self.published_chat([])
+        token=self.c.post(url+'/delivery-claim').json()['token']
+        switch=self.path+'/stages/settings/quote'
+        self.c.put(switch,json={'enabled':False})
+        self.assertEqual(self.c.post(url+'/delivery-start',json={'token':token}).status_code,409)
+        with a.transaction(read=True) as db:
+            self.assertIsNone(db.execute('select started from delivery_fence where token=?',(token,)).fetchone()[0])
+        self.c.put(switch,json={'enabled':True})
+        self.assertEqual(self.c.post(url+'/delivery-start',json={'token':token}).status_code,200)
+        self.assertEqual(self.c.post(url+'/delivery-start',json={'token':token}).status_code,409)
+
+    def test_old_verified_quote_can_reserve_without_age_limit(self):
+        url,messages=self.published_chat([])
+        row=self.c.get(url).json()
+        with a.transaction() as db:
+            db.execute('UPDATE customer_requests SET found=found-86400')
+        self.assertIn(row['id'],self.c.get(self.path+'/queues/ready').json()['delivery'])
+        self.assertEqual(self.c.post(url+'/delivery-claim').status_code,200)
+        self.assertIn(row['id'],self.c.get(self.path+'/queues/ready').json()['reserved'])
+        self.assertEqual(self.c.post(url+'/delivery-claim').status_code,409)
+
+    def test_revalidate_before_reserving(self):
+        import arepo_publisher as worker
+        url,messages=self.published_chat([])
+        row=self.c.get(url).json()
+        with a.transaction() as db:
+            db.execute('UPDATE customer_requests SET found=NULL')
+        self.assertEqual(self.c.post(url+'/delivery-claim').status_code,409)
+        self.assertIn(row['id'],self.c.get(self.path+'/queues/ready').json()['verification'])
+        book=dict(row['result'],delivery_from=7,delivery_to=9,delivery_unit='días naturales',price=470)
+        self.assertEqual(self.c.post(url+'/revalidate',json=self.observed(book)).status_code,200)
+        with patch.object(worker,'publish') as publish,patch.object(worker,'verify',side_effect=[False,True]):
+            worker.tick('publication')
+            self.assertEqual(self.c.post(url+'/delivery-claim').status_code,409)
+            with a.transaction() as db:
+                db.execute('UPDATE publication_outbox SET retry=0')
+            worker.tick('publication')
+            self.assertEqual(publish.call_args.args[1],row['book_id'])
+        self.assertEqual(self.c.get(self.path+'/queues/ready').json()['delivery'],[row['id']])
+        token=self.c.post(url+'/delivery-claim').json()['token']
+        plan=self.c.post(url+'/delivery-start',json={'token':token}).json()
+        self.assertEqual(self.c.get(self.path+'/queues/ready').json()['reserved'],[row['id']])
+        self.assertIn('7 a 9 días naturales desde el registro de su pedido',plan['text'])
+        self.assertIn('$470',plan['text'])
+        self.assertEqual(self.c.get(url).json()['public_url'],row['public_url'])
+
+    def test_replacement_after_photo(self):
+        url,messages=self.published_chat(['https://example.org/a.jpg'])
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'photo')
+        messages.append(dict(role='attachment',id='mid.photo',image_attachment=True))
+        receipt=dict(position=0,conversation='42',message_id='mid.photo',verified_outgoing=True)
+        self.assertEqual(self.c.post(url+'/photo-sent',json=receipt).status_code,200)
+        new=self.c.post(url+'/reject-offer').json()['id']
+        self.assertEqual(new,self.c.post(url+'/reject-offer').json()['id'])
+        self.assertEqual(self.c.post(url+'/delivery-claim').status_code,409)
+        book=self.c.get(url).json()['result']
+        path=self.path+'/'+new+'/results'
+        self.assertEqual(self.c.post(path,json=book).status_code,409)
+        book.update(condition='Usado',image_urls=['https://example.org/b.jpg'])
+        self.assertEqual(self.c.post(path,json=book).status_code,200)
+        import arepo_publisher as worker
+        with patch.object(worker,'publish'),patch.object(worker,'verify',return_value=True):
+            worker.tick('publication')
+        self.assertEqual(self.c.get(self.path+'/'+new+'/reply').json()['image_url'],book['image_urls'][0])
+        with a.transaction() as db:
+            self.assertEqual(db.execute('SELECT message FROM photo_receipts').fetchone()[0],'mid.photo')
+
+
+    def test_integration_protocol(self):
+        url,messages=self.published_chat([])
+        for _ in range(2):
+            self.assertEqual(self.c.get(url+'/reply').json()['step'],'quote')
+        claim=self.c.post(url+'/delivery-claim').json()
+        self.assertIn('token',claim)
+        self.assertNotIn('text',claim)
+        self.assertEqual(self.c.post(url+'/reject-offer').status_code,409)
+        token={'token':claim['token']}
+        plan=self.c.post(url+'/delivery-start',json=token).json()
+        self.assertEqual(plan['step'],'quote')
+        self.assertEqual(self.c.post(url+'/delivery-start',json=token).status_code,409)
+        self.assertEqual(self.c.post(url+'/delivery-claim').status_code,409)
+        messages.extend([dict(id='mid.proof',role='assistant',content=plan['text']),
+                         dict(id='mid.question',role='user',content='precio?')])
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
+        self.assertEqual(self.c.get(url).json()['proof'],'mid.proof')
+        self.assertEqual(self.c.get(self.path+'/metrics/weekly').json()['delivered'],1)
+
+
+    def test_failure_route_token_and_timeout(self):
+        import arepo_evidence as e
+        from unittest.mock import AsyncMock
+        url,_=self.published_chat([])
+        token=self.c.post(url+'/delivery-claim').json()['token']
+        self.assertEqual(self.c.post(url+'/delivery-start',json=dict(token=token)).status_code,200)
+        with patch.object(e,'reader',object()),patch.object(e,'refresh',AsyncMock()):
+            body=dict(token=token,failed_before_submit=True)
+            for change in [dict(token='stale'),dict(reason='timeout'),dict(clicked=True),dict(failed_before_submit=False)]:
+                self.assertEqual(self.c.post(url+'/delivery-failed',json={**body,**change}).status_code,409)
+                self.assertEqual(self.c.post(url+'/delivery-claim').status_code,409)
+            self.assertEqual(self.c.post(url+'/delivery-failed',json=body).json()['step'],'quote')
+            self.assertNotEqual(self.c.post(url+'/delivery-claim').json()['token'],token)
+
+    def test_quote_age_does_not_cancel_reservation(self):
+        url,_=self.published_chat([])
+        token=self.c.post(url+'/delivery-claim').json()['token']
+        with a.transaction() as db:
+            db.execute("UPDATE customer_requests SET found=found-86400")
+        self.assertEqual(self.c.post(url+'/delivery-start',json=dict(token=token)).status_code,200)
+        self.assertEqual(self.c.post(url+'/delivery-start',json=dict(token=token)).status_code,409)
+
+    def test_missing_verification_between_claim_and_start(self):
+        url,_=self.published_chat([])
+        token=self.c.post(url+'/delivery-claim').json()['token']
+        with a.transaction() as db:
+            db.execute("UPDATE customer_requests SET found=NULL")
+        self.assertEqual(self.c.post(url+'/delivery-start',json=dict(token=token)).status_code,409)
+        with a.transaction() as db:
+            self.assertIsNone(db.execute('SELECT started FROM delivery_fence').fetchone()[0])
+
+    def test_claim_competition(self):
+        from concurrent.futures import ThreadPoolExecutor
+        url,_=self.published_chat([])
+        with ThreadPoolExecutor(2) as pool:
+            statuses=list(pool.map(lambda _:self.c.post(url+'/delivery-claim').status_code,range(2)))
+        self.assertEqual(sorted(statuses),[200,409])
 
     def test_queue_idempotent(self):
         import os,asyncio
@@ -187,9 +408,16 @@ class Pilot(unittest.TestCase):
             db.execute("""INSERT INTO customer_requests(id,origin,conversation,customer,title,state,details,book_id,result,public_url)
                 SELECT 'second',origin,conversation,customer,title,state,details,'second',result,? FROM customer_requests WHERE id=?""",(e.STORE+'second/',first))
             db.execute("INSERT INTO publication_outbox(book_id,state) VALUES('second','verified')")
+            db.execute("UPDATE customer_requests SET found=? WHERE book_id='second'",(a.time.time(),))
             for n,key in enumerate((first,'second'),1):
                 title='Un libro, tomo '+str(n)
                 db.execute("UPDATE customer_requests SET title=?,result=json_set(result,'$.title',?),details=json_set(details,'$.title',?) WHERE id=?",(title,title,title,key))
+            for request in (first,'second'):
+                book=a.QuoteBook.model_validate_json(a.get(db,request)['result'])
+                payload=book.catalog_payload()
+                payload.pop('verified_photo_urls',None)
+                db.execute('UPDATE publication_outbox SET payload=? WHERE book_id=?',
+                           (a.json.dumps(payload),a.get(db,request)['book_id']))
             a.repair_public(db)
             a.repair_public(db)
             self.assertEqual(a.get(db,first)['conversation'],'fb-123')
@@ -198,6 +426,11 @@ class Pilot(unittest.TestCase):
             self.assertEqual(data['step'],'public_review')
             self.assertEqual(data['requests'],[first,'second'])
             self.assertEqual(data['text'].count('$400'),2)
+            a.stages.set_stage(db,'quote',False)
+            with self.assertRaises(a.HTTPException):
+                e.public_step(db,'second',dict(clients={}))
+            self.assertEqual(db.execute('SELECT count(*) FROM public_claims').fetchone()[0],0)
+            a.stages.set_stage(db,'quote',True)
             e.public_step(db,'second',dict(clients={}))
             with self.assertRaises(a.HTTPException):
                 e.public_step(db,first,dict(clients={}))
@@ -235,6 +468,12 @@ class Pilot(unittest.TestCase):
                 SELECT 'other',origin,conversation,customer,'No te enojes, Pamela',state,details,'two',
                 json_set(result,'$.title','No te enojes, Pamela'),? FROM customer_requests WHERE id=?""",(e.STORE+'two/',key))
             db.execute("INSERT INTO publication_outbox(book_id,state) VALUES('two','verified')")
+            db.execute("UPDATE customer_requests SET found=? WHERE book_id='two'",(a.time.time(),))
+            book=a.QuoteBook.model_validate_json(a.get(db,'other')['result'])
+            payload=book.catalog_payload()
+            payload.pop('verified_photo_urls',None)
+            db.execute('UPDATE publication_outbox SET payload=? WHERE book_id=?',
+                       (a.json.dumps(payload),a.get(db,'other')['book_id']))
             preview=e.public_step(db,key,dict(clients={}),False)
             self.assertEqual(preview['step'],'public_review')
             plan=e.public_step(db,key,dict(clients={}))
@@ -368,7 +607,7 @@ class Pilot(unittest.TestCase):
         from unittest.mock import MagicMock
         ref=MagicMock()
         ref.collection.return_value.document.return_value.get.return_value.to_dict.return_value=dict(
-            title='Un libro',author='Autor',availability=True,priceIncludesShipping=True,edition='Segunda edición')
+            title='Un libro',author='Autor',availability=True,priceIncludesShipping=True,price=400,stock=1,format='Tapa dura',condition='Nuevo',delivery='1 a 2 semanas',edition='Segunda edición')
         book=dict(title='Un libro',author='Autor',seller_name='Librería',cost=200,price=400,
                   url='https://example.org/book',edition='Segunda edición',
                   condition='Nuevo',format='Tapa dura',delivery_unit='semanas',delivery_from=1,
@@ -475,6 +714,7 @@ class Pilot(unittest.TestCase):
 
     def test_followup_and_conversion(self):
         import arepo_flow as flow,arepo_service
+        import arepo_followups  # The local dispatcher owns followups. Never also email them.
         from unittest.mock import Mock
         key=self.c.post(self.path,json=dict(origin='messenger',event='p:45:in',conversation='45',customer='Test',title='Un libro')).json()['id']
         with a.transaction() as db:
@@ -483,7 +723,7 @@ class Pilot(unittest.TestCase):
         with patch('arepo_email_trigger.configured',return_value=True),patch('arepo_email_trigger.send_trigger',send),patch.object(flow.Path,'read_text',return_value='{"enabled":true,"auto_send_enabled":true}'):
             flow.followup()
             flow.followup()
-        send.assert_called_once()
+        send.assert_not_called()
         arepo_service.set_outcome(key,dict(reason='Plazo'))
         self.assertEqual(arepo_service.flow_summary()[0]['reason'],'Plazo')
         with self.assertRaises(a.HTTPException):arepo_service.set_outcome(key,dict(sale='123'))
@@ -503,7 +743,14 @@ class Pilot(unittest.TestCase):
         e.save_comments([('721','123','Los libros de la buena memoria',step['text'],1)])
         with a.transaction() as db:
             db.execute("INSERT INTO publication_outbox(book_id,state) VALUES('second','verified')")
+            db.execute("UPDATE customer_requests SET found=? WHERE book_id='second'",(a.time.time(),))
             db.execute("""UPDATE customer_requests SET state='published',result=json_set((SELECT result FROM customer_requests WHERE id=?),'$.title','Otra novela'),book_id='second',public_url=? WHERE id='pending'""",(key,e.STORE+'second/'))
+            db.execute("UPDATE customer_requests SET found=? WHERE id='pending'",(a.time.time(),))
+            book=a.QuoteBook.model_validate_json(a.get(db,'pending')['result'])
+            payload=book.catalog_payload()
+            payload.pop('verified_photo_urls',None)
+            db.execute('UPDATE publication_outbox SET payload=? WHERE book_id=?',
+                       (a.json.dumps(payload),a.get(db,'pending')['book_id']))
             later=e.public_step(db,'pending',dict(clients={}))
             self.assertEqual(later['requests'],['pending'])
             self.assertNotIn(step['public_url'],later['text'])
@@ -573,6 +820,70 @@ class Pilot(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
         self.assertEqual(self.c.get(url).json()['proof'],'mid.final')
+
+    def test_exact_price_after_registered_photo_and_stage(self):
+        from arepo_evidence import PAGE_ID
+        from unittest.mock import AsyncMock
+        url,ms=self.deliver_album(['https://example.org/a.jpg'],['https://example.org/a.jpg'])
+        key=url.split('/')[-1]
+        # Match the production shape: the photo has unknown direction in the DOM,
+        # but its actual outgoing MID was previously registered.
+        ms[0]['id']='mid.customer'
+        with a.transaction() as db:
+            db.execute("UPDATE customer_requests SET details=json_set(details,'$.event',?) WHERE id=?",
+                       (f'{PAGE_ID}:42:mid.customer',key))
+        chat=dict(thread_id='42',page_id=PAGE_ID,name='Test',status='queued',messages=ms)
+        profile=dict(meta=chat)
+        profiles={'clients':{f'meta:{PAGE_ID}:42':profile}}
+        ctx=self.path+'/stages/context/42'
+        with patch.object(a,'load_profiles',AsyncMock(return_value=profiles)):
+            d=self.c.get(ctx).json()
+            self.assertEqual(d['stage'],'quote')
+            self.assertFalse(d['manual'])
+            self.assertTrue(d['continuation'])
+            self.assertFalse(d['send_authorized'])
+            ms.append(dict(id='mid.question',role='user',content='Exactamente , cuánto cuesta ?'))
+            self.assertEqual(self.c.get(ctx).json()['stage'],'quote')
+            result=self.c.get(url+'/reply')
+            self.assertEqual(result.status_code,200,result.text)
+            plan=result.json()
+            self.assertEqual(plan['step'],'quote')
+            self.assertTrue(plan['follow_up'])
+            self.assertIn('$400 MXN',plan['text'])
+            self.assertEqual(len(self.c.get(url).json()['photos']),1)
+            self.c.put(self.path+'/stages/settings/quote',json={'enabled':False})
+            self.assertTrue(self.c.get(ctx).json()['manual'])
+            self.c.put(self.path+'/stages/settings/quote',json={'enabled':True})
+            with patch.dict('os.environ',AREPO_PILOT='1'):
+                self.assertFalse(a.stages.meta_allowed(profile,dict(enabled=True,auto_send_enabled=True),True))
+            for changed in ('Cuanto cuesta otro libro?','Ya pague','No gracias','Demasiado caro','Quiero otra edicion'):
+                ms[-1]['content']=changed
+                self.assertFalse(self.c.get(ctx).json()['continuation'])
+                self.assertEqual(self.c.get(url+'/reply').status_code,409)
+            ms[-1]['content']='Exactamente , cuánto cuesta ?'
+            ms[1]['id']='mid.unverified'
+            self.assertFalse(self.c.get(ctx).json()['continuation'])
+            self.assertEqual(self.c.get(url+'/reply').status_code,409)
+            ms[1]['id']='mid.photo0'
+            profile['automation_closed']=True
+            self.assertTrue(self.c.get(ctx).json()['manual'])
+            self.assertEqual(self.c.get(url+'/reply').status_code,409)
+            profile['automation_closed']=False
+            ms.append(dict(id='mid.final',role='assistant',content=plan['text']))
+            self.assertEqual(self.c.get(url+'/reply').json()['step'],'done')
+            self.assertEqual(self.c.get(url).json()['proof'],'mid.final')
+            self.assertEqual(len(self.c.get(url).json()['photos']),1)
+
+    def test_public_search_ack_not_previous_quote(self):
+        from arepo_public import check_dialog
+        root=dict(author='Persona',body='Busco Un libro')
+        check_dialog(root,[dict(author='Page',own=True,body='Con gusto buscamos el libro.')])
+        for text in ('Con gusto buscamos. El precio es $500 MXN.',
+                     'Con gusto buscamos por Messenger.',
+                     'Con gusto buscamos, ya lo encontramos.',
+                     'Con gusto buscamos, pero el pedido fue cancelado.'):
+            with self.assertRaises(a.HTTPException):
+                check_dialog(root,[dict(author='Page',own=True,body=text)])
 
     def test_reference_note_is_not_quote(self):
         url,ms=self.deliver_album(['https://example.org/1.jpg'],[])
@@ -763,3 +1074,53 @@ class Pilot(unittest.TestCase):
             self.assertEqual(self.c.get(url).json()['proof'],quote['id'])
             self.assertEqual(self.c.get(self.path+'/'+second['id']+'/reply').json()['step'],'photo')
             self.assertEqual(self.c.get(self.path+'/'+second['id']).json()['state'],'published')
+
+
+class PublicCardRegression(unittest.TestCase):
+    def test_live_card_after_preview(self):
+        from unittest.mock import MagicMock,patch
+        from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException
+        import arepo_publisher as worker
+        book=dict(title='Libro',author='Autor',format='Tapa dura',condition='Usado',
+                  edition='Primera',isbn='123',delivery_estimate='7 a 9 dias naturales',
+                  stock=1,image_urls=['img'],price=468)
+        url='https://example.invalid/libro/1/'
+        driver=MagicMock(current_url=url)
+        card=MagicMock()
+        attrs={'data-delivery':'1 a 3 dias naturales','data-stock':'1','data-images':'["img"]'}
+        card.get_attribute.side_effect=attrs.get
+        fields=[]
+        for label,key in [('FORMATO','format'),('CONDICI\u00d3N','condition'),('EDICI\u00d3N','edition'),('ISBN','isbn')]:
+            node=MagicMock()
+            node.find_element.side_effect=lambda by,tag,l=label,v=book[key]: MagicMock(text=l if tag=='dt' else v)
+            fields.append(node)
+        card.find_elements.return_value=fields
+        def find(by,selector):
+            if 'data-ready' in selector:
+                return card
+            return MagicMock(text={'.detail-copy h1':'Libro','.detail-copy h2 a':'Autor',
+                                  '.purchase-card .book-price strong':'$468'}[selector])
+        driver.find_element.side_effect=find
+        def poll(predicate):
+            from selenium.common.exceptions import TimeoutException
+            if not predicate(driver):
+                raise TimeoutException()
+            return True
+        with patch('selenium.webdriver.Edge') as edge,patch('selenium.webdriver.support.ui.WebDriverWait') as wait:
+            edge.return_value.__enter__.return_value=driver
+            wait.return_value.until.side_effect=poll
+            self.assertFalse(worker.verify(url,book))
+            attrs['data-delivery']=book['delivery_estimate']
+            self.assertTrue(worker.verify(url,book))
+            for key,value in [('price',469),('stock',2),('image_urls',[]),('condition','Nuevo'),('isbn','999')]:
+                self.assertFalse(worker.verify(url,dict(book,**{key:value})))
+        with patch('selenium.webdriver.Edge') as edge:
+            edge.return_value.__enter__.return_value=driver
+            seq=iter([NoSuchElementException(),StaleElementReferenceException()])
+            def delayed(by,selector):
+                if 'data-ready' in selector:
+                    exc=next(seq,None)
+                    if exc: raise exc
+                return find(by,selector)
+            driver.find_element.side_effect=delayed
+            self.assertTrue(worker.verify(url,book))

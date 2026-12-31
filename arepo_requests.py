@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Literal
 from fastapi import APIRouter, HTTPException, Request, Depends
 from pydantic import BaseModel, Field
-from manual_catalog import ManualBook
+import arepo_offers as offers
 import arepo_album
+import arepo_stages as stages
 import arepo_terms
 from arepo_routing import plan
 from product_images import image_urls
@@ -28,13 +29,20 @@ def transaction(*, read=False):
         if db.execute('PRAGMA journal_mode').fetchone()[0]!='wal':
             db.execute('PRAGMA journal_mode=WAL')
         with db:
-            if db.execute('PRAGMA user_version').fetchone()[0]>=11:
+            if db.execute('PRAGMA user_version').fetchone()[0]>=12:
                 if read:
                     db.execute('PRAGMA query_only=ON')
                 db.execute('BEGIN' if read else 'BEGIN IMMEDIATE')
                 yield db
                 return
             db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_attempts'").fetchone():
+                raise RuntimeError('Hay reservas de otra version. Requiere conciliacion antes de migrar.')
+            if db.execute('PRAGMA user_version').fetchone()[0]==11:
+                offers.migrate(db)
+                db.execute('PRAGMA user_version=12')
+                yield db
+                return
             if not db.execute('PRAGMA user_version').fetchone()[0]:
                 db.execute("""CREATE TABLE customer_requests(
                     id TEXT PRIMARY KEY, origin TEXT, conversation TEXT, customer TEXT,
@@ -76,7 +84,8 @@ def transaction(*, read=False):
             arepo_delivery.migrate(db)
             db.execute("CREATE TABLE IF NOT EXISTS public_tracking(request TEXT PRIMARY KEY, phase TEXT, reason TEXT, checked REAL)")
             db.execute("UPDATE comment_routes SET checked=0")
-            db.execute("PRAGMA user_version=11")
+            offers.migrate(db)
+            db.execute("PRAGMA user_version=12")
             yield db
     finally:
         db.close()
@@ -101,7 +110,7 @@ def get(db, key):
     if not row:
         raise HTTPException(404, 'Solicitud desconocida')
     result=dict(row)
-    if result['state']=='sent' and not result['proof']:
+    if result['state'] in ('sent','merged') and not result['proof']:
         link=db.execute('SELECT message FROM delivery_links WHERE request=?',(key,)).fetchone()
         if link: result['proof']=link[0]
     return result
@@ -201,7 +210,7 @@ def register_one(db, body):
         if prior:
             return get(db,prior[0])
         key=None
-        for r in db.execute("SELECT * FROM customer_requests WHERE origin='messenger' AND conversation=? AND title!='' ORDER BY received DESC",(body.conversation,)):
+        for r in db.execute("SELECT * FROM customer_requests WHERE origin='messenger' AND conversation=? AND state!='superseded' AND title!='' ORDER BY received DESC",(body.conversation,)):
             old=Intake(**json.loads(r['details']))
             if identity(old.model_copy(update={'title':r['title']}))==signature and (
                 old.event==body.event or r['state'] not in ('sent','cancelled','closed','review')):
@@ -235,6 +244,7 @@ def register_one(db, body):
 
 def register(body: Intake):
     with transaction() as db:
+        stages.require(db,'intake')
         return register_one(db,body)
 
 
@@ -247,12 +257,57 @@ def local(request: Request):
 router = APIRouter(prefix='/arepo/requests', dependencies=[Depends(local)])
 router.post('')(register)
 
+@router.get('/stages/settings')
+def read_stages():
+    with transaction() as db:
+        return stages.settings(db)
+
+
+@router.put('/stages/settings/{stage}')
+def update_stage(stage:str,body:stages.Switch):
+    with transaction() as db:
+        return stages.set_stage(db,stage,body.enabled)
+
+
+@router.get('/stages/drafts')
+async def stage_drafts():
+    if not load_profiles:
+        return []
+    profiles=(await load_profiles())['clients'].values()
+    output=[]
+    with transaction(read=True) as db:
+        for profile in profiles:
+            chat=profile.get('meta') or {}
+            if not chat.get('needs_reply') or not chat.get('thread_id'):
+                continue
+            decision=stages.route(db,profile)
+            if not decision['stage']:
+                continue
+            output.append(dict(decision,reference=str(chat['thread_id'])[-6:],send_authorized=False))
+    return output
+
+
+@router.get('/stages/context/{thread_id}')
+async def stage_context(thread_id:str):
+    if not load_profiles:
+        raise HTTPException(409,'Sin historial')
+    data=await load_profiles()
+    matches=[p for p in data['clients'].values() if str((p.get('meta') or {}).get('thread_id'))==thread_id]
+    if len(matches)!=1:
+        raise HTTPException(409,'Verifica el destinatario')
+    with transaction(read=True) as db:
+        decision=stages.route(db,matches[0])
+    return {**decision,'send_authorized':False}
+
+
+
 
 @router.post('/{key}/books')
 def split_books(key:str, books:list[BookIntent]):
     if not 1<=len(books)<=100:
         raise HTTPException(422,'Indica entre 1 y 100 libros')
     with transaction() as db:
+        stages.require(db,"intake")
         row=get(db,key)
         if row['origin']!='messenger' or row['state'] in ('cancelled','closed'):
             raise HTTPException(409,'Solicitud no apta para separar libros')
@@ -315,6 +370,7 @@ def detail(key: str):
 def resume_intake(key:str):
     import meta_intake
     with transaction() as db:
+        stages.require(db,"intake")
         meta_intake.setup(db)
         row=get(db,key)
         if row['state']!='review' or row['origin']!='messenger' or row['public_url'] or row['result']:
@@ -330,6 +386,7 @@ def triage(key:str,body:dict):
     reason=str(body.get('reason') or '').strip()[:300]
     if not reason: raise HTTPException(422,'Falta el motivo')
     with transaction() as db:
+        stages.require(db,"intake")
         if get(db,key)['state']!='received':
             raise HTTPException(409,'Ya está en atención')
         db.execute("UPDATE customer_requests SET state='review',error=? WHERE id=?",(reason,key))
@@ -343,6 +400,7 @@ local_router=None
 @router.post('/{key}/local-quote')
 def local_quote(key:str):
     with transaction() as db:
+        stages.require(db,"quote")
         row=get(db,key)
         if row['state']!='searching' or not local_router:
             raise HTTPException(409,'Revisa el estado de atención y el buscador local.')
@@ -368,6 +426,9 @@ async def quote_worker(stop):
 def claim(key: str):
     import arepo_leases as leases
     with transaction() as db:
+        stages.require(db,"quote")
+        if get(db,key)['state']=='received':
+            stages.require(db,'intake')
         if get(db,key)['state'] not in ('received','clarification') or db.execute(
                 "SELECT 1 FROM local_quotes WHERE request=?",(key,)).fetchone():
             raise HTTPException(409,'Ya está en atención')
@@ -388,14 +449,15 @@ def heartbeat(key:str,body:dict):
         return dict(expires=now+leases.TTL)
 
 
-class QuoteBook(ManualBook):
+class QuoteBook(offers.Offer):
     verified_photo_urls: list[str] | None = Field(default=None,max_length=20)
 
 
 @router.post('/{key}/results')
 def save(key: str, body: QuoteBook, catalog_id: str = ""):
     from firestore_catalog import catalog_document_id
-    body = body.model_copy(update={'image_urls':image_urls(body.image_urls)})
+    observation=body.observation
+    body=body.validated()
     if body.verified_photo_urls is not None:
         verified=set(body.verified_photo_urls)
         if not verified.issubset(body.image_urls):
@@ -419,6 +481,9 @@ def save(key: str, body: QuoteBook, catalog_id: str = ""):
         except Exception as exc:
             raise HTTPException(503,'No se pudo consultar la ficha') from exc
         if (doc.get('availability') is not True or doc.get('priceIncludesShipping') is not True
+            or doc.get('condition')!=body.condition or doc.get('format')!=body.format
+            or doc.get('price')!=body.price or doc.get('stock')!=body.stock
+            or doc.get('delivery')!=payload['delivery_estimate']
             or match.words(doc.get('title'))!=match.words(body.title)
             or not match.authors(doc.get('author'),body.author)
             or (body.isbn and match.isbn(body.isbn)!=match.isbn(doc.get('isbn')))
@@ -428,35 +493,65 @@ def save(key: str, body: QuoteBook, catalog_id: str = ""):
             raise HTTPException(409,'Verifica identidad, fotos, disponibilidad y envío de la ficha')
 
     with transaction() as db:
+        stages.require(db,"quote")
         row = get(db,key)
+        if row['state']=='superseded':
+            raise HTTPException(409,'Oferta descartada')
         if row['result'] == body.model_dump_json() and (not catalog_id or row['book_id']==bid):
-            if row['state']=='pending_publication' and time.time()-row['found']>3600:
-                db.execute('UPDATE customer_requests SET found=? WHERE id=?',(time.time(),key))
+            if row['state']=='pending_publication' and (not offers.has_offer_timestamp(row['found'])
+                    or time.time()-row['found']>3600):
+                # A duplicate request is not proof of a new live stock/price check.
+                if not observation:
+                    raise HTTPException(409,'Adjunta una nueva comprobacion del proveedor')
+                variant=json.loads(row['details']).get('variant')
+                if variant and variant!=observation.variant:
+                    raise HTTPException(409,'Comprueba la misma variante')
+                db.execute("UPDATE customer_requests SET found=?,details=json_set(details,'$.variant',?) WHERE id=?",
+                           (observation.checked,observation.variant,key))
                 db.execute('UPDATE publication_outbox SET retry=0 WHERE book_id=?',(bid,))
+                return get(db,key)
             return row
         if row['state'] not in ('received','searching','clarification'):
             raise HTTPException(409,'Solicitud con resultado previo')
         details = json.loads(row['details'])
         if ((details['isbn'] and match.isbn(details['isbn'])!=match.isbn(body.isbn))
-                or not match.edition(details['edition'],body.edition,body.editorial,body.year)):
+                or not match.requested_edition(details['edition'],body.format,body.edition,body.editorial,body.year)):
             raise HTTPException(422,'Comprueba ISBN y edición')
         if catalog_id and ((row['title'] and match.words(row['title'])!=match.words(body.title))
                 or (details.get('author') and not match.authors(details['author'],body.author))):
             raise HTTPException(409,'Comprueba título y autor de la solicitud')
+        if observation:
+            db.execute("UPDATE customer_requests SET details=json_set(details,'$.variant',?) WHERE id=?",
+                       (observation.variant,key))
+        for old in db.execute("""WITH RECURSIVE prior(id) AS (
+            SELECT original FROM replacements WHERE alternative=?
+            UNION SELECT original FROM replacements JOIN prior ON alternative=prior.id)
+            SELECT result,position FROM prior JOIN customer_requests USING(id)
+            LEFT JOIN photo_receipts ON request=id""",(key,)):
+            if old['result']==body.model_dump_json():
+                raise HTTPException(409,'Registra una alternativa a la oferta descartada')
+            if old['position'] is not None and json.loads(old['result'])['image_urls'][old['position']] in body.image_urls:
+                raise HTTPException(409,'Esta foto ya se envió para la oferta anterior')
         value = json.dumps(payload,sort_keys=True)
         db.execute('INSERT OR IGNORE INTO publication_outbox(book_id,payload,state) VALUES(?,?,?)',
                    (bid,value,'verify' if catalog_id else 'pending'))
         if db.execute('SELECT payload FROM publication_outbox WHERE book_id=?',(bid,)).fetchone()[0]!=value:
-            stored=db.execute('SELECT state,payload FROM publication_outbox WHERE book_id=?',(bid,)).fetchone()
-            existing=json.loads(stored['payload'])
-            if (not catalog_id or stored['state']!='verified' or existing['price']!=body.price
-                    or match.words(existing['title'])!=match.words(body.title)
-                    or not match.authors(existing['author'],body.author)):
+            if catalog_id:
+                raise HTTPException(409,'Ficha con otros datos. Revalida antes de usarla.')
+            existing=db.execute('SELECT state,payload FROM publication_outbox WHERE book_id=?',(bid,)).fetchone()
+            replaces=db.execute('''SELECT 1 FROM replacements JOIN customer_requests ON original=id
+                WHERE alternative=? AND book_id=? AND state='superseded' ''',(key,bid)).fetchone()
+            if (not replaces or existing['state']!='verified' or not observation
+                or db.execute('''SELECT 1 FROM customer_requests WHERE book_id=?
+                    AND state IN ('published','notified','pending_publication','sent')''',(bid,)).fetchone()):
                 raise HTTPException(409,'Revisa la oferta existente antes de sustituirla')
+            payload['_previous']=json.loads(existing['payload'])
+            db.execute('''UPDATE publication_outbox SET payload=?,state='pending',retry=0,attempts=0,error=''
+                WHERE book_id=?''',(json.dumps(payload,sort_keys=True),bid))
         db.execute("UPDATE publication_outbox SET state='verify',retry=0 WHERE book_id=? AND state='verified'",(bid,))
         now = time.time()
         db.execute("""UPDATE customer_requests SET state='pending_publication',result=?,book_id=?,
-                     started=coalesce(started,?),found=? WHERE id=?""",(body.model_dump_json(),bid,now,now,key))
+                     started=coalesce(started,?),found=? WHERE id=?""",(body.model_dump_json(),bid,now,observation.checked if observation else now,key))
         return get(db,key)
 
 
@@ -577,11 +672,21 @@ async def thread(key):
         raise HTTPException(409,'Sin conexión a Meta')
     with transaction(read=True) as db:
         row = get(db,key)
+    if row['state']=='merged' and row['proof']:
+        return [],'sent'
     if row['origin']!='messenger' or row['state'] not in ('published','notified','sent') or not row['public_url']:
         raise HTTPException(409,'La ficha todavía no está verificada para Messenger')
     if row['state']=='sent':
         return [],'sent'
-    return conversation(row, await load_profiles())
+    profiles=await load_profiles()
+    from arepo_reconciliation import check_request
+    with transaction() as db:
+        current=get(db,key)
+        if current['state']=='sent' or (current['state']=='merged' and current['proof']):
+            return [],'sent'
+        if check_request(db,current,profiles):
+            return [],'sent'
+    return conversation(row, profiles)
 
 
 def acknowledgement(row,message):
@@ -709,7 +814,7 @@ def conversation(row, profiles):
         known={m[0] for m in db.execute("""SELECT coalesce(proof,(SELECT message FROM delivery_links WHERE request=id)) FROM customer_requests WHERE conversation=? AND id!=?
             AND json_extract(details,'$.event')=? AND state='sent'
             UNION SELECT message FROM photo_receipts JOIN customer_requests ON request=id
-            WHERE customer_requests.conversation=? AND id!=? AND json_extract(details,'$.event')=? AND state='sent'""",
+            WHERE customer_requests.conversation=? AND id!=? AND json_extract(details,'$.event')=? AND state IN ('sent','superseded')""",
             (row['conversation'],row['id'],':'.join(event))*2) if m[0]}
     after=[m for m in after if m.get('id') not in known or m.get('role')=='user']
     # An earlier acknowledgement is allowed before the first image, never an earlier quote.
@@ -822,7 +927,7 @@ def record_quote(db,row,messages,status,receipt=None):
     key=row['id']
     if receipt and (receipt.conversation!=row['conversation'] or receipt.public_url!=row['public_url']):
         raise HTTPException(409,'Comprueba la ficha y la conversación')
-    if row['state']=='sent':
+    if row['state']=='sent' or (row['state']=='merged' and row['proof']):
         if receipt and row['proof']!=receipt.message_id:
             raise HTTPException(409,'El comprobante no coincide con el envío registrado')
         return {'step':'done'}
@@ -832,7 +937,8 @@ def record_quote(db,row,messages,status,receipt=None):
     # still reach the normal context and photo-order checks.
     expected=quote_text(book,row['public_url'])
     for i,item in enumerate(messages):
-        if (i>=count and item.get('role')=='assistant' and re.fullmatch(r'mid\.\S+',item.get('id') or '')
+        if (i>=count and item.get('role')=='assistant'
+                and sum(m.get('id')==item.get('id') for m in messages)==1 and re.fullmatch(r'mid\.\S+',item.get('id') or '')
                 and (not receipt or receipt.message_id==item['id'])
                 and quote_matches(item.get('content') or '',expected,row)):
             messages=[m for m in messages[:i+1] if not (
@@ -887,8 +993,6 @@ def pending_threads():
 
 
 def reconcile_profiles(profiles):
-    from arepo_flow import cross_channel
-    cross_channel(profiles)
     from arepo_evidence import reconcile_bundles
     reconcile_bundles(profiles)
     with transaction(read=True) as db:
@@ -918,6 +1022,8 @@ def reconcile_profiles(profiles):
 async def reply(key: str):
     with transaction(read=True) as db:
         row=get(db,key)
+        if row['state']=='merged' and row['proof']:
+            return dict(step='done')
         public=(row['state'] in ('published','notified') and row['conversation'].startswith('fb-')
                 and db.execute('SELECT checked FROM comment_routes WHERE cid=?',(row['conversation'][3:],)).fetchone())
     if public:
@@ -941,12 +1047,15 @@ async def delivery_start(key:str,body:dict):
 
 async def private_action(key,token):
     from arepo_delivery import reserve
+    import arepo_evidence
     with transaction(read=True) as db:
         row=get(db,key)
-        if row['state']=='sent':
+        if row['state']=='sent' or (row['state']=='merged' and row['proof']):
             return dict(step='done')
         if row['conversation'].startswith('fb-'):
             raise HTTPException(409,'Usa la reserva pública.')
+        if getattr(arepo_evidence.reader,'incremental',False) is True:
+            raise HTTPException(409,'La entrega está reservada al lector incremental. Consulta Operaciones AREPO.')
     if token is not None:
         with transaction(read=True) as db:
             if not db.execute('SELECT 1 FROM delivery_fence WHERE request=? AND token=? AND started IS NULL AND expires>?',
@@ -962,21 +1071,21 @@ async def private_action(key,token):
                 or row['conversation'] in flags.get('excluded_thread_ids',[])
                 or 'no enviar' in normalized(json.loads(row['details']).get('preferences',''))):
             raise HTTPException(409,'Envío automático pausado o requiere revisión individual.')
-    messages,status=await thread(key)
     if token is not None and json.loads(row['details'])['event'].startswith(PAGE_ID+':'):
-        import asyncio,arepo_flow
-        prior=reconcile_messages(key,messages,status)
-        if prior['step']=='done':return prior
-        await asyncio.to_thread(arepo_flow.refresh_catalog,[key])
-        with transaction(read=True) as db:
-            row=get(db,key)
-        messages,status=await thread(key)
+        import arepo_flow,asyncio
+        if reconcile_messages(key,*(await thread(key)))['step']=='done':
+            return dict(step='done')
+        await asyncio.to_thread(arepo_flow.refresh_catalog,[key],True)
+    messages,status=await thread(key)
     with transaction() as db:
         current=get(db,key)
         if any(row[k]!=current[k] for k in ('conversation','details','public_url','result')):
             raise HTTPException(409,'La solicitud cambió. Actualiza la conversación.')
         plan=record_quote(db,current,messages,status)
         if plan['step']!='done':
+            stages.require(db,'quote')
+            stages.check_transport(current['conversation'])
+            offers.available(db,current)
             from arepo_flow import ensure_open
             ensure_open(db,key)
         return reserve(db,current,plan,token)
@@ -1045,6 +1154,8 @@ def no_results(key: str, body:dict):
 
 def deep_notice():
     with transaction() as db:
+        if not stages.settings(db)['intake']:
+            return
         db.execute('CREATE TABLE IF NOT EXISTS deep_mail(id TEXT PRIMARY KEY, state TEXT)')
         row = db.execute('''SELECT id,title FROM customer_requests WHERE origin='deep' AND state='received'
             AND id NOT IN (SELECT id FROM deep_mail) ORDER BY received,id LIMIT 1''').fetchone()
@@ -1056,3 +1167,174 @@ def deep_notice():
 def mail_result(key, state):
     with transaction() as db:
         db.execute('UPDATE deep_mail SET state=? WHERE id=?',(state,key))
+
+
+@router.get('/metrics/conversion')
+def conversion(days: int = 30):
+    from arepo_conversion import conversion as report
+    if days not in (7,30,90):
+        raise HTTPException(422,'Selecciona 7, 30 o 90 dias')
+    with transaction(read=True) as db:
+        return report(db,days)
+
+
+@router.get('/metrics/weekly')
+def weekly():
+    with transaction(read=True) as db:
+        return offers.weekly(db)
+
+
+def editable(db,key):
+    row=get(db,key)
+    db.execute('DELETE FROM delivery_fence WHERE started IS NULL AND expires<=?',(time.time(),))
+    if (row['state'] not in ('published','notified') or row['proof']
+        or db.execute('''SELECT 1 FROM public_claims pc JOIN customer_requests cr ON cr.id=pc.request
+            WHERE cr.conversation=? AND cr.state!='sent' ''',(row['conversation'],)).fetchone()
+        or db.execute('SELECT 1 FROM delivery_fence WHERE conversation=?',(row['conversation'],)).fetchone()
+        or row['error']=='Verificar entrega de correo'
+        or db.execute('SELECT 1 FROM delivery_links WHERE request=?',(key,)).fetchone()):
+        raise HTTPException(409,'Revisa el envío o la reserva pendiente')
+    return row
+
+
+@router.post('/{key}/reject-offer')
+def reject(key:str):
+    with transaction() as db:
+        prior=db.execute('SELECT alternative FROM replacements WHERE original=?',(key,)).fetchone()
+        if prior:
+            return get(db,prior[0])
+        row=editable(db,key)
+        new=uuid.uuid4().hex
+        db.execute("UPDATE customer_requests SET state='superseded' WHERE id=?",(key,))
+        db.execute("""INSERT INTO customer_requests(id,origin,conversation,customer,title,details,received)
+            SELECT ?,origin,conversation,customer,title,json_remove(details,'$.variant'),?
+            FROM customer_requests WHERE id=?""",(new,time.time(),key))
+        db.execute('INSERT INTO replacements VALUES(?,?)',(key,new))
+        for table in ('events','event_books'):
+            db.execute(f'UPDATE {table} SET request=? WHERE request=?',(new,key))
+        return get(db,new)
+
+
+class UnavailableOffer(BaseModel):
+    reason: Literal['unavailable','price_changed','shipping_unconfirmed','delivery_unconfirmed','technical_error','variant_changed','description_inconsistent']
+    checked: float
+    url: str
+    variant: str = ''
+
+
+@router.post('/{key}/invalidate-offer')
+def invalidate_offer(key: str,body:UnavailableOffer):
+    if not 0 <= time.time()-body.checked <= 900:
+        raise HTTPException(422,'Comprueba la oferta de nuevo')
+    with transaction() as db:
+        stages.require(db,'quote')
+        row=editable(db,key)
+        if json.loads(row['result']).get('url')!=body.url:
+            raise HTTPException(409,'Comprueba el mismo proveedor')
+        variant=json.loads(row['details']).get('variant')
+        if variant and variant!=body.variant:
+            raise HTTPException(409,'Comprueba la misma variante')
+        db.execute("UPDATE customer_requests SET found=NULL,error=? WHERE id=?",
+                   ('Revalida la oferta: '+body.reason,key))
+        return get(db,key)
+
+
+@router.post('/{key}/revalidate')
+def revalidate(key:str,body:QuoteBook):
+    with transaction() as db:
+        stages.require(db,"quote")
+        row=editable(db,key)
+        # Persist the block even when the new observation cannot be accepted.
+        db.execute("UPDATE customer_requests SET found=NULL,error='Revalida la oferta antes de enviar' WHERE id=?",(key,))
+    book=body.validated()
+    if not body.observation:
+        raise HTTPException(422,'Adjunta la comprobación actual del proveedor')
+    payload=book.catalog_payload()
+    payload.pop('verified_photo_urls',None)
+    from firestore_catalog import catalog_document_id
+    owns_catalog=catalog_document_id({**payload,'seller_name':'Los libros de la buena memoria'})==row['book_id']
+    with transaction() as db:
+        stages.require(db,'quote')
+        current=editable(db,key)
+        old=json.loads(row['result'])
+        old.setdefault('verified_photo_urls',None)
+        # The canonical bibliographic description may lose a bounded delivery
+        # clause, but revalidation cannot replace edition/condition/other content.
+        old_description=offers.clean_description(old.get('description',''))
+        mutable={'price','cost','shipping','stock','delivery_from','delivery_to','delivery_unit','description'}
+        if (current['found'] is not None or current['result']!=row['result']
+                or book.description!=old_description
+                or any(v!=old.get(k) for k,v in book.model_dump(mode='json').items() if k not in mutable)
+                or json.loads(row['details']).get('variant',body.observation.variant)!=body.observation.variant):
+            raise HTTPException(409,'Cambió el ejemplar. Descarta la oferta y registra otra')
+        # If acquisition cost/freight changed, the observation must explicitly
+        # carry those values too, not merely a seller-imposed final price.
+        from decimal import Decimal
+        if any(Decimal(str(old[k]))!=getattr(book,k) and getattr(body.observation,k) is None
+               for k in ('cost','shipping')):
+            raise HTTPException(422,'Adjunta costos de libro y envio del proveedor comprobado')
+        bid=row['book_id']
+        if db.execute("""SELECT 1 FROM customer_requests WHERE book_id=? AND id!=?
+                AND state IN ('published','notified','pending_publication')""",(bid,key)).fetchone():
+            raise HTTPException(409,'Hay otras solicitudes activas con esta ficha')
+        previous=db.execute("SELECT payload FROM publication_outbox WHERE book_id=? AND state='verified'",(bid,)).fetchone()
+        if not previous:
+            raise HTTPException(409,'Espera la verificación anterior')
+        previous_payload=json.loads(previous[0])
+        previous_payload.pop('_previous',None)
+        changed=payload!=previous_payload
+        if changed and not owns_catalog:
+            raise HTTPException(409,'La ficha externa debe actualizarse en su origen')
+        if changed and db.execute("""SELECT 1 FROM customer_requests r WHERE r.book_id=?
+                AND r.id!=? AND (r.state='sent' OR r.proof IS NOT NULL OR
+                EXISTS (SELECT 1 FROM delivery_links WHERE request=r.id))""",(bid,key)).fetchone():
+            raise HTTPException(409,'La ficha ya fue cotizada a otro cliente. Conserva sus condiciones y registra una alternativa')
+        # Unchanged observations re-check the public detail without writing
+        # Firebase or mutating a historical shared catalog record.
+        if changed:
+            payload['_previous']=previous_payload
+        db.execute("""UPDATE publication_outbox SET payload=?,state=?,attempts=0,retry=0,error=''
+                      WHERE book_id=?""",(json.dumps(payload,sort_keys=True),'pending' if changed else 'verify',bid))
+        db.execute("""UPDATE customer_requests SET state='pending_publication',result=?,found=?,public_url=NULL,
+            published=NULL,error='',details=json_set(details,'$.variant',?) WHERE id=?""",
+            (book.model_dump_json(),body.observation.checked,body.observation.variant,key))
+        return get(db,key)
+
+
+@router.get('/queues/ready')
+def queues():
+    """Read-only hints. The delivery endpoints repeat validation under a write lock."""
+    with transaction(read=True) as db:
+        rows=db.execute("""SELECT r.id,r.conversation,r.found,r.error,r.result,p.state AS publication,p.payload AS verified_payload,
+            c.reason,a.request AS active,pc.request AS reserved,t.phase,t.reason AS public_issue
+            FROM delivery_ready r LEFT JOIN publication_outbox p ON p.book_id=r.book_id
+            LEFT JOIN reconciliation c ON c.request=r.id
+            LEFT JOIN delivery_fence a ON a.conversation=r.conversation
+              AND (a.started IS NOT NULL OR a.expires>CAST(strftime('%s','now') AS REAL))
+            LEFT JOIN public_claims pc ON pc.request=r.id
+            LEFT JOIN public_tracking t ON t.request=r.id
+            ORDER BY r.published,r.received,r.id""")
+        result={'delivery':[], 'verification':[], 'reserved':[]}
+        seen=set()
+        now=time.time()
+        for row in rows:
+            if row['active'] or row['reserved']:
+                result['reserved'].append(row['id'])
+            elif (row['reason'] or row['error'] or row['publication']!='verified'
+                  or (row['conversation'].startswith('fb-') and row['phase']!='ready')
+                  or not offers.has_offer_timestamp(row['found'],now)
+                  or offers.result_issue(row['result'],row['verified_payload'])):
+                result['verification'].append(row['id'])
+            elif row['conversation'] not in seen:
+                result['delivery'].append(row['id'])
+                seen.add(row['conversation'])
+        result['verification'].extend(r[0] for r in db.execute("""SELECT id FROM customer_requests
+            WHERE state='pending_publication' ORDER BY found"""))
+        from arepo_reconciliation import entries
+        retry_rows=entries(db)
+        result['technical_retry']=[r['request'] for r in retry_rows if r['status']=='scheduled']
+        result['technical_review']=[r['request'] for r in retry_rows if r['status']=='manual_review']
+        if not stages.settings(db)['quote']:
+            result['manual']=result['verification']+result['delivery']
+            result['verification'],result['delivery']=[],[]
+        return result

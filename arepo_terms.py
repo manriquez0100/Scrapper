@@ -22,7 +22,7 @@ def pending(db,row,group):
     titles=[]
     for other in db.execute("""SELECT id,title FROM customer_requests WHERE conversation=?
         AND origin='messenger' AND customer=? AND json_extract(details,'$.event')=?
-        AND state IN ('received','searching','pending_publication','published','notified')
+        AND state IN ('received','searching','pending_publication')
         ORDER BY received,id""",(row['conversation'],row['customer'],event)):
         title=' '.join((other['title'] or '').split())
         if (other['id'] in current or not title or title in titles or len(title)>180

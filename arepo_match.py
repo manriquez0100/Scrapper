@@ -38,3 +38,10 @@ def followup(text):
         return False
     return bool(re.fullmatch(r'(?:(?:muy|muchas|mil|muchisimas|ok|bien|perfecto|gracias|excelente|entendido|saludos|de acuerdo|por la informacion|por su atencion) *)+',s)
                 or re.search(r'\b(ya pague|hice el pago|comprobante de pago|mi pedido|numero de guia|cuando (?:llega|me llega|envian)|rastrear mi|costo de envio|como pago|ya deposite)\b',s))
+
+
+def requested_edition(requested,binding,*fields):
+    label=' '.join(words(requested))
+    if label in ('tapa dura','tapa blanda','rustica','pasta espanola','libro fisico'):
+        return words(binding)==words(requested)
+    return edition(requested,*fields)

@@ -260,7 +260,7 @@ def flush_public_index():
         logger.exception('Fichas guardadas. El backend reintentará la publicación del índice.')
 
 
-def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str, *, saved_ids=None, queue_index=False) -> int:
+def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str, *, saved_ids=None, queue_index=False, previous_manual=None) -> int:
     """Save all found books supporting price comparison.
     
     Same title from different sources/prices will be stored in the same 
@@ -295,7 +295,16 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str, *,
                              lambda payload: transaction.set(doc_ref, payload, merge=True))
 
     def persist_offer(existing, catalog_book, photo_reviewed, save):
-        if existing and catalog_book.get('source') == 'manual':
+        if previous_manual is not None:
+            if (not existing or existing.get('manualPriceOverride') or catalog_book.get('source')!='manual'
+                    or catalog_document_id(previous_manual)!=catalog_book['id']):
+                raise ManualBookConflict('Ficha modificada o no disponible')
+            previous = prepare_catalog_book_document(previous_manual, search_query)
+            if all(existing.get(k)==v for k,v in _stable(catalog_book).items() if k!='searchTerms'):
+                return existing, False
+            if any(existing.get(k)!=v for k,v in _stable(previous).items() if k!='searchTerms'):
+                raise ManualBookConflict('Se modificó la ficha desde la última comprobación')
+        elif existing and catalog_book.get('source') == 'manual':
             # Repeating a request after a network/index error must never replace
             # a previously created card, its inventory or an edited price.
             if any(existing.get(k) != v for k, v in _stable(catalog_book).items() if k != 'searchTerms'):
@@ -308,7 +317,7 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str, *,
         catalog_book = register_offer(catalog_book, previous_offer)
         catalog_book = register_retail_offer(catalog_book, previous_offer)
         same_offer = existing.get('url') == catalog_book['url'] and existing.get('source') == catalog_book['source']
-        if previous_offer.get('priceManuallySet') or (same_offer and existing.get('priceManuallySet')):
+        if previous_manual is None and (previous_offer.get('priceManuallySet') or (same_offer and existing.get('priceManuallySet'))):
             manual_price = _money_value(previous_offer.get('price') if previous_offer.get('priceManuallySet') else existing.get('price'))
             if manual_price > 0:
                 cost = _money_value(catalog_book.get('totalCostMXN'))
@@ -322,7 +331,8 @@ def persist_catalog_books(books: Iterable[Dict[str, Any]], search_query: str, *,
                     catalog_book[field] = existing[field]
             if not photo_reviewed and existing.get('actualPhotoUrl') in catalog_book['imageUrls']:
                 catalog_book['actualPhotoUrl'] = existing['actualPhotoUrl']
-        images = image_urls([catalog_book['imageUrls'], previous_offer.get('imageUrls', []), previous_offer.get('imageUrl')])
+        images = (catalog_book['imageUrls'] if previous_manual is not None else
+                  image_urls([catalog_book['imageUrls'], previous_offer.get('imageUrls', []), previous_offer.get('imageUrl')]))
         catalog_book = {**catalog_book, 'imageUrls': images, 'imageUrl': images[0] if images else ''}
         entry = {
             **{key: catalog_book[key] for key in OFFER_FIELDS},

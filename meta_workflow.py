@@ -7,6 +7,7 @@ import traceback
 from logging.handlers import RotatingFileHandler
 import os
 import random
+import time
 import re
 from contextlib import asynccontextmanager, closing
 from copy import deepcopy
@@ -25,6 +26,7 @@ from business_insights import lifecycle, write_report
 from customer_lifecycle import normalized, route, subscription
 from arepo_email_trigger import configured as email_configured
 from arepo_outbox import ArepoOutbox
+import arepo_stages as stages
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +149,14 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
     @asynccontextmanager
     async def lifespan(_app):
         settings = load_settings()
-        if settings["enabled"] and (settings["urls"] or settings.get('auto_discover', True)):
+        if monitor_path is None:
+            # Opening the backend never constitutes permission to open a Meta session.
+            import meta_turns
+            meta_turns.initialize(reader)
+            if settings["enabled"]:
+                settings["enabled"]=False
+                save_settings(settings)
+        elif settings["enabled"] and (settings["urls"] or settings.get('auto_discover', True)):
             await prepare_history_cache(settings)
             run_reader(settings["urls"])
             await queue_recent_pending()
@@ -166,6 +175,9 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             reader.stop()
             if reader.thread:
                 await asyncio.to_thread(reader.thread.join, 50)
+            if getattr(reader,'incremental',False) and reader.owner:
+                import meta_turns
+                meta_turns.stop_reader(reader)
             if analysis_task and analysis_task.get_loop() == asyncio.get_running_loop():
                 analysis_task.cancel()
                 await asyncio.gather(analysis_task, return_exceptions=True)
@@ -191,6 +203,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             analysis_task = asyncio.create_task(update())
 
     def enqueue_process(key):
+        if getattr(reader,'incremental',False):
+            return
         if key not in tasks and load_settings()['assistant_enabled']:
             tasks[key] = asyncio.create_task(process(key))
 
@@ -211,9 +225,9 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
         while True:
             try:
                 settings=load_settings()
-                if settings['enabled'] and os.getenv('AREPO_PILOT')=='1':
+                if os.getenv('AREPO_PILOT')=='1':
                     now=asyncio.get_running_loop().time()
-                    if now>=until:
+                    if now>=until and not getattr(reader,'incremental',False):
                         async with lock:
                             data=await load()
                             settings=load_settings()
@@ -249,7 +263,9 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
     async def delivery_loop():
         while True:
             try:
-                if load_settings()['auto_send_enabled']:
+                if monitor_path is None:
+                    await search_followups.run_once()
+                if not getattr(reader,'incremental',False) and load_settings()['auto_send_enabled']:
                     data = await load()
                     for key, profile in data['clients'].items():
                         state = profile.get('meta', {})
@@ -262,6 +278,15 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             await asyncio.sleep(30)
 
     outbox = ArepoOutbox(load_settings, save_settings, load, lock, reader, closed_conversation, event_db)
+    search_followups = None
+    if monitor_path is None:
+        from arepo_followups import PendingFollowups, drafts
+        from arepo_requests import local
+        from fastapi import Depends
+        search_followups = PendingFollowups(reader, load, save, lock, load_settings)
+        router.add_api_route('/pending-search-followups',drafts,methods=['GET'],dependencies=[Depends(local)])
+        outbox.stage_gate = stages.meta_allowed
+        stages.transport = load_settings
 
     async def queue_recent_pending():
         """Recheck recent unsent drafts in Meta before automatic delivery."""
@@ -291,7 +316,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
         reader.wake_event.set()
 
     async def send_ready_automatically(key):
-        if not load_settings()['auto_send_enabled']:
+        if getattr(reader,'incremental',False) or not load_settings()['auto_send_enabled']:
             return
         if not reader.thread or not reader.thread.is_alive() or reader.state.get('status') in ('waiting_login', 'error', 'stopped', 'stopping', 'reconnecting', 'starting'):
             return
@@ -390,6 +415,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
         reader.resume_discovery = bool(checkpoint)
         reader.discovery_checkpoint = checkpoint
         reader.history_checkpoints = settings.get('history_checkpoints', {})
+        reader.profiles=lambda: asyncio.run_coroutine_threadsafe(load(),loop).result(timeout=20)
         reader.start(urls, lambda snapshot: asyncio.run_coroutine_threadsafe(ingest(snapshot), loop).result(timeout=30))
 
     def view():
@@ -435,14 +461,17 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             reader.wake_event.set()
         return view()
 
-    async def activate(urls, mode='resume'):
+    async def activate(urls, mode='resume', authorized=False):
+        if monitor_path is None and not authorized:
+            raise HTTPException(409,'Usa el inicio autorizado del lector incremental en Scrapers y avisos.')
         async with lock:
             settings = load_settings()
             if not settings_path.exists():
                 data = await load()
                 settings["urls"] = [p["meta"]["url"] for p in data["clients"].values()
                                     if p.get("meta", {}).get("url")]
-            await prepare_history_cache(settings)
+            if monitor_path is not None:
+                await prepare_history_cache(settings)
             # Agregar es acumulativo; una URL nueva nunca sustituye las anteriores.
             unique = {}
             try:
@@ -475,7 +504,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
                 if mode == 'restart':
                     reader.discovery_requested.set()
                 run_reader(settings["urls"])
-        await queue_recent_pending()
+        if monitor_path is not None:
+            await queue_recent_pending()
         return view()
 
     def now():
@@ -570,6 +600,7 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
 
     async def ingest(snapshot):
         snapshot = dict(snapshot)
+        incremental = snapshot.pop('incremental',False)
         if 'scanner_checkpoint' in snapshot:
             async with lock:
                 settings = load_settings()
@@ -585,6 +616,11 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
         historical_import = snapshot.pop('historical_import', False)
         live_new_thread = snapshot.pop('live_new_thread', False)
         recent_inbox = snapshot.pop('recent_inbox', False)
+        if not incoming and incremental:
+            import meta_incremental, arepo_requests
+            with arepo_requests.transaction() as db:
+                meta_incremental.record(db,snapshot,time.time(),closed=True)
+            return
         if not incoming and not (discovered_only or historical_import):
             return
         window_backfill = snapshot.pop('window_backfill',False)
@@ -698,7 +734,15 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
                     subscription(profile)['historical_review'] = True
                 profile['historical_consent_checked'] = True
             settings = load_settings()
-            if not historical_import and not discovered_only and incoming and (baseline or live_new_thread or recent_inbox):
+            if incremental:
+                import meta_incremental, arepo_requests
+                with arepo_requests.transaction() as db:
+                    registered=meta_incremental.record(db,snapshot,time.time(),not last_is_user or closed_conversation(profile,state)
+                        or previous.get('status') in ('paid','closed','sending','delivery_unknown','uncertain'))
+                if registered:
+                    state['followup_anchor']=incoming[-1]['id']
+                state['auto_send_eligible']=False
+            elif not historical_import and not discovered_only and incoming and (baseline or live_new_thread or recent_inbox):
                 if validate_url(snapshot['url']) == snapshot['thread_id']:
                     # A freshly discovered message may already have been cached
                     # by an archive scan. Only promote it on a live inbox read.
@@ -735,6 +779,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
                 await save(data)
         if history_changed or discovered_only:
             schedule_analysis()
+        if incremental:
+            return
         if not historical_import and state["status"] == "queued" and key not in tasks:
             enqueue_process(key)
         elif not historical_import and recent_inbox and state['status'] == 'ready':
@@ -788,8 +834,15 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             settings = load_settings()
             settings["enabled"] = False
             save_settings(settings)
+            if getattr(reader,'incremental',False):
+                import meta_turns
+                meta_turns.stop_reader(reader)
             reader.stop()
         return view()
+
+    if monitor_path is None:
+        import meta_turns
+        meta_turns.install(router,reader,activate,stop)
 
     @router.get("/status")
     async def status():
@@ -960,8 +1013,19 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             enqueue_process(key)
         return {"status": "sent", 'kind': kind}
 
+    def owns_delivery(db,thread_id):
+        return db.execute("""SELECT 1 FROM delivery_ready WHERE conversation=?
+            UNION SELECT 1 FROM meta_attempts WHERE conversation=?
+            UNION SELECT 1 FROM delivery_fence WHERE conversation=? AND (started IS NOT NULL OR expires>?)""",
+            (thread_id,thread_id,thread_id,time.time())).fetchone()
+
     @router.post('/send/{thread_id}')
     async def send(thread_id: str, body: SendInput, auto: bool = False):
+        if getattr(reader,'incremental',False):
+            import arepo_requests as deliveries
+            with deliveries.transaction(read=True) as pending:
+                if auto or owns_delivery(pending,thread_id):
+                    raise HTTPException(409,'AREPO coordina esta entrega. Revisa la cola antes de enviar.')
         text = body.response.strip()
         if not text:
             raise HTTPException(422, 'El mensaje está vacío.')
@@ -974,6 +1038,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
             profile = data['clients'][key]
             state = profile['meta']
             if auto and monitor_path is None:
+                if not stages.meta_allowed(profile, load_settings(), body.kind=='results'):
+                    raise HTTPException(409,'Etapa manual o envío bloqueado. Conserva el borrador.')
                 import arepo_requests as deliveries
                 with deliveries.transaction(read=True) as pending:
                     if pending.execute('SELECT 1 FROM delivery_fence WHERE conversation=? AND (started IS NOT NULL OR expires>?)',
@@ -1032,7 +1098,31 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
         diagnostic = {}
         log_attempt(receipt, 'queued', automatic=auto)
         try:
-            result = await asyncio.wrap_future(reader.enqueue_send(url, text, customer_id, name))
+            args = (url, text, customer_id, name)
+            if getattr(reader,'incremental',False):
+                # A manually approved draft can wait several minutes before its turn.
+                # Recheck that a quote did not take ownership while it waited.
+                def still_manual():
+                    import meta_incremental
+                    with deliveries.transaction(read=True) as pending:
+                        return (meta_incremental.active(pending,reader.owner)
+                            and meta_incremental.state(pending)['last_kind']=='command'
+                            and thread_id not in reader.excluded_ids
+                            and not owns_delivery(pending,thread_id))
+                args += (still_manual,)
+            elif auto and monitor_path is None:
+                loop = asyncio.get_running_loop()
+                async def current_permission():
+                    current = (await load())['clients'].get(key,{})
+                    chat = current.get('meta') or {}
+                    if (chat.get('last_customer_message_id')!=customer_id or chat.get('fingerprint')!=body.fingerprint
+                            or chat.get('status')!='sending' or closed_conversation(current,chat)):
+                        return False
+                    return stages.meta_allowed({**current,'meta':{**chat,'status':'ready'}},load_settings(),body.kind=='results')
+                def final_check():
+                    return asyncio.run_coroutine_threadsafe(current_permission(),loop).result(timeout=5)
+                args += (final_check,)
+            result = await asyncio.wrap_future(reader.enqueue_send(*args))
             outcome = 'sent'
         except SendFailure as failure:
             error = str(failure)

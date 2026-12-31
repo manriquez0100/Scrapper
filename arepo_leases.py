@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime
 
 import arepo_requests as requests
+import arepo_search_recovery as recovery
 
 TTL = 120
 MAX_SECONDS = 1800
@@ -15,6 +16,7 @@ catalog = None
 
 
 def migrate(db):
+    recovery.setup(db)
     db.execute("""CREATE TABLE IF NOT EXISTS quote_leases(
         request TEXT PRIMARY KEY, owner TEXT, token TEXT UNIQUE, heartbeat REAL, expires REAL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS source_progress(
@@ -48,13 +50,14 @@ def pulse(db,key,token,now):
         (now,now+TTL,key,token,now,key)).rowcount==1
 
 
-def sweep(db,now):
+def sweep(db,now,profiles=None):
     db.execute("""DELETE FROM quote_leases WHERE expires<=? OR NOT EXISTS(
         SELECT 1 FROM customer_requests WHERE id=quote_leases.request AND state='searching')""",(now,))
     db.execute("""UPDATE local_quotes SET state='obsolete' WHERE state IN ('queued','running')
         AND NOT EXISTS(SELECT 1 FROM customer_requests WHERE id=local_quotes.request AND state IN ('received','searching'))""")
     db.execute("""UPDATE local_quotes SET state='queued' WHERE state='running'
         AND request NOT IN(SELECT request FROM quote_leases)""")
+    recovery.recover(db,now,profiles)
     rows=db.execute("""SELECT r.* FROM customer_requests r
         WHERE r.state IN ('received','searching') AND r.result IS NULL AND r.book_id IS NULL
         AND r.public_url IS NULL AND r.proof IS NULL AND r.received<=?
@@ -64,7 +67,10 @@ def sweep(db,now):
         AND NOT EXISTS(SELECT 1 FROM local_quotes WHERE request=r.id)
         AND (trim(r.title)!='' OR NOT EXISTS(SELECT 1 FROM quote_notices WHERE request=r.id))
         ORDER BY r.received LIMIT 100""",(now-TTL,)).fetchall()
+    flags=requests.stages.settings(db)
     for row in rows:
+        if not flags['quote'] or (row['state']=='received' and not flags['intake']):
+            continue
         data=criteria(row)
         if not data:
             # Keep the original intake editable. Never send the raw chat to a scraper.
@@ -81,8 +87,16 @@ def reserve(db,owner,now):
     from arepo_match import words, isbn
     db.create_function("title_key",1,lambda value:" ".join(words(value)),deterministic=True)
     db.create_function("isbn_key",1,isbn,deterministic=True)
-    job=db.execute("""SELECT q.* FROM local_quotes q JOIN customer_requests r ON r.id=q.request
-        WHERE r.state IN ('received','searching') AND q.state='queued' AND q.created<=?
+    flags=requests.stages.settings(db)
+    if not flags['quote']:
+        return
+    job=db.execute("""SELECT q.*,coalesce(s.attempts,0) AS recovery_attempt,r.attempts AS previous_attempts FROM local_quotes q
+        JOIN customer_requests r ON r.id=q.request LEFT JOIN search_recovery s ON s.request=q.request
+        WHERE r.state IN ('received','searching') AND (r.state!='received' OR ?) AND q.state='queued' AND q.created<=?
+        AND (s.action IS NULL OR (s.action='retry' AND q.created>=?))
+        AND r.result IS NULL AND r.book_id IS NULL AND r.proof IS NULL AND r.public_url IS NULL
+        AND NOT EXISTS(SELECT 1 FROM delivery_links WHERE request=r.id)
+        AND NOT EXISTS(SELECT 1 FROM photo_receipts WHERE request=r.id)
         AND NOT EXISTS(SELECT 1 FROM quote_leases WHERE request=q.request)
         AND NOT EXISTS(SELECT 1 FROM local_quotes x WHERE x.state='running' AND
             (x.criteria=q.criteria OR
@@ -90,10 +104,15 @@ def reserve(db,owner,now):
              OR (isbn_key(json_extract(q.criteria,'$.isbn'))!='' AND
                  isbn_key(json_extract(q.criteria,'$.isbn'))=isbn_key(json_extract(x.criteria,'$.isbn')))))
         AND (SELECT count(*) FROM local_quotes WHERE state='running')<3
-        ORDER BY q.created,q.request LIMIT 1""",(now,)).fetchone()
+        ORDER BY q.created,q.request LIMIT 1""",(flags["intake"],now,now-recovery.QUEUE_FRESHNESS)).fetchone()
     if not job:
         return
     key=job['request']
+    if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='flow_outcome'").fetchone()
+            and db.execute("SELECT 1 FROM flow_outcome WHERE request=?",(key,)).fetchone()):
+        db.execute("UPDATE local_quotes SET state='obsolete' WHERE request=?",(key,))
+        db.execute('DELETE FROM search_recovery WHERE request=?',(key,))
+        return
     token=grant(db,key,owner,now)
     db.execute("UPDATE local_quotes SET state='running' WHERE request=?",(key,))
     db.execute("""UPDATE customer_requests SET state='searching',started=coalesce(started,?),attempts=attempts+1
@@ -114,6 +133,9 @@ class Progress:
                 'SELECT * FROM source_progress WHERE request=?',(self.key,))}
         self.busy=set()
         self.partial=set()
+        self.recovering=bool(job.get('recovery_attempt'))
+        if self.recovering:
+            recovery.prepare_sources(self.previous,job['created'])
         if catalog is not None:
             from scraper_checkpoint import read_checkpoint
             data=json.loads(job['criteria'])
@@ -143,6 +165,8 @@ class Progress:
             now=time.time()
             if not pulse(db,self.key,self.token,now):
                 raise LostLease()
+            if self.recovering:
+                recovery.preserve(db,self.key,provider)
             db.execute("INSERT OR REPLACE INTO source_progress VALUES(?,?,?,?,?,?)",
                        (self.key,provider,state,json.dumps(books,default=str),str(error)[:300],now))
 
@@ -150,6 +174,7 @@ def finish(db,job,result,now):
     key=job['request']
     if not pulse(db,key,job['token'],now):
         return False
+    recovery.setup(db)
     sources=result.get('sources',{})
     if not result.get('books') and 'worker' in sources:
         # A worker crash may follow a durable on_result callback.
@@ -165,21 +190,32 @@ def finish(db,job,result,now):
         state='technical_error'
     else:
         state='no_match'
-    if not result.get('books') and result.get('busy'):
+    if not result.get('books') and result.get('busy') and job.get('previous_attempts',0)<3:
         db.execute("UPDATE local_quotes SET state='queued',created=? WHERE request=?",(now+30,key))
     else:
+        if state=='no_match' and result.get('busy'):
+            state='technical_error'
         targets=db.execute("""SELECT q.request FROM local_quotes q JOIN customer_requests r ON q.request=r.id
             WHERE q.criteria=? AND (q.request=? OR (q.state='queued' AND NOT EXISTS(
               SELECT 1 FROM quote_leases WHERE request=q.request)))
-            AND r.state IN ('received','searching')""",(job['criteria'],key)).fetchall()
+            AND r.state IN ('received','searching')
+            AND NOT EXISTS (SELECT 1 FROM search_recovery WHERE request=q.request AND action='review')
+            AND r.result IS NULL AND r.public_url IS NULL AND r.book_id IS NULL AND r.proof IS NULL
+            AND NOT EXISTS(SELECT 1 FROM delivery_links WHERE request=q.request)
+            AND NOT EXISTS(SELECT 1 FROM photo_receipts WHERE request=q.request)""",(job['criteria'],key)).fetchall()
         for (target,) in targets:
+            verify=db.execute("SELECT action FROM search_recovery WHERE request=?",(target,)).fetchone()
             db.execute("UPDATE local_quotes SET state=?,result=?,checked=? WHERE request=?",
                        (state,json.dumps(result,default=str),now,target))
             db.execute("UPDATE customer_requests SET state='searching',started=coalesce(started,?) WHERE id=?",(now,target))
             if target!=key:
                 db.execute("""INSERT OR REPLACE INTO source_progress
                     SELECT ?,provider,state,books,error,updated FROM source_progress WHERE request=?""",(target,key))
+            if state=='candidate' and verify and verify['action']=='retry':
+                # New information, previously only a partial/no-match notice was sent.
+                db.execute("UPDATE quote_notices SET state='pending',created=?,retry=0 WHERE request=? AND state='sent'",(now,target))
             db.execute("INSERT OR IGNORE INTO quote_notices(request,state,created) VALUES(?,'pending',?)",(target,now))
+            recovery.schedule(db,target,state,now)
     db.execute("DELETE FROM quote_leases WHERE token=?",(job['token'],))
     return True
 
@@ -195,7 +231,8 @@ async def execute(job):
     if progress.partial:
         for provider in progress.partial:
             result['sources'].setdefault(provider,{'partial':True,'count':0})['partial']=True
-    if progress.busy.intersection(getattr(router,'sources',{})) - set(progress.previous):
+    completed={p for p,x in progress.previous.items() if x['state'] in ('results','empty','partial')}
+    if any(router.source_enabled(p) for p in progress.busy.intersection(getattr(router,'sources',{}))-completed):
         result['busy']=True
     return result
 
@@ -226,12 +263,24 @@ async def worker(stop):
         job=None
         try:
             if requests.local_router and os.getenv('AREPO_PILOT')=='1':
+                profiles=None
+                if time.time()>=due and requests.load_profiles:
+                    with requests.transaction() as db:
+                        need_profiles=requests.stages.settings(db)['quote'] and recovery.needs_profiles(db,time.time())
+                    if need_profiles:
+                        try:
+                            profiles=await requests.load_profiles()
+                        except Exception:
+                            logging.exception('No se pudo validar el contexto para reactivar las búsquedas')
+                if os.getenv('AREPO_PILOT')!='1':
+                    continue
                 with requests.transaction() as db:
                     now=time.time()
                     if now>=due:
-                        sweep(db,now)
+                        sweep(db,now,profiles)
                         due=now+15
-                    job=reserve(db,owner,now)
+                    if requests.stages.settings(db)['quote']:
+                        job=reserve(db,owner,now)
                 if job:
                     try:
                         result=await monitor(job)
@@ -255,17 +304,23 @@ def notify():
     from arepo_email_trigger import send_trigger,configured,DeliveryUncertain
     if not configured(): return
     with requests.transaction() as db:
-        rows=db.execute("""SELECT r.id AS request,coalesce(q.state,'identify') AS status
+        recovery.setup(db)
+        rows=db.execute("""SELECT r.id AS request,coalesce(q.state,'identify') AS status,n.created
              FROM quote_notices n JOIN customer_requests r ON r.id=n.request
              LEFT JOIN local_quotes q ON q.request=r.id
              WHERE n.state='pending' AND n.created<=strftime('%s','now')-30 AND n.retry<=? AND r.state IN ('received','searching')
              AND (q.request IS NULL OR q.state NOT IN ('queued','running','obsolete'))
+             AND NOT EXISTS(SELECT 1 FROM search_recovery s WHERE s.request=r.id AND s.action='review')
              ORDER BY q.state='candidate' DESC,n.created LIMIT 10""",(time.time(),)).fetchall()
+        flags=requests.stages.settings(db)
+        rows=[r for r in rows if flags['intake' if r['status']=='identify' else 'quote']]
         if not rows: return
         keys=[(r['request'],) for r in rows]
         db.executemany("UPDATE quote_notices SET state='uncertain' WHERE request=?",keys)
     try:
-        ok=send_trigger(dict(id='local:'+','.join(k for k, in keys),quotes=[dict(r) for r in rows]))
+        event='local:'+','.join(f"{r['request']}:{r['created']}" for r in rows)
+        ok=all(requests.stages.enabled('intake' if r['status']=='identify' else 'quote') for r in rows) and send_trigger(
+            dict(id=event,quotes=[dict(request=r['request'], status=r['status']) for r in rows]))
     except DeliveryUncertain:
         return
     except Exception:

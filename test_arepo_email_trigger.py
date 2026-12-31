@@ -17,6 +17,25 @@ class EmailTriggerTests(unittest.TestCase):
         with patch.dict(os.environ, {'AREPO_EMAIL_ENABLED':'false'}, clear=True):
             self.assertFalse(configured())
 
+    def test_incremental_dotmail_retains_each_search_and_excludes_delivery_commands(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        values={'AREPO_PILOT':'1','AREPO_EMAIL_ENABLED':'true','AREPO_EMAIL_TO':'arepo@example.test',
+                'AREPO_EMAIL_FROM':'store@example.test','AREPO_SMTP_HOST':'smtp.example.test',
+                'AREPO_SMTP_USER':'store@example.test','AREPO_SMTP_PASSWORD':'private-test-password'}
+        transport=MagicMock()
+        with patch.dict(os.environ,values,clear=True), patch('arepo_email_trigger.smtplib.SMTP',return_value=transport), \
+                patch('arepo_email_trigger.instructions',return_value='Plan local'), \
+                patch('arepo_evidence.reader',SimpleNamespace(incremental=True)):
+            for kind in ('quotes','recovery'):
+                self.assertTrue(send_trigger(dict(id='test-'+kind,**{kind:[
+                    dict(request='libro-1',status='candidate'),dict(request='libro-2',status='partial')]})))
+                body=transport.send_message.call_args.args[0].get_content()
+                for word in ('libro-1','libro-2','No abras Meta','local_quote','Plan local'):
+                    self.assertIn(word,body)
+                for word in ('/public-reply','/delivery-start','https://business.facebook.com'):
+                    self.assertNotIn(word,body)
+
     def test_sends_context_without_credentials_in_message(self):
         values = {'AREPO_EMAIL_ENABLED':'true','AREPO_EMAIL_TO':'arepo@example.test',
                   'AREPO_EMAIL_FROM':'store@example.test','AREPO_SMTP_HOST':'smtp.example.test',

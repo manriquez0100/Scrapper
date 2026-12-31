@@ -763,7 +763,7 @@ class MetaInboxReader:
         self.wake_event.set()
         return future
 
-    def enqueue_send(self, url, text, expected_customer_id, expected_name):
+    def enqueue_send(self, url, text, expected_customer_id, expected_name, permit=None, guard=None):
         validate_url(url)
         if not self.thread or not self.thread.is_alive() or self.stop_event.is_set():
             raise SendFailure('Reanuda el seguimiento antes de enviar desde la terminal.')
@@ -772,11 +772,11 @@ class MetaInboxReader:
         if self.state['status'] == 'waiting_login':
             raise SendFailure('Completa el inicio de sesión en Edge antes de enviar.')
         future = Future()
-        self.commands.put((future, url, text, expected_customer_id, expected_name))
+        self.commands.put((future, url, text, expected_customer_id, expected_name, permit, guard))
         self.wake_event.set()
         return future
 
-    def send_approved_text(self, driver, url, text, expected_customer_id, expected_name):
+    def send_approved_text(self, driver, url, text, expected_customer_id, expected_name, permit=None, guard=None):
         try:
             original = driver.current_window_handle
             driver.switch_to.new_window('tab')
@@ -785,7 +785,7 @@ class MetaInboxReader:
         try:
             self.send_stage = 'open_chat'
             try:
-                return self._send_text_in_tab(driver, url, text, expected_customer_id, expected_name)
+                return self._send_text_in_tab(driver, url, text, expected_customer_id, expected_name, permit, guard)
             except SendFailure as failure:
                 failure.stage = self.send_stage
                 raise
@@ -799,7 +799,7 @@ class MetaInboxReader:
             except Exception:
                 pass
 
-    def _send_text_in_tab(self, driver, url, text, expected_customer_id, expected_name):
+    def _send_text_in_tab(self, driver, url, text, expected_customer_id, expected_name, permit=None, guard=None):
         """Solo ejecuta un envío solicitado explícitamente por el operador."""
         if not text.strip() or any('\ue000' <= character <= '\ue05d' for character in text):
             raise SendFailure('El texto está vacío o contiene teclas de control no permitidas.')
@@ -814,6 +814,8 @@ class MetaInboxReader:
             match = outgoing_after(current['messages'], expected_customer_id, text)
             if match:
                 return {'status': 'sent', 'message_id': match['id'], 'already_present': True}
+            if guard is not None and not guard(current):
+                raise SendFailure('El contexto del seguimiento cambió; no se pulsó Enviar.')
         existing = check_conversation(snapshot)
         if existing:
             return existing
@@ -847,6 +849,16 @@ class MetaInboxReader:
             raise SendFailure('La conversación cambió durante la preparación. No se envió el mensaje.')
         if self.stop_event.is_set():
             raise SendFailure('Se pausó el lector. El texto quedó como borrador en Meta y no se envió.')
+        if getattr(self,'incremental',False):
+            from meta_turns import guard as verify_access
+            verify_access(driver)
+        if permit is not None:
+            try:
+                allowed = permit()
+            except Exception:
+                allowed = False
+            if not allowed:
+                raise SendFailure('Permiso cambiado. Queda como borrador sin enviar.',stage='recheck_chat')
         try:
             self.send_stage = 'press_enter'
             composer.send_keys(Keys.ENTER)
@@ -949,7 +961,7 @@ class MetaInboxReader:
             self.state['status'] = status
             self.history_monitor = monitor
 
-    def process_commands(self, driver):
+    def process_commands(self, driver,one=False):
         self.check_history_monitor(driver)
         while not self.stop_event.is_set():
             try:
@@ -973,8 +985,17 @@ class MetaInboxReader:
                             future.set_result(self.send_approved_text(driver, *arguments))
                     except Exception as error:
                         future.set_exception(error)
+                        if getattr(self,'incremental',False):
+                            from meta_turns import Restricted,restriction
+                            cause=error
+                            while cause is not None:
+                                if isinstance(cause,Restricted) or restriction(str(cause)):
+                                    raise Restricted('Acceso denegado por Meta') from error
+                                cause=cause.__cause__
             finally:
                 self.commands.task_done()
+            if one:
+                return
 
     def start(self, urls, callback):
         if self.thread and self.thread.is_alive():
@@ -1001,6 +1022,9 @@ class MetaInboxReader:
         self.state["status"] = "reading"
         deadline = time.monotonic() + 60
         while not self.stop_event.is_set():
+            if getattr(self,'incremental',False):
+                from meta_turns import guard
+                guard(driver)
             if driver.find_elements("css selector", REGION):
                 break
             needs_login = any(part in urlsplit(driver.current_url).path for part in ("login", "checkpoint", "two_step_verification"))
@@ -1043,6 +1067,8 @@ class MetaInboxReader:
         profile_lock = None
         try:
             options = webdriver.EdgeOptions()
+            if getattr(self,'incremental',False):
+                options.set_capability('ms:loggingPrefs',{'performance':'ALL'})
             folder = Path(os.getenv("META_BROWSER_PROFILE_DIR", Path(__file__).resolve().parents[1] / ".browser-profiles" / "meta"))
             folder.mkdir(parents=True, exist_ok=True)
             if os.name == 'nt':
@@ -1063,6 +1089,9 @@ class MetaInboxReader:
             driver.set_page_load_timeout(45)
             self.state.update(error='',status='connected')
             self.state.pop('session_lost',None)
+            if getattr(self,'incremental',False):
+                from meta_turns import session
+                return session(self,driver,callback)
             failed_cycles=0
             while not self.stop_event.is_set():
                 self.wake_event.clear()
@@ -1173,6 +1202,10 @@ class MetaInboxReader:
                                   watch_interval_seconds=self.poll_seconds)
                 self.wake_event.wait(delay)
         except Exception as error:
+            if getattr(self,'incremental',False):
+                from meta_turns import failed
+                failed(self,error)
+                return
             message = "Se cerró la ventana de Edge del lector. Pulsa Reanudar seguimiento para abrirla de nuevo." if isinstance(error, (InvalidSessionIdException, NoSuchWindowException)) else str(error)
             self.state.update(status="error", error=message,
                               session_lost=isinstance(error, (WebDriverException,ConnectionError))
@@ -1190,5 +1223,5 @@ class MetaInboxReader:
                     pass
             if profile_lock:
                 profile_lock.close()
-            if self.state["status"] != "error":
+            if self.state["status"] not in ("error","restricted"):
                 self.state["status"] = "stopped"

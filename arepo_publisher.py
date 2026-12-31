@@ -1,6 +1,7 @@
 """Publication and mail processing for the backend pilot."""
 import json
 import logging
+import arepo_stages as stages
 import re
 import time
 from arepo_requests import transaction
@@ -14,7 +15,10 @@ def publish(book, bid):
     ids = []
     payload = {**book, 'url': f'{STORE}/libro/{bid}/', 'seller_name': 'Los libros de la buena memoria'}
     # Provider is private. ID must be generated with the same public seller identity.
-    if not persist_catalog_books([payload],book['title'],saved_ids=ids,queue_index=True) or ids != [bid]:
+    previous=payload.pop('_previous',None)
+    if previous:
+        previous={**previous,'url':payload['url'],'seller_name':payload['seller_name']}
+    if not persist_catalog_books([payload],book['title'],saved_ids=ids,queue_index=True,previous_manual=previous) or ids != [bid]:
         raise ValueError('Identidad de publicación inesperada')
 
 
@@ -29,14 +33,47 @@ def verify(url, book):
         driver.get(url)
         from arepo_requests import normalized
         import arepo_match as match
-        price=WebDriverWait(driver,20).until(lambda d:d.find_element(By.CSS_SELECTOR,'.purchase-card .book-price strong').text)
-        title=driver.find_element(By.CSS_SELECTOR,'.detail-copy h1').text
-        author=driver.find_element(By.CSS_SELECTOR,'.detail-copy h2 a').text.removesuffix('↗')
-        fields=driver.find_element(By.CSS_SELECTOR,'.detail-copy dl').text
-        return (driver.current_url.rstrip('/')==url.rstrip('/') and match.words(title)==match.words(book['title'])
-                and match.authors(author,book['author'])
-                and match.edition(book['edition'],fields)
-                and re.fullmatch(r'\s*\$\s*'+str(book['price'])+r'(?:\.00)?(?:\s*MXN)?\s*',price.replace(',','')) is not None)
+        from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+
+        def matches(driver):
+            # Price may be rendered by the preview before the live catalog arrives.
+            card=driver.find_element(By.CSS_SELECTOR,'.detail-copy[data-ready="true"]')
+            price=driver.find_element(By.CSS_SELECTOR,'.purchase-card .book-price strong').text
+            title=driver.find_element(By.CSS_SELECTOR,'.detail-copy h1').text
+            author=driver.find_element(By.CSS_SELECTOR,'.detail-copy h2 a').text.removesuffix('↗')
+            fields={node.find_element(By.TAG_NAME,'dt').text.strip().casefold():node.find_element(By.TAG_NAME,'dd').text
+                    for node in card.find_elements(By.CSS_SELECTOR,'dl div')}
+            if any(value and normalized(fields.get(label.casefold(),''))!=normalized(value) for label,value in
+                   [('Formato',book['format']),('Condición',book['condition']),('ISBN',book['isbn']),('Edición',book['edition'])]):
+                return False
+            if 'description' in book:
+                from arepo_offers import description_consistent
+                description=card.find_element(By.CSS_SELECTOR,'.description').text
+                previous=book.get('_previous') or {}
+                if previous and previous.get('description')!=book['description']:
+                    expected=book['description'] or 'Descripcion no disponible.'
+                    if normalized(description)!=normalized(expected):
+                        return False
+                # Actual public content, not just the requested payload.
+                from arepo_offers import _CLAUSE, _UNCERTAIN
+                if _CLAUSE.search(description) or _UNCERTAIN.search(description):
+                    match_period=re.fullmatch(r'(\d+)(?: a (\d+))? (.+)',book['delivery_estimate'])
+                    if not match_period:
+                        return False
+                    lo,hi,unit=match_period.groups()
+                    if not description_consistent(description,dict(delivery_from=int(lo),delivery_to=int(hi or lo),delivery_unit=unit)):
+                        return False
+            return (driver.current_url.rstrip('/')==url.rstrip('/') and match.words(title)==match.words(book['title'])
+                    and match.authors(author,book['author'])
+                    and card.get_attribute('data-delivery')==book['delivery_estimate']
+                    and card.get_attribute('data-stock')==str(book['stock'])
+                    and json.loads(card.get_attribute('data-images') or 'null')==book['image_urls']
+                    and re.fullmatch(r'\s*\$\s*'+str(book['price'])+r'(?:\.00)?(?:\s*MXN)?\s*',price.replace(',','')) is not None)
+
+        try:
+            return WebDriverWait(driver,20,ignored_exceptions=(StaleElementReferenceException,)).until(matches)
+        except TimeoutException:
+            return False
 
 
 def record_sent(db):
@@ -54,6 +91,8 @@ def remind_pending():
     if not (flags.get('enabled') and flags.get('auto_send_enabled')):
         return
     now=time.time()
+    if not stages.enabled('quote'):
+        return
     with transaction() as db:
         db.execute("""CREATE TABLE IF NOT EXISTS delivery_reminders(
             request TEXT PRIMARY KEY, reserved REAL, status TEXT)""")
@@ -82,7 +121,7 @@ def remind_pending():
         batch=[dict(request=r['id'],channel='facebook' if r['conversation'].startswith('fb-') else 'messenger') for r in pending]
         db.executemany("INSERT INTO delivery_reminders VALUES(?,?,'uncertain') ON CONFLICT(request) DO UPDATE SET status='uncertain',reserved=excluded.reserved",[(r['id'],now) for r in pending])
     try:
-        ok=send_trigger(dict(id=f'delivery-review-v3:{int(now//3600)}:'+','.join(r['id'] for r in pending),delivery_batch=batch))
+        ok=stages.enabled('quote') and send_trigger(dict(id=f'delivery-review-v3:{int(now//3600)}:'+','.join(r['id'] for r in pending),delivery_batch=batch))
     except DeliveryUncertain:
         return
     except Exception:
@@ -96,11 +135,12 @@ def remind_pending():
 def tick(lane=None):
     now = time.time()
     with transaction() as db:
-        if lane!='delivery':
+        quote_on=stages.settings(db)['quote']
+        if quote_on and lane!='delivery':
             db.execute("""UPDATE publication_outbox SET state='verify',retry=0
             WHERE state='verified' AND EXISTS (SELECT 1 FROM customer_requests r
             WHERE r.book_id=publication_outbox.book_id AND r.state='pending_publication')""")
-        row = None if lane=='delivery' else db.execute("""SELECT p.*,max(r.found) checked FROM publication_outbox p
+        row = None if not quote_on or lane=='delivery' else db.execute("""SELECT p.*,max(r.found) checked FROM publication_outbox p
             JOIN customer_requests r ON p.book_id=r.book_id WHERE r.state='pending_publication' AND p.state IN ('pending','verify')
             AND p.retry<=? GROUP BY p.book_id ORDER BY p.retry LIMIT 1""",(now,)).fetchone()
         if row:
@@ -109,8 +149,12 @@ def tick(lane=None):
         elif lane=='publication':
             return
         else:
-            mail = db.execute("""SELECT id,book_id,public_url,conversation,result FROM delivery_ready
-                WHERE state='published' AND error='' ORDER BY published,received LIMIT 1""").fetchone()
+            local_delivery=db.execute("SELECT 1 FROM sqlite_master WHERE name='delivery_tasks'").fetchone()
+            mail = None if not quote_on or local_delivery else db.execute("""SELECT id,book_id,public_url,conversation,result FROM delivery_ready
+                WHERE state='published' AND error='' AND found>0 AND found<=?
+                AND NOT EXISTS(SELECT 1 FROM delivery_fence a WHERE a.conversation=delivery_ready.conversation)
+                AND NOT EXISTS(SELECT 1 FROM reconciliation WHERE request=delivery_ready.id)
+                ORDER BY published,received LIMIT 1""",(now,)).fetchone()
             if mail:
                 db.execute("UPDATE customer_requests SET error='Verificar entrega de correo' WHERE id=?",(mail['id'],))
     if not row and not mail:
@@ -121,7 +165,7 @@ def tick(lane=None):
         from arepo_email_trigger import configured
         if configured() and (notice:=deep_notice()):
             try:
-                ok = send_trigger(dict(id='search:'+notice['id'],deep=notice))
+                ok = stages.enabled('intake') and send_trigger(dict(id='search:'+notice['id'],deep=notice))
             except DeliveryUncertain:
                 return
             except Exception as exc:
@@ -139,7 +183,7 @@ def tick(lane=None):
                     book={k:result[k] for k in ('title','author','edition','condition','price','delivery_from',
                                                'delivery_to','delivery_unit','image_urls','actual_photo')})
         try:
-            ok = send_trigger(dict(id='published:'+mail['id'],publication=data))
+            ok = stages.enabled('quote') and send_trigger(dict(id='published:'+mail['id'],publication=data))
         except DeliveryUncertain:
             return
         except Exception:
@@ -156,13 +200,21 @@ def tick(lane=None):
         if row['state']=='pending' and now-row['checked']>3600:
             raise ValueError('Revalidar precio y stock')
         if row['state']=='pending':
+            stages.require_enabled('quote')
             publish(book,bid)
             with transaction() as db:
-                db.execute("UPDATE publication_outbox SET state='verify',writes=writes+1 WHERE book_id=?",(bid,))
+                if not db.execute("UPDATE publication_outbox SET state='verify',writes=writes+1 WHERE book_id=? AND payload=? AND state='pending'",
+                                  (bid,row['payload'])).rowcount:
+                    return
         if not verify(url,book):
             raise RuntimeError('Ficha aún no verificable')
         with transaction() as db:
-            db.execute("UPDATE publication_outbox SET state='verified',error='' WHERE book_id=?",(bid,))
+            if not db.execute("SELECT 1 FROM publication_outbox WHERE book_id=? AND payload=? AND state='verify'",
+                              (bid,row['payload'])).fetchone():
+                return
+            book.pop('_previous',None)
+            db.execute("UPDATE publication_outbox SET state='verified',error='',payload=? WHERE book_id=?",
+                       (json.dumps(book,sort_keys=True),bid))
             db.execute("""UPDATE customer_requests SET state='published',published=?,public_url=?
                 WHERE book_id=? AND state='pending_publication'""",(time.time(),url,bid))
     except Exception as exc:

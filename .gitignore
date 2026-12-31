@@ -102,3 +102,4 @@ logs/scraper_jobs/catalog_jobs.sqlite3*
 logs/customer_requests.sqlite3*
 
 /logs/before-evidence-*.sqlite3*
+/logs/before-incremental-*.sqlite3*

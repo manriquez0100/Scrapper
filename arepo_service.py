@@ -26,6 +26,40 @@ class Switch(BaseModel):
     enabled: StrictBool
 
 
+from arepo_dispatch import ExceptionApproval
+
+
+@router.get('/operations')
+def operations():
+    import arepo_operations, arepo_dispatch, meta_incremental
+    with transaction(read=True) as db:
+        result=arepo_operations.overview(db)
+        state=meta_incremental.state(db)
+        result['dispatch']=dict(enabled=bool(state['dispatch'] and meta_incremental.active(db,state['owner'])),
+                                active=arepo_dispatch.enabled(db))
+        return result
+
+
+@router.post('/dispatch')
+def dispatch(body:Switch):
+    import arepo_dispatch, meta_incremental
+    with transaction() as db:
+        state=meta_incremental.state(db)
+        if body.enabled and state['turn'] and state['last_kind']=='check':
+            raise HTTPException(409,'Prueba de solo lectura. No se admiten entregas.')
+        if body.enabled and not meta_incremental.active(db,state['owner']):
+            raise HTTPException(409,'Primero autoriza el lector en Scrapers y avisos.')
+        db.execute('UPDATE meta_reader SET dispatch=? WHERE page_id=?',(int(body.enabled),arepo_dispatch.PAGE_ID))
+        return dict(enabled=body.enabled,active=arepo_dispatch.enabled(db))
+
+
+@router.post('/exception/{key}')
+def exception(key:str,body:ExceptionApproval):
+    import arepo_dispatch
+    with transaction() as db:
+        return arepo_dispatch.approve(db,key,body)
+
+
 @router.get('')
 def status():
     with transaction() as db:
@@ -98,9 +132,9 @@ async def run(stop):
                     now=asyncio.get_running_loop().time()
                     if now>=next_check:
                         next_check=now+60
-                        await asyncio.to_thread(arepo_publisher.remind_pending)
-                        import arepo_flow
-                        await asyncio.to_thread(arepo_flow.followup)
+                        import arepo_evidence
+                        if not getattr(arepo_evidence.reader,'incremental',False):
+                            await asyncio.to_thread(arepo_publisher.remind_pending)
                 except Exception:
                     logging.exception('Error al notificar cotización')
             try:
@@ -122,7 +156,8 @@ async def run(stop):
                             import arepo_evidence
                             if recovery and not recovery.cancelled() and recovery.exception():
                                 logging.warning('Recuperación de comentarios pendiente: %s',type(recovery.exception()).__name__)
-                            recovery=asyncio.create_task(arepo_evidence.recover_one())
+                            if not getattr(arepo_evidence.reader,'incremental',False):
+                                recovery=asyncio.create_task(arepo_evidence.recover_one())
                         if await asyncio.to_thread(arepo_requests.pending_threads):
                             try:
                                 profiles=await arepo_requests.load_profiles()
