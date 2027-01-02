@@ -283,10 +283,13 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
         from arepo_followups import PendingFollowups, drafts
         from arepo_requests import local
         from fastapi import Depends
-        search_followups = PendingFollowups(reader, load, save, lock, load_settings)
+        import arepo_autonomy, arepo_dot_queue
+        def transport_settings():
+            return arepo_autonomy.transport(reader,load_settings)
+        search_followups = PendingFollowups(reader, load, save, lock, transport_settings)
         router.add_api_route('/pending-search-followups',drafts,methods=['GET'],dependencies=[Depends(local)])
         outbox.stage_gate = stages.meta_allowed
-        stages.transport = load_settings
+        stages.transport = transport_settings
 
     async def queue_recent_pending():
         """Recheck recent unsent drafts in Meta before automatic delivery."""
@@ -433,6 +436,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
 
     @router.put('/automation')
     async def automation(body: AutomationInput):
+        if monitor_path is None and (arepo_dot_queue.enabled() or arepo_dot_queue.opening):
+            raise HTTPException(409,'Detén la sesión de Dot antes de cambiar de piloto.')
         async with lock:
             settings = load_settings()
             if body.assistant_enabled is not None:
@@ -831,6 +836,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
     @router.post("/stop")
     async def stop():
         async with lock:
+            if monitor_path is None and arepo_dot_queue.owner==getattr(reader,'owner',None):
+                arepo_dot_queue.owner=None
             settings = load_settings()
             settings["enabled"] = False
             save_settings(settings)
@@ -842,7 +849,8 @@ def create_meta_workflow(load, save, generate, monitor_path=None, *, event_db=No
 
     if monitor_path is None:
         import meta_turns
-        meta_turns.install(router,reader,activate,stop)
+        start_incremental=meta_turns.install(router,reader,activate,stop)
+        arepo_autonomy.install(router,reader,start_incremental,stop,load_settings)
 
     @router.get("/status")
     async def status():

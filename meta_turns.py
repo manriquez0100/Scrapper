@@ -1,11 +1,14 @@
 """One authorized Meta session. All reads and sends consume the same turn budget."""
 import asyncio
+from collections import Counter
 import json
+import logging
 import re
 import time
 import uuid
 from urllib.parse import parse_qs, urlsplit
 from fastapi import APIRouter, Depends, HTTPException
+from selenium.common.exceptions import JavascriptException, StaleElementReferenceException
 from selenium.webdriver.support.ui import WebDriverWait
 import meta_incremental as queue
 import arepo_requests as jobs
@@ -56,12 +59,20 @@ def initialize(reader):
         meta_intake.setup(db)
         arepo_search_recovery.setup(db)
         dispatch.setup(db)
+        import arepo_dot_queue
+        arepo_dot_queue.setup(db)
+        import arepo_safety
+        if jobs.DB.parent==arepo_safety.ROOT/'logs':
+            arepo_safety.import_holds(db,arepo_safety.legacy_holds())
         s=queue.state(db)
         if not s['restriction_active'] and s['lease']<=time.time() and s['status'] in ('reading','waiting'):
             queue.halt(db,'stopped','El servicio se reinició. Autoriza el inicio para continuar.')
 
 
 def stop_reader(reader):
+    import arepo_dot_queue as dot
+    if dot.owner==getattr(reader,'owner',None):
+        dot.owner=None
     with jobs.transaction() as db:
         state=queue.state(db)
         if not state['owner'] or state['lease']<=time.time():
@@ -140,7 +151,7 @@ def install(parent,reader,activate,stop):
     async def start(body:queue.Consent):
         require_consent(body)
         with jobs.transaction() as db:
-            owner=queue.acquire(db,time.time())
+            owner=queue.acquire(db,time.time(),pilot_until=getattr(body,'stop_at',None))
         reader.owner=owner
         reader.check_once=None
         try:
@@ -184,6 +195,7 @@ def install(parent,reader,activate,stop):
             db.execute("UPDATE customer_requests SET state='review',error='Captura manual, comprobar contacto' WHERE id=?",(r['id'],))
             return dict(id=r['id'],state='review')
     parent.include_router(api)
+    return start
 
 
 def metadata(driver):
@@ -193,6 +205,7 @@ def metadata(driver):
         if(r.querySelectorAll(arguments[0]).length>1) return null;
         const link=t.closest('a[href*="selected_item_id"]')||r.querySelector('a[href*="selected_item_id"]');
         return {url:link?.href,id:r.dataset.threadId||r.dataset.conversationId,name:t.innerText.trim(),
+          surface:t.getAttribute('data-surface'),
           activity:r.querySelector('time')?.dateTime||r.dataset.timestamp,
           mid:r.dataset.lastMessageId,unread:r.dataset.unreadCount||!!r.querySelector('[aria-label*="no leído" i],[aria-label*="unread" i]'),
           preview:r.querySelector('[data-surface*="snippet"],[data-surface*="preview"]')?.innerText
@@ -200,41 +213,71 @@ def metadata(driver):
               && !/^(?:ahora|now|hace )?\d*\s*(?:min|h|s|d|sem|minutos?|horas?)?\.?$/i.test(s)).join(' ').slice(0,500)}
       }).filter(Boolean)""",THREAD_TITLE)
     out=[]
+    counts=Counter(r.get('name') for r in rows)
     for row in rows:
         if row.get('url'):
             try:
-                tid=validate_url(row['url'])
-            except ValueError:
+                tid=check_target(row['url'])
+            except HTTPException:
                 continue
             if row.get('id') and tid!=row['id']:
                 continue
             row['id']=tid
-        if (row.get('id') or '').isdigit() and row.get('name'):
+        if not row.get('name'):
+            continue
+        if re.fullmatch(r'[1-9]\d{0,29}',row.get('id') or ''):
             out.append(row)
+        elif (not row.get('id') and not row.get('url') and counts[row['name']]==1
+              and '/thread_row' in (row.get('surface') or '')):
+            # A locator only. Never use names, ordinals or surfaces as thread IDs.
+            out.append(dict(row,id='',url=''))
     return out
+
+
+def _locator(row,offset):
+    priority=int(row.get('unread') not in (None,'','0',0,False))
+    return dict(name=row['name'],id='',url='',surface=row['surface'],offset=offset,
+                priority=priority,mid=row.get('mid'),signature=queue._signature(row,bool(priority)))
 
 
 def discover(reader,driver,full):
     guard(driver)
-    if full:
-        reader.list_position(driver,0)
+    offset=0
     rows={}
-    for _ in range(18 if full else 1):
-        guard(driver)
-        for r in metadata(driver):
-            if r['id'] not in reader.excluded_ids:
-                rows[r['id']]=r
-        if not full or reader.stop_event.is_set() or len(rows)>=100:
-            break
-        pos=reader.list_position(driver)
-        if pos['top']+pos['height']>=pos['total']-1:
-            break
-        reader.list_position(driver,pos['top']+int(.8*pos['height']))
-        reader.stop_event.wait(.4)
-    if full:
-        reader.list_position(driver,0)
-    if not rows and full and driver.find_elements('css selector',THREAD_TITLE) and not metadata(driver):
-        raise ValueError('No hay identificadores estables en la bandeja.')
+    pending={}
+    excluded_names={reader.discovered_names.get(cid) for cid in reader.excluded_ids}
+    try:
+        if full:
+            reader.list_position(driver,0)
+        for _ in range(18 if full else 1):
+            guard(driver)
+            for r in metadata(driver):
+                if r['id']:
+                    if r['id'] not in reader.excluded_ids:
+                        rows[r['id']]=r
+                elif r['name'] not in excluded_names:
+                    pending.setdefault(r['name'],_locator(r,offset))
+                if len(rows)+len(pending)>=100:
+                    break
+            if not full or reader.stop_event.is_set() or len(rows)+len(pending)>=100:
+                break
+            pos=reader.list_position(driver)
+            if pos['top']+pos['height']>=pos['total']-1:
+                break
+            offset=reader.list_position(driver,pos['top']+int(.8*pos['height']))['top']
+            reader.stop_event.wait(.4)
+    finally:
+        if full and offset:
+            reader.list_position(driver,0)
+    prior=getattr(reader,'unlinked',{})
+    if not full:
+        # Keep lower rows until the next complete pass. Always check the
+        # visible row again after reserving a turn, even if the list moved.
+        pending={**pending,**{k:v for k,v in prior.items() if k not in pending and v['offset']}}
+    for row in rows.values():
+        pending.pop(row['name'],None)
+    reader.unlinked=dict(list(pending.items())[:max(0,100-len(rows))])
+    reader.lookup_due={k:v for k,v in getattr(reader,'lookup_due',{}).items() if v>time.time()}
     extras=[]
     while not reader.priority_history.empty():
         cid=reader.priority_history.get_nowait()
@@ -251,8 +294,19 @@ def discover(reader,driver,full):
 def task(db,s,reader,now):
     import arepo_dispatch, arepo_followups
     chat=queue.next_chat(db,now)
-    if chat and s['streak']>=2:
-        return 'chat',chat
+    kind='chat'
+    pending=getattr(reader,'unlinked',{})
+    due_by_row=getattr(reader,'lookup_due',{})
+    attempts=getattr(reader,'lookup_attempts',{})
+    # Apply the same priority rule across both sources. Alternate only on ties.
+    preferred=0 if s['streak']>=2 else 1
+    def lookup_order(row):
+        return row['priority']!=preferred,attempts.get((row['name'],row['signature']),0)
+    lookup=min((r for r in pending.values() if due_by_row.get((r['name'],r['signature']),0)<=now),
+               key=lookup_order,default=None)
+    if lookup and (not chat or (lookup['priority']==preferred and chat['priority']!=preferred)
+                   or (lookup['priority']==chat['priority'] and not getattr(reader,'last_lookup',False))):
+        chat,kind=lookup,'lookup'
     due=s['comments_due']<=now and getattr(reader,'comment_scan',None)
     if s['dispatch'] and (s['last_kind']!='delivery' or (not chat and not due and reader.commands.empty())):
         arepo_dispatch.hold_unapproved(db,now)
@@ -260,6 +314,8 @@ def task(db,s,reader,now):
         target=arepo_dispatch.next_delivery(db,reader,now)
         if target:
             return 'delivery',target
+    if chat and s['streak']>=2:
+        return kind,chat
     if due:
         return 'comments',None
     if s['last_kind']!='command' and not reader.commands.empty():
@@ -269,7 +325,7 @@ def task(db,s,reader,now):
         if cid:
             return 'followup',dict(conversation_id=cid,customer_name='')
     if chat:
-        return 'chat',chat
+        return kind,chat
     if not reader.commands.empty():
         return 'command',None
     if s['dispatch']:
@@ -279,8 +335,69 @@ def task(db,s,reader,now):
     return None,None
 
 
+def _lookup(reader,driver,callback,target):
+    """A read-only turn in the inbox tab. No direct replies or name-based routing."""
+    from meta_pilot_ten import select
+    def require_turn(db):
+        state=queue.state(db)
+        if (reader.stop_event.is_set() or not target.get('token') or not queue.active(db,reader.owner)
+                or state['turn']!=target['token'] or state['last_kind']!='lookup'):
+            raise ValueError('El turno de lectura expiró')
+
+    with jobs.transaction(read=True) as db:
+        require_turn(db)
+    key=(target['name'],target['signature'])
+    # An expired cooldown near the top must not crowd out unseen rows below.
+    pending={(r['name'],r['signature']) for r in getattr(reader,'unlinked',{}).values()}
+    reader.lookup_attempts={k:t for k,t in getattr(reader,'lookup_attempts',{}).items() if k in pending}
+    reader.lookup_attempts[key]=time.time()
+    reader.lookup_due[key]=reader.lookup_attempts[key]+900
+    try:
+        if target['offset']:
+            reader.list_position(driver,target['offset'])
+            reader.stop_event.wait(.4)
+        guard(driver)
+        matches=[r for r in metadata(driver) if not r['id'] and r['name']==target['name']]
+        if (len(matches)!=1 or _locator(matches[0],target['offset'])!={k:v for k,v in target.items() if k!='token'}
+                or reader.stop_event.is_set()):
+            raise ValueError('La fila cambió antes de abrir el chat')
+        snap=select(reader,driver,target,set(),reader.excluded_ids)
+        guard(driver)
+        cid=check_target(driver.current_url)
+        if (not snap or cid in reader.excluded_ids or snap.get('thread_id')!=cid
+                or snap.get('page_id')!=PAGE_ID or snap.get('name')!=target['name']
+                or check_target(snap['url'])!=cid or reader.stop_event.is_set()):
+            raise ValueError('Identidad del chat sin comprobar')
+        ids=[m.get('id') for m in snap.get('messages',[])]
+        if (not ids or any(not re.fullmatch(r'mid\.\S+',mid or '') for mid in ids)
+                or len(ids)!=len(set(ids)) or (target.get('mid') and target['mid']!=ids[-1])):
+            raise ValueError('Mensajes del chat sin comprobar')
+        with jobs.transaction() as db:
+            require_turn(db)
+            known=db.execute("""SELECT customer_name FROM meta_conversations WHERE page_id=?
+                AND channel='messenger' AND conversation_id=?""",(PAGE_ID,cid)).fetchone()
+            if known and known[0] and known[0]!=target['name']:
+                raise ValueError('El nombre del contacto cambió')
+            queue.discover(db,[dict(matches[0],id=cid,mid=ids[-1])],time.time())
+            target['resolved']=dict(db.execute("""SELECT * FROM meta_conversations WHERE page_id=?
+                AND channel='messenger' AND conversation_id=?""",(PAGE_ID,cid)).fetchone())
+        callback(dict(snap,incremental=True,recent_inbox=True))
+        reader.state.update(last_recent_read_at=time.time(),imported=reader.state.get('imported',0)+1)
+        reader.lookup_due[key]=time.time()+3600
+        if target.get('mid') and target['priority']:
+            # Opening this exact message can clear the unread badge.
+            cleared=(target['name'],queue._signature(matches[0],False))
+            reader.lookup_due[cleared]=reader.lookup_due[key]
+            reader.lookup_attempts[cleared]=reader.lookup_attempts[key]
+    finally:
+        if target['offset'] and not reader.stop_event.is_set():
+            reader.list_position(driver,0)
+
+
 def visit(reader,driver,callback,kind,data):
     import arepo_evidence as evidence
+    if kind=='lookup':
+        return _lookup(reader,driver,callback,data)
     if kind=='command':
         reader.process_commands(driver,one=True)
         return
@@ -393,6 +510,10 @@ def session(reader,driver,callback):
     # A bounded local run must never fall through to the general dispatcher.
     if getattr(reader,'pilot_once',None) is not None:
         return reader.pilot_once(reader,driver)
+    reader.unlinked={}
+    reader.lookup_due={}
+    reader.lookup_attempts={}
+    reader.last_lookup=False
     first=True
     while not reader.stop_event.is_set():
         reader.wake_event.clear()
@@ -414,12 +535,24 @@ def session(reader,driver,callback):
             guard(driver)
             WebDriverWait(driver,25).until(lambda d: guard(d) or d.find_elements('css selector',THREAD_TITLE))
         full=first or s['scan_due']<=now
-        discover(reader,driver,full)
+        try:
+            discover(reader,driver,full)
+        except (JavascriptException,StaleElementReferenceException) as exc:
+            if restriction(str(exc)):
+                raise Restricted('Acceso limitado por Meta.') from exc
+            guard(driver)
+            reader.unlinked={}
+            reader.state['error']='Lista de chats en actualización. Se conserva la cola.'
+            logging.warning('AREPO: no se pudo leer la lista de Meta (%s)',type(exc).__name__)
         first=False
         with jobs.transaction() as db:
             now=time.time()
             kind,data=task(db,s,reader,now)
             token=queue.begin(db,owner,kind,now) if kind else None
+            if token and kind in ('chat','lookup'):
+                reader.last_lookup=kind=='lookup'
+                if reader.last_lookup:
+                    data=dict(data,token=token)
             if kind=='comments' and token:
                 db.execute('UPDATE meta_reader SET comments_due=? WHERE page_id=?',(now+max(reader.poll_seconds,600),PAGE_ID))
             if not kind:
@@ -443,11 +576,15 @@ def session(reader,driver,callback):
             reader.state['error']='Lectura pendiente de revisión ('+type(exc).__name__+').'
         finally:
             with jobs.transaction() as db:
-                queue.finish(db,owner,token,time.time(),data if kind=='chat' else None,ok)
+                checked=data if kind=='chat' else data.get('resolved') if kind=='lookup' else None
+                queue.finish(db,owner,token,time.time(),checked,ok)
             reader.state.update(status='watching')
 
 
 def failed(reader,exc):
+    import arepo_dot_queue as dot
+    if dot.owner==reader.owner:
+        dot.owner=None
     reader.check_once=None
     restricted=isinstance(exc,Restricted) or restriction(str(exc))
     status='restricted' if restricted else 'error'

@@ -91,6 +91,161 @@ class Delivery(unittest.TestCase):
         with jobs.transaction(read=True) as db:
             return dict(db.execute("SELECT * FROM delivery_tasks WHERE request=?",(key,)).fetchone())
 
+    def test_historical_triage_dry_run_and_restart(self):
+        # A real QuoteBook has no Firestore availability/priceIncludesShipping keys.
+        first=self.add(photos=1)
+        second=self.add('El mar',chat='43')
+        held=self.add('El bosque',public=True,price=1700)
+        broken=self.add('El mar',public=True)
+        now=time.time()
+        with jobs.transaction() as db:
+            # Starting a search is not a submit attempt.
+            db.execute("UPDATE customer_requests SET started=?",(now-90000,))
+            db.execute("UPDATE delivery_tasks SET created=? WHERE request=?",(now-90000,first))
+            db.execute("UPDATE publication_outbox SET payload=json_set(payload,'$.stock',0) WHERE book_id=?",(broken,))
+        with jobs.transaction(read=True) as db:
+            counts=runner.triage_pending(db,now)
+            self.assertEqual(counts,dict(total=4,eligible=2,review=2,reconcile=0,waiting_route=0,deferred=0))
+            self.assertEqual(db.total_changes,0)
+        with jobs.transaction() as db:
+            self.assertEqual(runner.triage_pending(db,now,apply=True),counts)
+            runner.setup(db)
+            self.assertEqual(runner.triage_pending(db,now,apply=True),counts)
+            self.assertEqual(runner.next_delivery(db,self.reader,now),'42')
+        self.assertEqual(self.state(held)['state'],'review')
+        self.assertEqual(self.state(broken)['state'],'review')
+        self.assertEqual(self.state(first)['attempts'],0)
+        self.assertEqual(self.state(second)['attempts'],0)
+        self.assertFalse(self.log)
+        self.catalog.assert_not_called()
+        self.run_turn()
+        self.run_turn()
+        self.assertEqual(self.log,['photo','quote'])
+
+    def test_dot_delivers_once_with_old_pilot_disabled(self):
+        import arepo_dot_queue as dot
+        import arepo_autonomy
+        key=self.add(photos=1)
+        flags=lambda:dict(enabled=True,auto_send_enabled=False)
+        with patch.dict(os.environ,AREPO_PILOT='0'),patch.object(dot,'owner',self.reader.owner),patch.object(
+                jobs.stages,'transport',lambda:arepo_autonomy.transport(self.reader,flags)):
+            self.run_turn()
+            self.run_turn()
+            self.assertEqual(self.log,['photo','quote'])
+            self.assertEqual(self.state(key)['state'],'sent')
+            self.assertEqual(jobs.detail(key)['proof'],'mid.out2')
+            self.assertEqual(jobs.detail(key)['photos'][0]['message_id'],'mid.out1')
+
+    def test_dot_cannot_transfer_permission_to_another_reader(self):
+        import arepo_dot_queue as dot
+        import arepo_autonomy
+        self.add()
+        flags=lambda:dict(enabled=True,auto_send_enabled=False)
+        with patch.dict(os.environ,AREPO_PILOT='0'),patch.object(dot,'owner','another'),patch.object(
+                jobs.stages,'transport',lambda:arepo_autonomy.transport(self.reader,flags)):
+            self.run_turn()
+            self.assertEqual(self.log,[])
+
+    def test_rejected_notice_does_not_block_published_quote(self):
+        import arepo_dot_queue as dot
+        import arepo_autonomy
+        key=self.add(photos=2)
+        jobs.register(jobs.Intake(origin='messenger',event=f'{PAGE_ID}:43:mid.other',
+                                  conversation='43',title='El mar',customer='Test'))
+        flags=lambda:dict(enabled=True,auto_send_enabled=False)
+        with patch.dict(os.environ,AREPO_PILOT='0'),patch.object(dot,'owner',self.reader.owner),patch.object(
+                jobs.stages,'transport',lambda:arepo_autonomy.transport(self.reader,flags)),patch.object(
+                dot,'configured',return_value=True),patch.object(dot,'wake',side_effect=OSError('SMTP rejected')):
+            dot.tick()
+            with jobs.transaction(read=True) as db:
+                self.assertEqual(db.execute('SELECT status FROM dot_wakes').fetchone()[0],'failed')
+            self.run_turn()
+            self.run_turn()
+            self.assertEqual(self.log,['photo','photo','quote'])
+            self.assertEqual(jobs.detail(key)['proof'],'mid.out3')
+            self.assertEqual(self.state(key)['state'],'sent')
+
+    def test_photo_preflight_reason_is_actionable(self):
+        key=self.add(photos=1)
+        with patch.object(transport,'send_photo',side_effect=transport.TransportError('Falta editor.')):
+            self.run_turn()
+        task=self.state(key)
+        self.assertEqual(task['state'],'retry')
+        self.assertEqual(task['reason'],'Foto 1 (antes del envío). Falta editor.')
+        board=next(item for item in jobs.board() if item['id']==key)
+        self.assertEqual(board['delivery_reason'],task['reason'])
+        self.assertEqual(board['delivery_due'],task['due'])
+        self.assertFalse(self.log)
+
+    def test_failed_reference_preview_uses_public_gallery_on_next_clean_turn(self):
+        key=self.add(photos=2)
+        with patch.object(transport,'send_photo',side_effect=transport.TransportError(
+                'Meta no confirmó el paso dentro del plazo.')):
+            self.run_turn()
+        self.assertEqual(self.state(key)['reason'],runner.REFERENCE_PREVIEW_TIMEOUT)
+        self.assertFalse(self.log)
+        with jobs.transaction() as db:
+            db.execute('UPDATE delivery_tasks SET due=0 WHERE request=?',(key,))
+        self.run_turn()
+        self.run_turn()
+        self.assertEqual(self.log,['quote'])
+        self.assertIn(jobs.detail(key)['public_url'],self.snap['messages'][-1]['content'])
+        self.assertIn('referencia',self.snap['messages'][-1]['content'])
+        self.assertEqual(jobs.detail(key)['proof'],'mid.out1')
+        self.assertFalse(any(p.get('message_id') for p in jobs.detail(key)['photos']))
+
+    def test_preview_fallback_never_skips_actual_photos(self):
+        key=self.add(photos=2)
+        with jobs.transaction() as db:
+            db.execute("UPDATE delivery_tasks SET reason=?,attempts=1 WHERE request=?",
+                       (runner.REFERENCE_PREVIEW_TIMEOUT,key))
+            db.execute("""UPDATE customer_requests SET result=json_set(result,
+                '$.verified_photo_urls',json_array('https://example.org/0.jpg')) WHERE id=?""",(key,))
+        self.run_turn()
+        self.assertEqual(self.log,['photo','photo','quote'])
+
+    def test_priority_reconciles_before_new_submits_and_preserves_backoff(self):
+        fresh=self.add()
+        unknown=self.add('El mar',chat='43')
+        delayed=self.add('El mar',chat='44')
+        now=time.time()
+        with jobs.transaction() as db:
+            db.execute("UPDATE delivery_tasks SET state='uncertain',due=?,attempts=1 WHERE request=?",
+                       (now-1,unknown))
+            db.execute("UPDATE delivery_tasks SET state='retry',due=?,attempts=1 WHERE request=?",
+                       (now+100,delayed))
+            summary=runner.triage_pending(db,now,apply=True)
+            self.assertEqual((summary['eligible'],summary['deferred'],summary['reconcile']),(1,1,1))
+            self.assertEqual(runner.next_delivery(db,self.reader,now),'43')
+        self.assertEqual(self.state(unknown)['state'],'uncertain')
+        self.assertEqual(self.state(delayed)['due'],now+100)
+        self.assertEqual(self.state(fresh)['attempts'],0)
+
+    def test_held_request_cannot_send_even_if_hold_arrives_after_triage(self):
+        key=self.add(photos=1)
+        with patch.object(runner,'held',return_value=True):
+            with jobs.transaction(read=True) as db:
+                self.assertEqual(runner.triage_pending(db,time.time())['review'],1)
+            self.run_turn()
+        self.assertEqual(self.state(key)['state'],'review')
+        self.assertFalse(self.log)
+
+    def test_existing_manual_delivery_reconciled_without_sending_photos_or_text(self):
+        key=self.add(photos=1)
+        with jobs.transaction(read=True) as db:
+            quote=runner.group_text(db,[jobs.get(db,key)])
+        self.snap['messages'].extend([
+            dict(role='assistant',id='mid.photo',content='',image_attachment=True),
+            dict(role='assistant',id='mid.actual',content=quote.replace('🚚','')),
+            dict(role='user',id='mid.thanks',content='Muchas gracias')])
+        self.run_turn()
+        self.run_turn()
+        self.assertFalse(self.log)
+        with jobs.transaction(read=True) as db:
+            self.assertEqual(jobs.get(db,key)['proof'],'mid.actual')
+            self.assertEqual(jobs.get(db,key)['state'],'sent')
+            self.assertFalse(db.execute('SELECT 1 FROM photo_receipts').fetchone())
+
     def test_batch_and_proofs(self):
         first=self.add(photos=2)
         other=self.add('El mar',photos=1)

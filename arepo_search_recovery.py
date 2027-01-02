@@ -206,6 +206,9 @@ def recover(db, now, profiles=None):
         AND (r.origin!='messenger' OR ?) AND NOT EXISTS (SELECT 1 FROM quote_leases WHERE request=r.id)
         ORDER BY s.action='verify' DESC,s.due,r.id LIMIT 12""",(now,now-QUEUE_FRESHNESS,profiles is not None)).fetchall()
     for row in ready:
+        from arepo_safety import reserved
+        if reserved(db,row['id'],row['conversation'],now):
+            continue
         r = dict(row)
         key = r['id']
         attempts = r['retries']

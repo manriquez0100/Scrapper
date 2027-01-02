@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, StrictBool
 
 import arepo_requests
+import arepo_dot_queue
 import arepo_publisher
 from arepo_routing import plan
 from arepo_requests import local, transaction
@@ -91,6 +92,8 @@ def status():
           (SELECT 1 FROM delivery_links d WHERE d.request=r.id))""").fetchone())
     enabled = os.getenv('AREPO_PILOT') == '1'
     return dict(**stats,hourly=hourly,plan=plan(), enabled=enabled, running=running and enabled, busy=busy,
+                publication=publication_enabled(), searches=arepo_requests.stages.local_search_enabled(),
+                service_running=running, quote_allowed=arepo_requests.stages.enabled('quote'),
                 smtp=configured(), pending=pending, waiting=waiting, errors=errors,
                 last=last, failure=failure)
 
@@ -110,9 +113,33 @@ def toggle(body: Switch):
     return configure('AREPO_PILOT', body)
 
 
+def publication_enabled():
+    return os.getenv('AREPO_PUBLICATION',os.getenv('AREPO_PILOT','0'))=='1'
+
+
+@router.post('/publication')
+def publication(body: Switch):
+    return configure('AREPO_PUBLICATION',body)
+
+
+@router.post('/searches')
+def searches(body: Switch):
+    return configure('AREPO_LOCAL_SEARCH',body)
+
+
 def configure(key, body):
     value = '1' if body.enabled else '0'
     with lock:
+        if key=='AREPO_PILOT' and body.enabled and (arepo_dot_queue.enabled() or arepo_dot_queue.opening):
+            raise HTTPException(409,'Detén la atención de Dot antes de cambiar de piloto.')
+        if key=='AREPO_PILOT':
+            # Freeze legacy settings before changing the old master switch.
+            for name in ('AREPO_PUBLICATION','AREPO_LOCAL_SEARCH'):
+                if name not in os.environ:
+                    previous='1' if os.getenv('AREPO_PILOT')=='1' else '0'
+                    if not set_key(str(env_file),name,previous,quote_mode='never')[0]:
+                        raise HTTPException(500,'No se pudo conservar la configuración')
+                    os.environ[name]=previous
         if not set_key(str(env_file), key, value, quote_mode='never')[0]:
             raise HTTPException(500, 'No se pudo guardar el cambio')
         os.environ[key] = value
@@ -142,15 +169,16 @@ async def run(stop):
             except asyncio.TimeoutError:
                 pass
     workers=[asyncio.create_task(arepo_requests.quote_worker(stop)) for _ in range(3)]
+    workers.append(asyncio.create_task(arepo_dot_queue.run(stop)))
     delivery=asyncio.create_task(deliveries())
     running = True
     try:
         while not stop.is_set():
-            if os.getenv('AREPO_PILOT') == '1':
-                busy = True
+            if publication_enabled() or os.getenv('AREPO_PILOT') == '1':
+                busy = publication_enabled()
                 try:
                     now=asyncio.get_running_loop().time()
-                    if now>=next_sync and arepo_requests.load_profiles:
+                    if os.getenv('AREPO_PILOT')=='1' and now>=next_sync and arepo_requests.load_profiles:
                         next_sync=now+60
                         if recovery is None or recovery.done():
                             import arepo_evidence
@@ -164,7 +192,8 @@ async def run(stop):
                                 await asyncio.to_thread(arepo_requests.reconcile_profiles, profiles)
                             except Exception:
                                 logging.exception('Error al conciliar las solicitudes con Meta')
-                    await asyncio.to_thread(arepo_publisher.tick,'publication')
+                    if publication_enabled():
+                        await asyncio.to_thread(arepo_publisher.tick,'publication')
                     failure = ''
                 except Exception as exc:
                     failure = type(exc).__name__

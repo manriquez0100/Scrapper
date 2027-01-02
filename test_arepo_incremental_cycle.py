@@ -70,7 +70,37 @@ class IncrementalCycle(unittest.TestCase):
             raise TimeoutError('Lost acknowledgement after submit')
         return result
 
-    def publish_request(self):
+    def test_manual_publication_only(self):
+        import asyncio, arepo_service as service
+        key=self.publish_request(pending_only=True)
+        meta_turns.stop_reader(self.reader)
+        async def cycle():
+            stop=asyncio.Event()
+            original=publisher.tick
+            def tick(lane):
+                try:
+                    self.assertEqual(lane,'publication')
+                    original(lane)
+                finally:
+                    loop.call_soon_threadsafe(stop.set)
+            loop=asyncio.get_running_loop()
+            with patch.object(publisher,'tick',side_effect=tick) as calls:
+                await asyncio.wait_for(service.run(stop),5)
+                calls.assert_called_once_with('publication')
+        with patch.dict(os.environ,AREPO_PUBLICATION='1',AREPO_LOCAL_SEARCH='0',AREPO_PILOT='0'):
+            asyncio.run(cycle())
+            publisher.tick('publication')
+        with jobs.transaction(read=True) as db:
+            self.assertEqual(jobs.get(db,key)['state'],'published')
+            self.assertEqual(inbox.state(db)['status'],'stopped')
+            self.assertEqual(db.execute("SELECT count(*) FROM publication_events WHERE request=? AND event='BOOK_PUBLISHED'",(key,)).fetchone()[0],1)
+        self.publish.assert_called_once()
+        self.verify.assert_called_once()
+        self.mail.assert_not_called()
+        self.photo.assert_not_called()
+        self.text.assert_not_called()
+
+    def publish_request(self,pending_only=False):
         with jobs.transaction() as db:
             inbox.discover(db, [dict(id='42', name=self.snap['name'], unread=1)], time.time())
             kind, chat = meta_turns.task(db, inbox.state(db), self.reader, time.time())
@@ -92,6 +122,8 @@ class IncrementalCycle(unittest.TestCase):
             delivery_from=1, delivery_to=2, delivery_unit='semanas', confirmed=True)
         row = jobs.save(key, offer)
         self.assertEqual(row['state'], 'pending_publication')
+        if pending_only:
+            return key
         with jobs.transaction(read=True) as db:
             self.assertIsNone(dispatch.next_delivery(db, self.reader, time.time()))
         self.clock.return_value += 5

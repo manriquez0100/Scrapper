@@ -1050,6 +1050,7 @@ arepo_requests.load_profiles = load_conversations
 app.include_router(arepo_requests.router)
 import arepo_service
 app.include_router(arepo_service.router)
+app.include_router(arepo_service.arepo_dot_queue.router)
 from local_search_queue import LocalSearchQueue
 search_queue = LocalSearchQueue()
 app.include_router(search_queue.router())

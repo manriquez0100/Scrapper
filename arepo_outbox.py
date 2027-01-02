@@ -191,14 +191,17 @@ class ArepoOutbox:
             await asyncio.gather(registry, return_exceptions=True)
 
     async def dispatch(self):
+        import arepo_dot_queue
         while True:
             self.wake.clear()
             try:
-                if configured():
+                if configured() and not arepo_dot_queue.enabled() and not arepo_dot_queue.opening:
                     event = await self.prepare()
                     if event:
                         try:
                             def dispatch_current():
+                                if arepo_dot_queue.enabled() or arepo_dot_queue.opening:
+                                    return False
                                 if self.stage_gate:
                                     profile = profile_for(data, event)
                                     if not eligible(profile, event, self.closed) or not self.stage_gate(profile, self.read()):

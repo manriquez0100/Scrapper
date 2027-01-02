@@ -7,8 +7,8 @@ import uuid
 import unicodedata
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Literal
-from fastapi import APIRouter, HTTPException, Request, Depends
+from typing import Annotated, Literal
+from fastapi import APIRouter, HTTPException, Request, Depends, Header
 from pydantic import BaseModel, Field
 import arepo_offers as offers
 import arepo_album
@@ -18,6 +18,7 @@ from arepo_routing import plan
 from product_images import image_urls
 
 DB = Path(__file__).parent / 'logs' / 'customer_requests.sqlite3'
+DotToken = Annotated[str | None, Header(alias='X-Dot-Token')]
 
 
 @contextmanager
@@ -250,7 +251,7 @@ def register(body: Intake):
 
 def local(request: Request):
     if request.client.host not in ('127.0.0.1','::1','testclient') or request.headers.get('origin','') not in (
-        '', 'http://localhost:5173','http://127.0.0.1:5173'):
+        '', 'http://localhost:5173','http://127.0.0.1:5173','http://localhost:5175','http://127.0.0.1:5175'):
         raise HTTPException(403, 'Solo vendedor local')
 
 
@@ -303,12 +304,15 @@ async def stage_context(thread_id:str):
 
 
 @router.post('/{key}/books')
-def split_books(key:str, books:list[BookIntent]):
+def split_books(key:str, books:list[BookIntent], dot_token:DotToken=None):
     if not 1<=len(books)<=100:
         raise HTTPException(422,'Indica entre 1 y 100 libros')
     with transaction() as db:
         stages.require(db,"intake")
         row=get(db,key)
+        if dot_token is not None:
+            from arepo_dot_queue import verify_task
+            verify_task(db,key,dot_token,{'identify'})
         if row['origin']!='messenger' or row['state'] in ('cancelled','closed'):
             raise HTTPException(409,'Solicitud no apta para separar libros')
         base=Intake(**json.loads(row['details']))
@@ -325,8 +329,11 @@ def split_books(key:str, books:list[BookIntent]):
 @router.get('')
 def board():
     with transaction(read=True) as db:
-        return [dict(r) for r in db.execute("""SELECT r.id,customer,title,origin,r.state,received,started,
+        has_tasks=db.execute("SELECT 1 FROM sqlite_master WHERE name='delivery_tasks'").fetchone()
+        tasks='delivery_tasks' if has_tasks else '(SELECT NULL request,NULL reason,NULL state,NULL due WHERE 0)'
+        return [dict(r) for r in db.execute(f"""SELECT r.id,customer,title,origin,r.state,received,started,
             found,published,responded,public_url,
+            t.state AS delivery_state,t.reason AS delivery_reason,t.due AS delivery_due,
             CASE WHEN r.conversation LIKE 'fb-%' THEN CASE
               WHEN r.state='sent' THEN 'confirmed'
               WHEN EXISTS(SELECT 1 FROM public_claims WHERE request=r.id) THEN 'reserved'
@@ -343,7 +350,9 @@ def board():
             (SELECT count(*) FROM photo_receipts WHERE request=r.id) AS photos_sent,r.attempts+coalesce(p.attempts,0) AS retries,
             coalesce(nullif(r.error,''),(SELECT reason FROM reconciliation WHERE request=r.id),p.error) AS error,json_extract(result,'$.price') AS price,
             json_extract(result,'$.title') AS book FROM customer_requests r
-            LEFT JOIN publication_outbox p ON r.book_id=p.book_id WHERE r.state!='merged' ORDER BY received DESC""")]
+            LEFT JOIN publication_outbox p ON r.book_id=p.book_id
+            LEFT JOIN {tasks} t ON t.request=r.id AND r.state IN ('published','notified')
+            WHERE r.state!='merged' ORDER BY received DESC""")]
 
 
 @router.get('/{key}')
@@ -454,7 +463,7 @@ class QuoteBook(offers.Offer):
 
 
 @router.post('/{key}/results')
-def save(key: str, body: QuoteBook, catalog_id: str = ""):
+def save(key: str, body: QuoteBook, catalog_id: str = "", dot_token:DotToken=None):
     from firestore_catalog import catalog_document_id
     observation=body.observation
     body=body.validated()
@@ -495,6 +504,11 @@ def save(key: str, body: QuoteBook, catalog_id: str = ""):
     with transaction() as db:
         stages.require(db,"quote")
         row = get(db,key)
+        if dot_token is not None:
+            from arepo_dot_queue import verify_task
+            verify_task(db,key,dot_token,{'search','candidate','partial','no_match','technical_error'})
+            if not observation:
+                raise HTTPException(422,'Adjunta la comprobación de la oferta para Dot.')
         if row['state']=='superseded':
             raise HTTPException(409,'Oferta descartada')
         if row['result'] == body.model_dump_json() and (not catalog_id or row['book_id']==bid):
@@ -1191,7 +1205,6 @@ def editable(db,key):
         or db.execute('''SELECT 1 FROM public_claims pc JOIN customer_requests cr ON cr.id=pc.request
             WHERE cr.conversation=? AND cr.state!='sent' ''',(row['conversation'],)).fetchone()
         or db.execute('SELECT 1 FROM delivery_fence WHERE conversation=?',(row['conversation'],)).fetchone()
-        or row['error']=='Verificar entrega de correo'
         or db.execute('SELECT 1 FROM delivery_links WHERE request=?',(key,)).fetchone()):
         raise HTTPException(409,'Revisa el envío o la reserva pendiente')
     return row
@@ -1240,9 +1253,12 @@ def invalidate_offer(key: str,body:UnavailableOffer):
 
 
 @router.post('/{key}/revalidate')
-def revalidate(key:str,body:QuoteBook):
+def revalidate(key:str,body:QuoteBook,dot_token:DotToken=None):
     with transaction() as db:
         stages.require(db,"quote")
+        if dot_token is not None:
+            from arepo_dot_queue import verify_task
+            verify_task(db,key,dot_token,{'revalidate'})
         row=editable(db,key)
         # Persist the block even when the new observation cannot be accepted.
         db.execute("UPDATE customer_requests SET found=NULL,error='Revalida la oferta antes de enviar' WHERE id=?",(key,))
@@ -1255,6 +1271,8 @@ def revalidate(key:str,body:QuoteBook):
     owns_catalog=catalog_document_id({**payload,'seller_name':'Los libros de la buena memoria'})==row['book_id']
     with transaction() as db:
         stages.require(db,'quote')
+        if dot_token is not None:
+            verify_task(db,key,dot_token,{'revalidate'})
         current=editable(db,key)
         old=json.loads(row['result'])
         old.setdefault('verified_photo_urls',None)
@@ -1320,7 +1338,8 @@ def queues():
         for row in rows:
             if row['active'] or row['reserved']:
                 result['reserved'].append(row['id'])
-            elif (row['reason'] or row['error'] or row['publication']!='verified'
+            elif (row['reason'] or (row['error'] and row['error'] not in ('Verificar entrega de correo','Revisar SMTP'))
+                  or row['publication']!='verified'
                   or (row['conversation'].startswith('fb-') and row['phase']!='ready')
                   or not offers.has_offer_timestamp(row['found'],now)
                   or offers.result_issue(row['result'],row['verified_payload'])):

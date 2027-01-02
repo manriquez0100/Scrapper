@@ -252,7 +252,7 @@ class Pilot(unittest.TestCase):
                 self.assertEqual(criteria['query'],'Un libro')
                 stop.set()
                 return {'books':[{'title':'Un libro'}]}
-            with patch.object(a,'local_router') as router, patch.dict(os.environ,AREPO_PILOT='1'):
+            with patch.object(a,'local_router') as router, patch.dict(os.environ,AREPO_PILOT='0',AREPO_LOCAL_SEARCH='1'):
                 router.find_quote=AsyncMock(side_effect=lookup)
                 self.c.post(self.url+'/claim')
                 for _ in range(2):
@@ -439,13 +439,30 @@ class Pilot(unittest.TestCase):
         for key in (first,'second'):
             self.assertEqual(self.c.get(self.path+'/'+key).json()['proof'],'127')
 
+    def test_mail_uncertainty_only_reserves_the_legacy_notice(self):
+        import arepo_publisher as publisher
+        url,_=self.published_chat([])
+        key=url.split('/')[-1]
+        with a.transaction() as db:
+            # published_chat has already notified for the first publication.
+            db.execute("UPDATE customer_requests SET state='published',published=?,error='' WHERE id=?",(a.time.time(),key))
+        with patch.object(publisher,'send_trigger',side_effect=publisher.DeliveryUncertain) as send,patch(
+                'arepo_email_trigger.configured',return_value=False):
+            publisher.tick('delivery')
+            publisher.tick('delivery')
+            send.assert_called_once()
+        with a.transaction() as db:
+            self.assertEqual(db.execute('SELECT status FROM publication_notices ORDER BY published DESC').fetchone()[0],'uncertain')
+            self.assertEqual(a.editable(db,key)['error'],'')
+        self.assertEqual(self.c.get(url+'/reply').json()['step'],'quote')
+
     def test_delivery_priority_and_metric(self):
         import arepo_publisher as publisher
         import arepo_service as service
         url,chat,profiles,event=self.synthetic_comment()
         key=url.split('/')[-1]
         with a.transaction() as db:
-            db.execute("UPDATE customer_requests SET state='published',error='' WHERE id=?",(key,))
+            db.execute("UPDATE customer_requests SET state='published',published=?,error='' WHERE id=?",(a.time.time(),key))
             db.execute("INSERT INTO publication_outbox(book_id,payload) VALUES('waiting','{}')")
             db.execute("UPDATE customer_requests SET state='pending_publication',book_id='waiting',found=? WHERE id=?",(a.time.time(),self.key))
         with patch.object(publisher,'send_trigger',return_value=True) as send, patch.object(publisher,'publish') as publish:

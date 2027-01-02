@@ -1,6 +1,8 @@
 """Offline evidence and failure tests. No Selenium session or network."""
 import io
+import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -72,6 +74,31 @@ class TransportTests(unittest.TestCase):
         self.editor.send_keys.assert_called_once_with(Keys.ENTER)
         self.driver.get.assert_not_called()
 
+    @unittest.skipUnless(shutil.which('node'),'Node is needed to test the composer script')
+    def test_page_icon_is_not_a_pending_attachment(self):
+        transport._preview(self.driver,self.editor)
+        script=self.driver.execute_script.call_args.args[0]
+        fixture="""
+            const document={body:{}}, getComputedStyle=i=>({borderRadius:i.radius});
+            const field={}, form=field.parentElement={
+                matches:()=>true, querySelector:()=>null,
+                querySelectorAll(q){return q.startsWith('img[')?imgs:q.includes('contenteditable')?[field]:[]}
+            };
+            const avatar={src:'https://scontent.cdn.fbcdn.net/v/t39.30808-1/page.jpg',radius:'50%',
+                getBoundingClientRect:()=>({width:46,height:46}),getAttribute:()=>'',complete:true,
+                naturalWidth:100,parentElement:{},nextElementSibling:{contains:f=>f===field}};
+            avatar.parentElement.firstElementChild=avatar;
+            const photo={...avatar,src:'blob:example',nextElementSibling:null};
+            const check=function(){""" + script + """};
+            let imgs=[avatar];
+            if(check(field)!==0)throw Error('Avatar counted as upload');
+            imgs.push(photo);
+            if(check(field)!==1)throw Error('Pending upload missed');
+            imgs.push({...avatar,nextElementSibling:null});
+            if(check(field)!==2)throw Error('Draft profile photo not counted');
+        """
+        subprocess.run([shutil.which('node'),'-'],input=fixture,text=True,check=True,timeout=12)
+
     def test_different_customer_or_new_inbound(self):
         for html in (chat(name='Otro'),chat(bubble(role='user',text='Ya pagué'))):
             self.driver.page_source=html
@@ -79,6 +106,30 @@ class TransportTests(unittest.TestCase):
                 self.send()
         self.permit.assert_not_called()
         self.editor.send_keys.assert_not_called()
+
+    def test_older_messages_before_anchor_are_not_new_receipts(self):
+        history=bubble('mid.older','user','Hola')
+        def expanded(extra=''):
+            return chat(extra).replace(bubble('mid.request','user','Busco Libro de prueba'),
+                                       history+bubble('mid.request','user','Busco Libro de prueba'))
+        self.driver.page_source=expanded()
+        self.assertIsNone(transport._delivered(self.driver,self.reader,self.snap,QUOTE))
+        self.editor.send_keys.side_effect=lambda key:setattr(self.driver,'page_source',expanded(bubble()))
+        self.assertEqual(self.send()['messages'][-1]['id'],'mid.new')
+        self.permit.assert_called_once_with()
+
+    def test_recheck_after_lazy_loading_keeps_new_messages_for_context_validation(self):
+        self.driver.page_source=chat(bubble('mid.new','user','Ya pagué'))
+        with patch.object(self.reader.stop_event,'wait'):
+            current=transport.stable_snapshot(self.driver,self.reader,self.snap)
+        self.assertEqual(current['messages'][-1]['content'],'Ya pagué')
+        self.permit.assert_not_called()
+
+    def test_same_id_with_edited_message_is_not_safe(self):
+        self.driver.page_source=chat().replace('Busco Libro de prueba','Ya no lo quiero')
+        with self.assertRaises(transport.TransportError):
+            self.send()
+        self.permit.assert_not_called()
 
     def test_stop_or_restriction(self):
         self.reader.stop_event.set()

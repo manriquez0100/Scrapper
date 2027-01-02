@@ -15,6 +15,17 @@ DRAFTS = {
 }
 
 
+def local_search_enabled():
+    return os.getenv('AREPO_LOCAL_SEARCH',os.getenv('AREPO_PILOT','0'))=='1'
+
+
+def authorized(flags):
+    # A Dot session is scoped to one live reader. It never enables old mailers
+    # or the external /delivery-start transport by changing AREPO_PILOT.
+    return bool(flags and (os.getenv('AREPO_PILOT')=='1' or flags.get('dot_session'))
+                and flags.get('enabled') and flags.get('auto_send_enabled'))
+
+
 class Switch(BaseModel):
     enabled: StrictBool
 
@@ -136,8 +147,7 @@ def route(db, profile):
     stage = 'quote' if continuing else classify(profile, quoted)
     flags = transport() if transport else None
     blocked = (not stage or profile.get('automation_closed')
-               or (flags is not None and (os.getenv('AREPO_PILOT')!='1' or not flags.get('enabled')
-                   or not flags.get('auto_send_enabled') or thread in flags.get('excluded_thread_ids',[])))
+               or (flags is not None and (not authorized(flags) or thread in flags.get('excluded_thread_ids',[])))
                or meta.get('status') in ('paid','closed','sent','sending','delivery_unknown','unknown','uncertain')
                or profile.get('lifecycle',{}).get('stage') in ('Pago confirmado en el chat','Pago reportado por verificar','Envío reportado'))
     return dict(stage=stage, draft=DRAFTS.get(stage,'Revisar manualmente el historial y la evidencia.'),
@@ -171,7 +181,7 @@ def check_transport(thread):
     # Standalone offline routers do not install a Meta reader.
     if transport is not None:
         flags = transport()
-        if (os.getenv('AREPO_PILOT')!='1' or not flags.get('enabled') or not flags.get('auto_send_enabled')
+        if (not authorized(flags)
                 or thread in flags.get('excluded_thread_ids',[])):
             raise HTTPException(409,'Automatización pausada o conversación excluida.')
 

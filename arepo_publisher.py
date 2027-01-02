@@ -150,13 +150,22 @@ def tick(lane=None):
             return
         else:
             local_delivery=db.execute("SELECT 1 FROM sqlite_master WHERE name='delivery_tasks'").fetchone()
-            mail = None if not quote_on or local_delivery else db.execute("""SELECT id,book_id,public_url,conversation,result FROM delivery_ready
+            if not local_delivery:
+                # Legacy notifier only. An ambiguous SMTP outcome reserves the
+                # notice, never the customer's quote or the conversation.
+                db.execute("""CREATE TABLE IF NOT EXISTS publication_notices(
+                    request TEXT,book_id TEXT,published REAL,status TEXT,updated REAL,
+                    PRIMARY KEY(request,book_id,published))""")
+            mail = None if not quote_on or local_delivery else db.execute("""SELECT id,book_id,public_url,conversation,result,published FROM delivery_ready
                 WHERE state='published' AND error='' AND found>0 AND found<=?
+                AND NOT EXISTS(SELECT 1 FROM publication_notices n WHERE n.request=delivery_ready.id
+                    AND n.book_id=delivery_ready.book_id AND n.published=coalesce(delivery_ready.published,0))
                 AND NOT EXISTS(SELECT 1 FROM delivery_fence a WHERE a.conversation=delivery_ready.conversation)
                 AND NOT EXISTS(SELECT 1 FROM reconciliation WHERE request=delivery_ready.id)
                 ORDER BY published,received LIMIT 1""",(now,)).fetchone()
             if mail:
-                db.execute("UPDATE customer_requests SET error='Verificar entrega de correo' WHERE id=?",(mail['id'],))
+                notice_key=(mail['id'],mail['book_id'],mail['published'] or 0)
+                db.execute("INSERT INTO publication_notices VALUES(?,?,?,'reserved',?)",(*notice_key,now))
     if not row and not mail:
         if lane=='delivery':
             import arepo_leases
@@ -178,21 +187,26 @@ def tick(lane=None):
         return
     if not row:
         data = dict(mail)
+        data.pop('published')
         result = json.loads(data.pop('result'))
         data.update(event='BOOK_PUBLISHED',request_id=data['id'],status='verified',
                     book={k:result[k] for k in ('title','author','edition','condition','price','delivery_from',
                                                'delivery_to','delivery_unit','image_urls','actual_photo')})
         try:
             ok = stages.enabled('quote') and send_trigger(dict(id='published:'+mail['id'],publication=data))
+            outcome='accepted' if ok else 'failed'
         except DeliveryUncertain:
-            return
-        except Exception:
-            ok = False
+            ok,outcome=False,'uncertain'
+        except Exception as exc:
+            logging.warning('Aviso de publicación pendiente (%s)',type(exc).__name__)
+            ok,outcome=False,'failed'
         with transaction() as db:
+            db.execute("""UPDATE publication_notices SET status=?,updated=?
+                WHERE request=? AND book_id=? AND published=?""",(outcome,time.time(),*notice_key))
             if ok:
                 record_sent(db)
-            db.execute("UPDATE customer_requests SET state=?,error=? WHERE id=? AND state='published'",
-                       ('notified' if ok else 'published','' if ok else 'Revisar SMTP',mail['id']))
+                db.execute("""UPDATE customer_requests SET state='notified'
+                    WHERE id=? AND book_id=? AND coalesce(published,0)=? AND state='published'""",notice_key)
         return
     book = json.loads(row['payload'])
     url = f'{STORE}/libro/{bid}/'
@@ -215,6 +229,12 @@ def tick(lane=None):
             book.pop('_previous',None)
             db.execute("UPDATE publication_outbox SET state='verified',error='',payload=? WHERE book_id=?",
                        (json.dumps(book,sort_keys=True),bid))
+            db.execute("""CREATE TABLE IF NOT EXISTS publication_events(
+                request TEXT, book_id TEXT, event TEXT, public_url TEXT, created REAL,
+                PRIMARY KEY(request,book_id,event))""")
+            db.execute("""INSERT OR IGNORE INTO publication_events
+                SELECT id,book_id,'BOOK_PUBLISHED',?,? FROM customer_requests
+                WHERE book_id=? AND state='pending_publication'""",(url,time.time(),bid))
             db.execute("""UPDATE customer_requests SET state='published',published=?,public_url=?
                 WHERE book_id=? AND state='pending_publication'""",(time.time(),url,bid))
     except Exception as exc:

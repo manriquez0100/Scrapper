@@ -51,6 +51,7 @@ def pulse(db,key,token,now):
 
 
 def sweep(db,now,profiles=None):
+    import arepo_safety
     db.execute("""DELETE FROM quote_leases WHERE expires<=? OR NOT EXISTS(
         SELECT 1 FROM customer_requests WHERE id=quote_leases.request AND state='searching')""",(now,))
     db.execute("""UPDATE local_quotes SET state='obsolete' WHERE state IN ('queued','running')
@@ -69,6 +70,8 @@ def sweep(db,now,profiles=None):
         ORDER BY r.received LIMIT 100""",(now-TTL,)).fetchall()
     flags=requests.stages.settings(db)
     for row in rows:
+        if arepo_safety.reserved(db,row['id'],row['conversation'],now):
+            continue
         if not flags['quote'] or (row['state']=='received' and not flags['intake']):
             continue
         data=criteria(row)
@@ -84,9 +87,11 @@ def sweep(db,now,profiles=None):
 
 
 def reserve(db,owner,now):
+    import arepo_safety
     from arepo_match import words, isbn
     db.create_function("title_key",1,lambda value:" ".join(words(value)),deterministic=True)
     db.create_function("isbn_key",1,isbn,deterministic=True)
+    db.create_function("reserved_elsewhere",2,lambda key,thread:arepo_safety.reserved(db,key,thread,now))
     flags=requests.stages.settings(db)
     if not flags['quote']:
         return
@@ -98,6 +103,7 @@ def reserve(db,owner,now):
         AND NOT EXISTS(SELECT 1 FROM delivery_links WHERE request=r.id)
         AND NOT EXISTS(SELECT 1 FROM photo_receipts WHERE request=r.id)
         AND NOT EXISTS(SELECT 1 FROM quote_leases WHERE request=q.request)
+        AND NOT reserved_elsewhere(r.id,r.conversation)
         AND NOT EXISTS(SELECT 1 FROM local_quotes x WHERE x.state='running' AND
             (x.criteria=q.criteria OR
              title_key(json_extract(x.criteria,'$.query'))=title_key(json_extract(q.criteria,'$.query'))
@@ -262,7 +268,7 @@ async def worker(stop):
     while not stop.is_set():
         job=None
         try:
-            if requests.local_router and os.getenv('AREPO_PILOT')=='1':
+            if requests.local_router and requests.stages.local_search_enabled():
                 profiles=None
                 if time.time()>=due and requests.load_profiles:
                     with requests.transaction() as db:
@@ -272,7 +278,7 @@ async def worker(stop):
                             profiles=await requests.load_profiles()
                         except Exception:
                             logging.exception('No se pudo validar el contexto para reactivar las búsquedas')
-                if os.getenv('AREPO_PILOT')!='1':
+                if not requests.stages.local_search_enabled():
                     continue
                 with requests.transaction() as db:
                     now=time.time()

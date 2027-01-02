@@ -223,7 +223,8 @@ def candidate(db, profile, clock=None):
 def allowed(db, profile, settings):
     thread = str((profile.get('meta') or {}).get('thread_id') or '')
     flags = jobs.stages.settings(db)
-    return (os.getenv('AREPO_PILOT') == '1' and settings.get('enabled') is True
+    from arepo_safety import held
+    return (jobs.stages.authorized(settings) and not held(db,'',thread)
             and settings.get('auto_send_enabled') is True
             and thread not in settings.get('excluded_thread_ids',[])
             and flags['intake'] and flags['quote']
@@ -455,6 +456,7 @@ def _priority_clear(db, reader, now):
 
 
 def _due(db, reader, now, thread=None):
+    from arepo_safety import held
     # The reader may start before the local draft worker migrates older tables.
     if not any(c[1]=='sent_at' for c in db.execute('PRAGMA table_info(search_followups)')):
         return None
@@ -472,7 +474,7 @@ def _due(db, reader, now, thread=None):
         AND NOT EXISTS(SELECT 1 FROM meta_attempts a WHERE a.conversation=s.conversation)
         ORDER BY max(s.created,s.retry),s.id""",(thread,thread,now,now,now-MAX_AGE,now-DELAY,now))
     for cid, in rows:
-        if cid in excluded:
+        if cid in excluded or held(db,'',cid):
             continue
         if cid.isdigit():
             return cid
@@ -508,7 +510,8 @@ def next_followup(db, reader, now):
 
 def _turn(db, reader, thread, now):
     import meta_incremental as queue
-    if (not _priority_clear(db,reader,now) or thread in reader.excluded_ids
+    from arepo_safety import held
+    if (held(db,'',thread) or not _priority_clear(db,reader,now) or thread in reader.excluded_ids
             or thread in jobs.stages.transport().get('excluded_thread_ids',[])):
         return None
     state=queue.state(db)

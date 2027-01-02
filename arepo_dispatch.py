@@ -11,10 +11,12 @@ import arepo_evidence as evidence
 import arepo_reconciliation as reconciliation
 import arepo_flow as flow
 import meta_incremental as queue
+from arepo_safety import held
 from scrappers.meta_inbox import DEFAULT_URL, PAGE_ID
 
 LIMIT = 1500
 MISSING_ROUTE = 'Falta el enlace verificado del comentario.'
+REFERENCE_PREVIEW_TIMEOUT = 'Foto 1 (antes del envío). Meta no confirmó el paso dentro del plazo.'
 
 
 _NO_PUBLIC_ATTEMPT = """NOT EXISTS(SELECT 1 FROM meta_attempts a WHERE a.conversation=delivery_tasks.conversation)
@@ -97,9 +99,9 @@ def price_guard(db,row):
 
 def enabled(db):
     s=queue.state(db)
-    return bool(s['dispatch'] and queue.active(db,s['owner']) and os.getenv('AREPO_PILOT')=='1'
-        and jobs.stages.settings(db)['quote'] and jobs.stages.transport
-        and (flags:=jobs.stages.transport()).get('enabled') and flags.get('auto_send_enabled'))
+    flags=jobs.stages.transport() if jobs.stages.transport else {}
+    return bool(s['dispatch'] and queue.active(db,s['owner']) and jobs.stages.authorized(flags)
+        and jobs.stages.settings(db)['quote'] and flags.get('dot_session',s['owner'])==s['owner'])
 
 
 def validate(db,row,reader):
@@ -110,23 +112,81 @@ def validate(db,row,reader):
         or 'no enviar' in jobs.normalized(json.loads(row['details']).get('preferences',''))
         or db.execute('SELECT 1 FROM delivery_links WHERE request=?',(row['id'],)).fetchone()):
         raise HTTPException(409,'Se requiere comprobar permisos, ficha y destinatario.')
+    if held(db,row['id'],row['conversation']):
+        raise HTTPException(409,'Revisión obligatoria de la solicitud o de un envío anterior.')
     jobs.stages.check_transport(row['conversation'])
     flow.ensure_open(db,row['id'])
     jobs.offers.available(db,row)
 
 
+def triage_pending(db, now, *, apply=False):
+    """Classify the durable backlog locally. Never grants permission to send.
+
+    apply=True must run in the same write transaction as scheduling. Do not
+    resurrect a hold, renew a retry, or replace a previous attempt/receipt.
+    """
+    counts=dict(total=0, eligible=0, review=0, waiting_route=0, reconcile=0, deferred=0)
+    flags=jobs.stages.transport() if jobs.stages.transport else {}
+    excluded=set(flags.get('excluded_thread_ids',[]))
+    rows=db.execute("""SELECT r.*, t.conversation AS destination, t.state AS task_state, t.due,
+        EXISTS(SELECT 1 FROM meta_attempts a WHERE a.conversation=t.conversation)
+        OR EXISTS(SELECT 1 FROM delivery_fence f WHERE f.conversation=t.conversation)
+        OR EXISTS(SELECT 1 FROM public_claims p WHERE p.request=t.request
+                  OR t.conversation='fb-'||p.cid)
+        OR EXISTS(SELECT 1 FROM photo_receipts ph WHERE ph.request=t.request) AS delivery_started,
+        EXISTS(SELECT 1 FROM delivery_links d WHERE d.request=t.request) AS linked,
+        EXISTS(SELECT 1 FROM comment_routes c WHERE c.cid=substr(t.conversation,4)
+               AND length(trim(c.url))>0) AS has_route
+        FROM delivery_tasks t JOIN delivery_ready r ON t.request=r.id""").fetchall()
+    for row in rows:
+        counts['total']+=1
+        state=row['task_state']
+        if state not in ('queued','retry'):
+            counts[{'active':'reconcile','uncertain':'reconcile','review':'review',
+                    'waiting_route':'waiting_route'}.get(state,'deferred')]+=1
+            continue
+        if row['due'] is None or row['due']>now:
+            counts['deferred']+=1
+            continue
+        if row['delivery_started']:
+            counts['reconcile']+=1
+            continue
+        outcome='review'
+        try:
+            if (held(db,row['id'],row['conversation']) or row['conversation'] in excluded
+                    or 'no enviar' in jobs.normalized(json.loads(row['details']).get('preferences',''))):
+                raise HTTPException(409,'Revisión obligatoria de la solicitud o de un envío anterior.')
+            if row['proof'] or row['linked']:
+                raise HTTPException(409,'Existe un comprobante previo. Conciliar sin reenviar.')
+            if (not row['conversation'] or row['conversation']!=row['destination']
+                    or not row['book_id'] or row['public_url']!=evidence.STORE+row['book_id']+'/'):
+                raise HTTPException(409,'Comprueba la conversación y la ficha publicada.')
+            flow.ensure_open(db,row['id'])
+            # result is a supplier offer. The publication payload carries
+            # availability and price_includes_shipping; validate both together.
+            jobs.offers.available(db,row)
+        except HTTPException as exc:
+            if exc.status_code!=409:
+                raise
+            reason=str(exc.detail)
+        except (ValueError,KeyError,TypeError,AttributeError,ArithmeticError):
+            reason='Datos incompletos en la oferta. Revisa la ficha antes de enviar.'
+        else:
+            if row['conversation'].startswith('fb-') and not row['has_route']:
+                outcome,reason='waiting_route',MISSING_ROUTE
+            else:
+                counts['eligible']+=1
+                continue
+        counts[outcome]+=1
+        if apply:
+            db.execute("""UPDATE delivery_tasks SET state=?,due=NULL,reason=?,updated=?
+                          WHERE request=? AND state=? AND due<=?""",
+                       (outcome,reason[:220],now,row['id'],state,now))
+    return counts
+
+
 def hold_unapproved(db,now):
-    # No browser turn for offers waiting on the seller. Always reconcile uncertain sends first.
-    db.execute("""UPDATE delivery_tasks AS t SET state='review',due=NULL,updated=?,
-        reason='El ejemplar supera $1,500. Requiere autorización específica.'
-        WHERE t.state IN ('queued','retry') AND NOT EXISTS(
-            SELECT 1 FROM meta_attempts a WHERE a.conversation=t.conversation)
-        AND NOT EXISTS(SELECT 1 FROM delivery_fence f WHERE f.conversation=t.conversation)
-        AND NOT EXISTS(SELECT 1 FROM public_claims p WHERE p.request=t.request)
-        AND EXISTS(SELECT 1 FROM delivery_ready r WHERE r.id=t.request
-            AND CASE WHEN json_valid(r.result) THEN json_extract(r.result,'$.price') END > ?
-            AND NOT EXISTS(SELECT 1 FROM delivery_exceptions e WHERE e.request=r.id
-                AND e.book_id=r.book_id AND e.price=json_extract(r.result,'$.price')))""",(now,LIMIT))
+    triage_pending(db,now,apply=True)
 
 
 _WAIT_FOR_LINK = f"""delivery_tasks.state IN ('queued','retry') AND delivery_tasks.conversation LIKE 'fb-%'
@@ -146,11 +206,15 @@ def next_delivery(db,reader,now):
     # Fairly revisit technical failures, never advance past a submit without evidence.
     target=db.execute(f"""SELECT conversation FROM delivery_tasks
         WHERE state IN ('queued','retry','uncertain','active') AND due<=?
-        AND EXISTS(SELECT 1 FROM delivery_ready r WHERE r.id=delivery_tasks.request)
+        AND EXISTS(SELECT 1 FROM delivery_ready r WHERE r.id=delivery_tasks.request
+            AND r.conversation=delivery_tasks.conversation)
         AND NOT ({_WAIT_FOR_LINK})
         AND NOT EXISTS(SELECT 1 FROM delivery_fence f WHERE f.conversation=delivery_tasks.conversation
             AND f.started IS NULL AND f.expires>?)
-        ORDER BY CASE WHEN state='queued' THEN created ELSE due END,
+        ORDER BY CASE WHEN state IN ('uncertain','active') OR EXISTS(
+            SELECT 1 FROM meta_attempts a WHERE a.conversation=delivery_tasks.conversation)
+            THEN 0 ELSE 1 END,
+                 CASE WHEN state='queued' THEN created ELSE due END,
                  attempts,request LIMIT 1""",(now,now)).fetchone()
     if target:
         return target[0]
@@ -160,7 +224,8 @@ def take(db,chat,reader):
     if not enabled(db) or not queue.active(db,reader.owner):
         return []
     ids=[r[0] for r in db.execute("""SELECT t.request FROM delivery_tasks t JOIN delivery_ready r
-        ON r.id=t.request WHERE t.conversation=? AND t.state IN ('queued','active','retry','uncertain')
+        ON r.id=t.request AND r.conversation=t.conversation
+        WHERE t.conversation=? AND t.state IN ('queued','active','retry','uncertain')
         AND t.due<=? ORDER BY r.received,r.id""",(chat,time.time()))]
     db.executemany("""UPDATE delivery_tasks SET state='active',updated=?,due=?,attempts=attempts+1
         WHERE request=?""",[(time.time(),time.time()+600,k) for k in ids])
@@ -240,6 +305,20 @@ def private_plan(db,rows,profiles,snap,omitted=()):
         # Keep checking the complete history even if a sibling's terms just
         # expired. Its confirmed photos are evidence, never a reason to resend.
         if r['id'] not in omitted:
+            # A fresh, independently checked turn can use the verified gallery
+            # instead of decorative images. Never skip evidence of an actual
+            # copy, a partially sent album, or any ambiguous submit.
+            if (len(rows)==1 and album and not prior and not book.get('actual_photo')
+                    and not any(p['actual_photo'] for p in album)
+                    and db.execute("""SELECT 1 FROM delivery_tasks t
+                        WHERE t.request=? AND t.conversation=? AND t.state='active'
+                          AND t.attempts>1 AND t.reason=?
+                          AND NOT EXISTS(SELECT 1 FROM meta_attempts a WHERE a.conversation=t.conversation)
+                          AND NOT EXISTS(SELECT 1 FROM delivery_fence f WHERE f.conversation=t.conversation)
+                          AND NOT EXISTS(SELECT 1 FROM meta_attempt_proofs p,json_each(p.members) m
+                                         WHERE m.value=t.request)""",
+                                   (r['id'],chat,REFERENCE_PREVIEW_TIMEOUT)).fetchone()):
+                continue
             for i in range(len(prior),len(album)):
                 missing.append((r['id'],i,album[i]['image_url']))
     start=min(mids.index(mid) for mid in anchors)
@@ -372,7 +451,7 @@ def refresh_ready(rows):
 
 
 def private(reader,driver,keys,callback,chat):
-    from arepo_transport import send_photo,send_text
+    from arepo_transport import send_photo,send_text,TransportError,stable_snapshot
     from meta_turns import guard
     if not chat.isdigit():
         raise HTTPException(409,'Requiere contacto verificado.')
@@ -380,6 +459,8 @@ def private(reader,driver,keys,callback,chat):
     guard(driver)
     if not snap or snap['thread_id']!=chat or snap['page_id']!=PAGE_ID:
         raise HTTPException(409,'Verificar destinatario.')
+    if driver is not None:
+        snap=stable_snapshot(driver,reader,snap)
     previous=reader.profiles()
     original=previous['clients'].get(f'meta:{PAGE_ID}:{chat}',{}).get('meta',{})
     if original.get('name')!=snap.get('name') or original.get('thread_id')!=chat or original.get('page_id')!=PAGE_ID:
@@ -438,7 +519,12 @@ def private(reader,driver,keys,callback,chat):
                 reserve(db,r,plan,lease['token'])
                 tokens.append(attempt(db,checked,stage,pos,payload,snap['messages'][-1]['id']))
             return True
-        sent=(send_photo if stage=='photo' else send_text)(driver,reader,snap,payload,permit)
+        try:
+            sent=(send_photo if stage=='photo' else send_text)(driver,reader,snap,payload,permit)
+        except TransportError as exc:
+            step=f'Foto {pos+1}' if stage=='photo' else 'Texto'
+            phase='conciliar antes de repetir' if tokens else 'antes del envío'
+            raise TransportError(f'{step} ({phase}). {exc}') from exc
         if (not tokens or sent['thread_id']!=chat or sent['page_id']!=PAGE_ID or sent['name']!=snap['name']):
             raise HTTPException(409,'Comprobante sin destinatario confirmado.')
         with jobs.transaction() as db:
@@ -564,7 +650,9 @@ def execute(reader,driver,chat,callback):
         code=reconciliation.reason_code(exc)
         transient=(not isinstance(exc,HTTPException) or exc.status_code==503 or
                    code in reconciliation.TECHNICAL|{'selector_missing','thread_incomplete'})
-        reason=(exc.detail if isinstance(exc,HTTPException) and isinstance(exc.detail,str)
+        from arepo_transport import TransportError
+        reason=(str(exc) if isinstance(exc,TransportError)
+                else exc.detail if isinstance(exc,HTTPException) and isinstance(exc.detail,str)
                 else 'Error de transporte: '+type(exc).__name__)
         with jobs.transaction() as db:
             uncertain=bool(db.execute("""SELECT 1 FROM meta_attempts WHERE conversation=?
@@ -580,7 +668,7 @@ def execute(reader,driver,chat,callback):
             raise Restricted('Acceso limitado por Meta.') from exc
         if not isinstance(exc,HTTPException):
             import logging
-            logging.warning('AREPO: entrega en espera (%s)',type(exc).__name__)
+            logging.warning('AREPO: entrega en espera (%s)',reason[:220])
 
 
 class ExceptionApproval(BaseModel):

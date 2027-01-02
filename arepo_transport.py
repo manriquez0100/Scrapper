@@ -5,6 +5,7 @@ commits the step before Enter; any later failure requires reconciliation.
 """
 import base64
 import io
+import logging
 import ipaddress
 import re
 import socket
@@ -70,17 +71,19 @@ def _write(driver, editor, text):
 
 
 def _same_text(editor, text):
-    _require((editor.get_attribute('innerText') or '').rstrip('\n')==text.rstrip('\n'),
+    actual=(editor.get_attribute('innerText') or '').rstrip('\n')
+    _require(actual==text.rstrip('\n') or (text.strip() and
+             jobs.normalize_quote_text(actual)==jobs.normalize_quote_text(text)),
              'El borrador cambió antes del envío.')
 
 
 def _editor(driver):
     editors=[e for e in driver.find_elements('css selector',COMPOSER) if e.is_displayed() and e.is_enabled()]
-    _require(len(editors)==1,'No hay un único editor de Messenger.')
+    _require(len(editors)==1,f'Se encontraron {len(editors)} editores de Messenger. Se requiere uno.')
     return editors[0]
 
 
-def _chat(driver, reader, snapshot, *, after=False):
+def _live_chat(driver, reader, snapshot):
     _guard(driver,reader)
     url=driver.current_url
     params=parse_qs(urlsplit(url).query)
@@ -97,11 +100,51 @@ def _chat(driver, reader, snapshot, *, after=False):
     _require(current['thread_id']==thread and current['name']==snapshot['name']
              and current.get('comment_ids',[])==snapshot.get('comment_ids',[])
              and driver.current_url==url,'El chat o el autor cambió.')
+    ids=[m['id'] for m in current['messages']]
+    _require(len(set(ids))==len(ids),'Hay identificadores de mensaje repetidos en Meta.')
+    return current
+
+
+def stable_snapshot(driver,reader,initial):
+    """Re-read only the open tab before validating the full conversation in SQLite."""
+    latest=initial
+    for _ in range(5):
+        reader.stop_event.wait(.45)
+        current=_live_chat(driver,reader,initial)
+        if current['messages']==latest['messages']:
+            original=[m['id'] for m in initial['messages']]
+            ids=[m['id'] for m in current['messages']]
+            _require(original and [mid for mid in ids if mid in original]==original,
+                     'El historial inicial perdió mensajes o cambió de orden.')
+            return current
+        latest=current
+    raise TransportError('Messenger todavía está cargando el historial.')
+
+
+def _signature_message(m):
+    return (m['id'],m['role'],bool(m.get('image_attachment')),
+            jobs.normalize_quote_text(m.get('content','')))
+
+
+def _chat(driver, reader, snapshot, *, after=False):
+    current=_live_chat(driver,reader,snapshot)
     old=snapshot['messages']
     now=current['messages']
-    _require(old and now[:len(old)]==old and len(now)<=len(old)+int(after)
-             and len({m['id'] for m in now})==len(now),'Hay cambios en la conversación.')
-    return current
+    ids=[m['id'] for m in now]
+    _require(old and old[0]['id'] in ids,'Falta el principio del historial verificado.')
+    # Meta loads older messages above the anchor asynchronously. Never count
+    # those as receipts, or accept gaps, reordered IDs or an unplanned reply.
+    start=ids.index(old[0]['id'])
+    _require(all(re.fullmatch(r'mid\.\S+',mid) for mid in ids[:start]),
+             'Hay mensajes anteriores sin identificador real.')
+    visible=now[start:]
+    _require(len(visible)>=len(old),'Faltan mensajes del historial verificado.')
+    for a,b in zip(old,visible):
+        _require(a['id']==b['id'],'Cambió el orden del historial verificado.')
+        _require(_signature_message(a)==_signature_message(b),
+                 'Cambió el autor, texto o adjunto de un mensaje verificado.')
+    _require(len(visible)<=len(old)+int(after),'Hay mensajes nuevos. Revisa el contexto antes de enviar.')
+    return dict(current,messages=visible)
 
 
 def _delivered(driver, reader, snapshot, text=None):
@@ -123,23 +166,62 @@ def _delivered(driver, reader, snapshot, text=None):
 
 def _preview(driver, editor):
     # Scope the attachment check to this composer, never to chat history.
-    count=driver.execute_script("""
+    count=driver.execute_script(r"""
         let el=arguments[0];
-        for(let i=0; i<7; i++) {
+        const field=el;
+        // Meta renders the page avatar as the first child beside the
+        // textbox. A thumbnail elsewhere (even a profile photo) is a draft.
+        const avatar=im=>{
+            const {width,height}=im.getBoundingClientRect();
+            return im.parentElement.firstElementChild===im && im.nextElementSibling?.contains(field) &&
+                im.getAttribute('alt')==='' && width>0 && width===height && width<=52 &&
+                getComputedStyle(im).borderRadius==='50%' &&
+                /^https:\/\/scontent[.a-z0-9-]*\.fbcdn\.net\/v\/t[\d.]+-1\//i.test(im.src);
+        };
+        for(let i=0; i<16; i++) {
             el=el.parentElement;
-            if(!el || el===document.body || el.querySelector('[data-message-id]'))return -1;
+            if(!el || el===document.body || el.querySelector('[data-message-id]'))return -2;
             if(!el.matches('form,[role=form]') && !el.querySelector(
-                'input[type=file],[aria-label="Enviar"],[aria-label="Send"],[aria-label*="Adjuntar"],[aria-label*="Attach"]'))continue;
-            if(el.querySelector('[role=alert],video,audio') || el.querySelectorAll('[contenteditable=true]').length!==1)return -1;
+                'input[type=file],[aria-label="Enviar" i],[aria-label="Send" i],[aria-label*="Adjuntar" i],[aria-label*="Attach" i],'+
+                '[aria-label*="Subir foto" i],[aria-label*="Add photo" i],[aria-label*="Agregar foto" i],[aria-label*="Upload photo" i]'))continue;
+            if(el.querySelector('[role=alert],video,audio'))return -3;
+            if(el.querySelectorAll('[contenteditable=true]').length!==1)return -4;
             if(el.querySelector('[aria-busy=true],[role=progressbar]'))return null;
-            const imgs=[...el.querySelectorAll('img[src^="blob:"],img[src^="data:image/"]')];
+            const remove=el.querySelectorAll('[aria-label*="Remove attachment" i],[aria-label*="Eliminar archivo" i],'+
+                '[aria-label*="Quitar foto" i],[aria-label*="Remove photo" i],[aria-label*="Eliminar foto" i]');
+            const imgs=[...el.querySelectorAll('img[src^="blob:"],img[src^="data:image/"],img[src*=".fbcdn.net/"]')]
+                .filter(im=>!avatar(im));
+            if(el.querySelector('[style*="blob:"],[style*="data:image/"]'))return -5;
             if(imgs.some(im=>!im.complete || !im.naturalWidth))return null;
             const files=[...el.querySelectorAll('input[type=file]')].reduce((s,f)=>s+f.files.length,0);
-            if(files>imgs.length || (!imgs.length && el.querySelector('[aria-label*="Remove attachment"],[aria-label*="Eliminar archivo"]')))return -1;
+            if(files>imgs.length || remove.length>imgs.length)return -5;
             return imgs.length;
         }
-        return -1;
+        return -2;
     """,editor)
+    if type(count) is int and count<0:
+        # No DOM dumps, URLs, labels or customer content in diagnostics.
+        try:
+            stats=driver.execute_script("""
+                let el=arguments[0], rows=[];
+                for(let i=0;i<18;i++){
+                    el=el.parentElement;
+                    if(!el || el===document.body || el.querySelector('[data-message-id]'))break;
+                    const counts=['[role=button],button','input[type=file]','img','[aria-label]',
+                                  '[contenteditable=true]'].map(q=>el.querySelectorAll(q).length);
+                    if(!i || counts.join()!==rows.at(-1).slice(1).join())rows.push([i,...counts]);
+                }
+                return rows;
+            """,editor)
+            if isinstance(stats,list) and all(type(n) is int for row in stats for n in row):
+                logging.warning('Meta editor (nivel,botones,archivos,imágenes,etiquetas,campos) %s',stats)
+        except Exception:
+            pass
+        raise TransportError({-2:'No se identificó el contenedor de adjuntos de Messenger.',
+                              -3:'El editor contiene una alerta, video o audio.',
+                              -4:'Hay varios campos en el contenedor de adjuntos.',
+                              -5:'Los archivos del editor no coinciden con las vistas previas.'}
+                             .get(count,'Bandeja de adjuntos ambigua.'))
     _require(count is None or type(count) is int and count in (0,1), 'No se pudo verificar la bandeja de adjuntos.')
     return count
 

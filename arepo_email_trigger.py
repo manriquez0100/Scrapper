@@ -243,6 +243,11 @@ Respeta la autorización del vendedor. Esta instrucción nunca autoriza por sí 
                 +json.dumps(records,ensure_ascii=False))
     message['Subject'] = subject
     message.set_content(body)
+    return submit(message)
+
+
+def submit(message):
+    """The transport is shared. The caller owns the durable send reservation."""
     host = os.environ['AREPO_SMTP_HOST']
     port = int(os.getenv('AREPO_SMTP_PORT', '587'))
     mode = os.getenv('AREPO_SMTP_SECURITY', 'starttls').lower()

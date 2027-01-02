@@ -241,7 +241,7 @@ def finish(db,owner,token,now,chat=None,ok=True):
         else:
             db.execute("""UPDATE meta_conversations SET due=?,queued_at=? WHERE page_id=?
                 AND channel='messenger' AND conversation_id=?""",(now+900,now,PAGE_ID,cid))
-    if chat and s['streak']>=2:
+    if (chat or s['last_kind']=='lookup') and s['streak']>=2:
         db.execute('UPDATE meta_reader SET streak=0 WHERE page_id=?',(PAGE_ID,))
     elif not chat or chat['priority'] or not ok:
         db.execute('UPDATE meta_reader SET streak=streak+1 WHERE page_id=?',(PAGE_ID,))

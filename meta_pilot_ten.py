@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from fastapi import HTTPException
 from datetime import datetime
 from pathlib import Path
 from urllib.request import urlopen
@@ -58,7 +59,33 @@ def context(snap):
             busy=True
         if 'delivery_tasks' in tables and db.execute("SELECT 1 FROM delivery_tasks WHERE conversation=? AND state IN ('active','uncertain','review')",(cid,)).fetchone():
             busy=True
+    # Supply a quote only for a single verified publication. The review
+    # module still checks identity, previous replies and conversation state.
+    from arepo_evidence import STORE
+    verified = {}
+    with jobs.transaction(read=True) as db:
+        for row in rows:
+            if (row.get('state') not in ('published','notified') or not row.get('book_id')
+                    or row.get('public_url') != STORE+row['book_id']+'/' or not row.get('result')):
+                continue
+            if not db.execute("SELECT 1 FROM publication_outbox WHERE book_id=? AND state='verified'",
+                              (row['book_id'],)).fetchone():
+                continue
+            try:
+                book=json.loads(row['result'])
+                price=float(book['price'])
+                jobs.offers.available(db,row)
+                if (not 0<price<=1500 or not book.get('title') or book.get('image_urls')
+                        or not book.get('delivery_from') or not book.get('delivery_to')):
+                    continue
+                verified[row['id']]=jobs.quote_text(book,row['public_url'])
+            except (HTTPException,ValueError,TypeError,KeyError):
+                continue
     plan = review(snap,profile,rows)
+    if (plan['status']=='Revisar ficha' and len(verified)==1
+            and len([r for r in rows if r.get('state') not in ('superseded','merged')])==1):
+        plan.update(status='Cotización verificada',reason='Publicación verificada.',
+                    draft=next(iter(verified.values())))
     if (busy or (profile.get('recommendations') or {}).get('status')=='OPTED_OUT'
             or ((profile.get('meta') or {}).get('progress') or {}).get('review_required')
             or any(item.get('status')=='sent' and item.get('customer_message_id')==snap['messages'][-1]['id']
@@ -166,11 +193,20 @@ def select(reader,driver,target,seen,excluded):
     turns.guard(driver)
     if target.get('invalid') or target['id'] in seen | excluded:
         return
+    def matches_open(panel,cid):
+        # A homonym in the open panel cannot establish the identity of a row.
+        if panel.get('name')!=target['name'] or panel.get('thread_id')!=cid:
+            return False
+        if target['id']:
+            return target['id']==cid
+        return bool(target.get('mid') and panel.get('messages')
+                    and panel['messages'][-1]['id']==target['mid'])
+
     if target.get('fixed_id'):
         href=INBOX_URL+'&selected_item_id='+target['id']+'&thread_type=FB_MESSAGE'
         driver.get(href)
         turns.guard(driver)
-    if not target.get('fixed_id'):
+    if not target.get('fixed_id') and not target.get('signature'):
         for _ in range(3):
             if driver.execute_script("return [...document.querySelectorAll(arguments[0])].some(t=>t.innerText.trim()===arguments[1])",THREAD_TITLE,target['name']):
                 break
@@ -187,6 +223,8 @@ def select(reader,driver,target,seen,excluded):
       if(p.url && link?.href!==p.url)return null;
       const id=row.dataset.threadId||row.dataset.conversationId;
       if(p.id && id && id!==p.id)return null;
+      if(p.signature && (id || link || t.getAttribute('data-surface')!==p.surface ||
+          (row.dataset.lastMessageId||null)!==(p.mid||null)))return null;
       return t
     """,THREAD_TITLE,target)
     if node is None and not target.get('fixed_id'):
@@ -206,7 +244,7 @@ def select(reader,driver,target,seen,excluded):
                 panel=parse_conversation(driver.page_source,href)
             except ValueError:
                 panel={}
-            if panel.get('name')==target['name']:
+            if matches_open(panel,linked):
                 old=linked
                 driver.get(href)
                 turns.guard(driver)
@@ -214,14 +252,24 @@ def select(reader,driver,target,seen,excluded):
     if old and previous and not same:
         try:
             current=parse_conversation(driver.page_source,driver.current_url)
-            same=current['name']==target['name'] and (not target['id'] or target['id']==old)
+            same=matches_open(current,old)
         except ValueError:
             pass
     if not same:
+        if reader.stop_event.is_set():
+            return
         driver.execute_script("""const e=arguments[0], p=arguments[1];
             if(!e.isConnected||e.innerText.trim()!==p.name||!e.getAttribute('data-surface')?.includes('/thread_row'))
               throw Error('Changed row');
-            (e.firstElementChild||e).click()""",node,target)
+            if(p.signature){
+              const row=e.closest('[data-thread-id],[data-conversation-id],[role=row],[role=listitem]')||e.parentElement.parentElement;
+              if(e.getAttribute('data-surface')!==p.surface || row.dataset.threadId || row.dataset.conversationId ||
+                  e.closest('a[href*="selected_item_id"]') || row.querySelector('a[href*="selected_item_id"]') ||
+                  (row.dataset.lastMessageId||null)!==(p.mid||null) ||
+                  [...document.querySelectorAll(arguments[2])].filter(t=>t.innerText.trim()===p.name).length!==1)
+                throw Error('Changed row');
+            }
+            (e.firstElementChild||e).click()""",node,target,THREAD_TITLE)
     def ready(d):
         turns.guard(d)
         try:
@@ -332,7 +380,7 @@ class Pilot:
         last=snap['messages'][-1]
         result={'thread':cid,'name':snap['name'],'anchor':last['id'],'step':slot,
                 'status':plan['status'],'reason':plan['reason'],'rows':rows,'url':snap['url'],
-                'messages':snap['messages'][-12:],'time':time.time()}
+                'messages':snap['messages'][-12:],'draft':plan.get('draft',''),'time':time.time()}
         item=self.path/f'{slot:02}.json'
         eligible=last['role']=='user' and plan['status'] not in blocked
         key=(cid,last['id'])
